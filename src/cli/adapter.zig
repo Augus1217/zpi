@@ -2472,6 +2472,7 @@ pub const CliAdapter = struct {
                         else => {},
                     } else if (self.mode == .interactive) switch (provider_event) {
                         .text_delta => |text| {
+                            if (text.len == 0) return;
                             self.recordStreamDelta(text);
                             try self.finishThinking();
                             if (comptime build_options.enable_tui) {

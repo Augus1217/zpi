@@ -25,6 +25,11 @@ pub const Selection = struct {
     cost: ?ModelCost = null,
     openai_compat: OpenAiCompat = .{},
     thinking_suffix: ?zpi.model.ThinkingLevel = null,
+    temperature: ?f64 = null,
+    top_p: ?f64 = null,
+    default_thinking_level: ?zpi.model.ThinkingLevel = null,
+    reasoning_effort_aliases: zpi.openai.ReasoningEffortAliases = .{},
+    extra_body: ?std.json.Value = null,
 };
 pub const Overrides = struct {
     literal_model: bool = false,
@@ -228,6 +233,11 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                 result.api_key = try resolveKey(allocator, env, try str(key));
                 result.use_oauth_bearer = std.mem.startsWith(u8, result.api_key, "sk-ant-oat") or std.mem.startsWith(u8, result.api_key, "ya29.");
             }
+            if (entry.object.get("temperature")) |v| result.temperature = try parseTemperature(v);
+            if (entry.object.get("topP")) |v| result.top_p = try parseTopP(v);
+            if (entry.object.get("defaultThinkingLevel")) |v| result.default_thinking_level = try parseDefaultThinkingLevel(v);
+            try applyReasoningEffortAliases(allocator, &result.reasoning_effort_aliases, entry.object.get("reasoningEffortAliases"));
+            try mergeExtraBodyLayer(allocator, &result.extra_body, entry.object.get("extra_body"));
             const provider_headers = entry.object.get("headers");
             const provider_compat = entry.object.get("compat");
             var model_headers: ?std.json.Value = null;
@@ -251,6 +261,11 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                     if (model.object.get("maxTokens")) |tokens| model_max_tokens = try tokenLimit(tokens);
                     if (model.object.get("contextWindow")) |window| model_context_window = try contextWindowLimit(window);
                     if (model.object.get("cost")) |cost_val| model_cost = try parseCost(cost_val);
+                    if (model.object.get("temperature")) |v| result.temperature = try parseTemperature(v);
+                    if (model.object.get("topP")) |v| result.top_p = try parseTopP(v);
+                    if (model.object.get("defaultThinkingLevel")) |v| result.default_thinking_level = try parseDefaultThinkingLevel(v);
+                    try applyReasoningEffortAliases(allocator, &result.reasoning_effort_aliases, model.object.get("reasoningEffortAliases"));
+                    try mergeExtraBodyLayer(allocator, &result.extra_body, model.object.get("extra_body"));
                 }
             }
             var override_headers: ?std.json.Value = null;
@@ -267,6 +282,11 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                     if (model_config.object.get("maxTokens")) |tokens| override_max_tokens = try tokenLimit(tokens);
                     if (model_config.object.get("contextWindow")) |window| override_context_window = try contextWindowLimit(window);
                     if (model_config.object.get("cost")) |cost_val| override_cost = try parseCost(cost_val);
+                    if (model_config.object.get("temperature")) |v| result.temperature = try parseTemperature(v);
+                    if (model_config.object.get("topP")) |v| result.top_p = try parseTopP(v);
+                    if (model_config.object.get("defaultThinkingLevel")) |v| result.default_thinking_level = try parseDefaultThinkingLevel(v);
+                    try applyReasoningEffortAliases(allocator, &result.reasoning_effort_aliases, model_config.object.get("reasoningEffortAliases"));
+                    try mergeExtraBodyLayer(allocator, &result.extra_body, model_config.object.get("extra_body"));
                 }
             }
             const provider_headers_resolved = try resolveHeaders(allocator, env, provider_headers, null, null);
@@ -352,6 +372,114 @@ fn parseCost(value: std.json.Value) !ModelCost {
     if (value.object.get("cacheRead")) |v| cost.cache_read = try parseCostNumber(v);
     if (value.object.get("cacheWrite")) |v| cost.cache_write = try parseCostNumber(v);
     return cost;
+}
+
+const max_extra_body_depth: usize = 32;
+
+fn parseSamplingNumber(value: std.json.Value) ?f64 {
+    const number: f64 = switch (value) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch return null,
+        else => return null,
+    };
+    if (!std.math.isFinite(number)) return null;
+    return number;
+}
+
+fn parseTemperature(value: std.json.Value) !f64 {
+    const number = parseSamplingNumber(value) orelse return error.InvalidTemperature;
+    if (number < 0 or number > 2) return error.InvalidTemperature;
+    return number;
+}
+
+fn parseTopP(value: std.json.Value) !f64 {
+    const number = parseSamplingNumber(value) orelse return error.InvalidTopP;
+    if (number < 0 or number > 1) return error.InvalidTopP;
+    return number;
+}
+
+fn parseDefaultThinkingLevel(value: std.json.Value) !zpi.model.ThinkingLevel {
+    if (value != .string) return error.InvalidThinkingLevel;
+    return zpi.model.ThinkingLevel.parse(value.string) orelse error.InvalidThinkingLevel;
+}
+
+fn applyReasoningEffortAliases(a: std.mem.Allocator, result: *zpi.openai.ReasoningEffortAliases, value: ?std.json.Value) !void {
+    const aliases = value orelse return;
+    if (aliases != .object) return error.InvalidReasoningEffortAliases;
+    var it = aliases.object.iterator();
+    while (it.next()) |entry| {
+        const level = zpi.model.ThinkingLevel.parse(entry.key_ptr.*) orelse return error.InvalidReasoningEffortAliases;
+        const label: ?[]const u8 = switch (entry.value_ptr.*) {
+            .string => |text| blk: {
+                if (text.len == 0 or text.len > 64) return error.InvalidReasoningEffortAliases;
+                for (text) |c| if (c < 0x21 or c > 0x7e) return error.InvalidReasoningEffortAliases;
+                break :blk try a.dupe(u8, text);
+            },
+            .null => null,
+            else => return error.InvalidReasoningEffortAliases,
+        };
+        switch (level) {
+            .off => result.off = label,
+            .minimal => result.minimal = label,
+            .low => result.low = label,
+            .medium => result.medium = label,
+            .high => result.high = label,
+            .xhigh => result.xhigh = label,
+            .max => result.max = label,
+        }
+    }
+}
+
+fn mergeExtraBodyLayer(a: std.mem.Allocator, target: *?std.json.Value, layer: ?std.json.Value) !void {
+    const incoming = layer orelse return;
+    if (incoming != .object) return error.InvalidExtraBody;
+    if (target.* == null) target.* = .{ .object = .empty };
+    try mergeJsonObjects(a, &target.*.?, incoming, 0);
+}
+
+fn mergeJsonObjects(a: std.mem.Allocator, target: *std.json.Value, incoming: std.json.Value, depth: usize) !void {
+    if (depth >= max_extra_body_depth) return error.InvalidExtraBody;
+    var target_map = &target.object;
+    var it = incoming.object.iterator();
+    while (it.next()) |entry| {
+        if (target_map.getPtr(entry.key_ptr.*)) |existing| {
+            if (existing.* == .object and entry.value_ptr.* == .object) {
+                try mergeJsonObjects(a, &existing.*, entry.value_ptr.*, depth + 1);
+            } else {
+                existing.* = try cloneJsonValue(a, entry.value_ptr.*, depth + 1);
+            }
+        } else {
+            const key = try a.dupe(u8, entry.key_ptr.*);
+            try target_map.put(a, key, try cloneJsonValue(a, entry.value_ptr.*, depth + 1));
+        }
+    }
+}
+
+fn cloneJsonValue(a: std.mem.Allocator, value: std.json.Value, depth: usize) !std.json.Value {
+    if (depth >= max_extra_body_depth) return error.InvalidExtraBody;
+    return switch (value) {
+        .null => .null,
+        .bool => |b| .{ .bool = b },
+        .integer => |i| .{ .integer = i },
+        .float => |f| .{ .float = f },
+        .number_string => |s| .{ .number_string = try a.dupe(u8, s) },
+        .string => |s| .{ .string = try a.dupe(u8, s) },
+        .array => |arr| blk: {
+            var out = std.json.Array.init(a);
+            for (arr.items) |item| try out.append(try cloneJsonValue(a, item, depth + 1));
+            break :blk .{ .array = out };
+        },
+        .object => |obj| blk: {
+            var out: std.json.ObjectMap = .empty;
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const key = try a.dupe(u8, entry.key_ptr.*);
+                try out.put(a, key, try cloneJsonValue(a, entry.value_ptr.*, depth + 1));
+            }
+            break :blk .{ .object = out };
+        },
+    };
 }
 
 const ModelRoute = struct { provider: []const u8, model: []const u8 };
@@ -1553,4 +1681,88 @@ test "override_for_provider preserves CLI endpoint and key across provider alias
     try std.testing.expectEqualStrings("openai", other.provider);
     try std.testing.expectEqualStrings("env-openai-key", other.api_key);
     try std.testing.expect(!std.mem.startsWith(u8, other.endpoint, "https://proxy.example.test/v1"));
+}
+
+test "provider model and override layers merge extra_body sampling and thinking config" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1/v1","temperature":0.7,"topP":0.9,"defaultThinkingLevel":"low","reasoningEffortAliases":{"off":"none","low":"low","high":"high"},"extra_body":{"provider":{"only":["a"],"allow_fallbacks":false},"keep":true},"models":[{"id":"m","temperature":0.2,"topP":1,"defaultThinkingLevel":"max","reasoningEffortAliases":{"off":"none","xhigh":"max","max":"max"},"extra_body":{"provider":{"only":["b"]}}},{"id":"plain"}],"modelOverrides":{"m":{"temperature":0.1,"extra_body":{"transforms":["middle-out"],"provider":{"only":["c"]}},"reasoningEffortAliases":{"max":"MAX"}},"plain":{"reasoningEffortAliases":{"low":null}}}}}}
+    });
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const selected = try load(a, std.testing.io, &env, .{ .provider = "fixture", .model = "m", .models_file = path });
+    try std.testing.expectApproxEqAbs(@as(f64, 0.1), selected.temperature.?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), selected.top_p.?, 1e-9);
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.max, selected.default_thinking_level.?);
+    try std.testing.expectEqualStrings("none", selected.reasoning_effort_aliases.off.?);
+    try std.testing.expectEqualStrings("low", selected.reasoning_effort_aliases.low.?);
+    try std.testing.expectEqualStrings("high", selected.reasoning_effort_aliases.high.?);
+    try std.testing.expectEqualStrings("max", selected.reasoning_effort_aliases.xhigh.?);
+    try std.testing.expectEqualStrings("MAX", selected.reasoning_effort_aliases.max.?);
+    try std.testing.expectEqualStrings("high", selected.reasoning_effort_aliases.resolve(.high).?);
+    const body = selected.extra_body.?.object;
+    const provider = body.get("provider").?.object;
+    try std.testing.expectEqualStrings("c", provider.get("only").?.array.items[0].string);
+    try std.testing.expect(!provider.get("allow_fallbacks").?.bool);
+    try std.testing.expectEqualStrings("middle-out", body.get("transforms").?.array.items[0].string);
+    try std.testing.expect(body.get("keep").?.bool);
+
+    const plain = try load(a, std.testing.io, &env, .{ .provider = "fixture", .model = "plain", .models_file = path });
+    try std.testing.expectApproxEqAbs(@as(f64, 0.7), plain.temperature.?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.9), plain.top_p.?, 1e-9);
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.low, plain.default_thinking_level.?);
+    try std.testing.expectEqualStrings("none", plain.reasoning_effort_aliases.off.?);
+    try std.testing.expect(plain.reasoning_effort_aliases.low == null);
+    try std.testing.expectEqualStrings("high", plain.reasoning_effort_aliases.high.?);
+}
+
+test "invalid sampling thinking and extra_body config values are rejected" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { fields: []const u8, expected: anyerror }{
+        .{ .fields = "\"temperature\":2.1", .expected = error.InvalidTemperature },
+        .{ .fields = "\"temperature\":-0.1", .expected = error.InvalidTemperature },
+        .{ .fields = "\"temperature\":\"0.2\"", .expected = error.InvalidTemperature },
+        .{ .fields = "\"topP\":1.1", .expected = error.InvalidTopP },
+        .{ .fields = "\"topP\":-0.1", .expected = error.InvalidTopP },
+        .{ .fields = "\"topP\":false", .expected = error.InvalidTopP },
+        .{ .fields = "\"defaultThinkingLevel\":\"ultra\"", .expected = error.InvalidThinkingLevel },
+        .{ .fields = "\"defaultThinkingLevel\":3", .expected = error.InvalidThinkingLevel },
+        .{ .fields = "\"reasoningEffortAliases\":[]", .expected = error.InvalidReasoningEffortAliases },
+        .{ .fields = "\"reasoningEffortAliases\":{\"extreme\":\"high\"}", .expected = error.InvalidReasoningEffortAliases },
+        .{ .fields = "\"reasoningEffortAliases\":{\"high\":\"\"}", .expected = error.InvalidReasoningEffortAliases },
+        .{ .fields = "\"reasoningEffortAliases\":{\"high\":\"high effort\"}", .expected = error.InvalidReasoningEffortAliases },
+        .{ .fields = "\"reasoningEffortAliases\":{\"high\":4}", .expected = error.InvalidReasoningEffortAliases },
+        .{ .fields = "\"extra_body\":[]", .expected = error.InvalidExtraBody },
+        .{ .fields = "\"extra_body\":\"provider\"", .expected = error.InvalidExtraBody },
+    };
+    for (cases) |case| {
+        const text = try std.fmt.allocPrint(a, "{{\"providers\":{{\"fixture\":{{\"baseUrl\":\"http://127.0.0.1/v1\",{s}}}}}}}", .{case.fields});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = text });
+        try std.testing.expectError(case.expected, load(a, std.testing.io, &env, .{ .provider = "fixture", .models_file = path }));
+    }
+
+    // Reject excessively nested extra_body objects beyond max_extra_body_depth.
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendSlice(a, "{\"providers\":{\"fixture\":{\"baseUrl\":\"http://127.0.0.1/v1\",\"extra_body\":");
+    for (0..35) |_| try deep.appendSlice(a, "{\"a\":");
+    try deep.appendSlice(a, "1");
+    for (0..35) |_| try deep.appendSlice(a, "}");
+    try deep.appendSlice(a, "}}}");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = deep.items });
+    try std.testing.expectError(error.InvalidExtraBody, load(a, std.testing.io, &env, .{ .provider = "fixture", .models_file = path }));
 }

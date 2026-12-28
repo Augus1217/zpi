@@ -26,8 +26,37 @@ pub const Config = struct {
     /// Zero disables approximate context-window clipping.
     context_window: u32 = 0,
     thinking_level: model.ThinkingLevel = .off,
+    temperature: ?f64 = null,
+    top_p: ?f64 = null,
+    reasoning_effort_aliases: ReasoningEffortAliases = .{},
+    /// Additional Chat Completions request fields merged after managed fields.
+    /// Managed request keys are ignored so extra_body cannot replace messages,
+    /// tools, limits, or the selected model.
+    extra_body: ?std.json.Value = null,
     compat: Compat = .{},
     timeout_ms: i64 = http_transport.default_request_timeout_ms,
+};
+
+pub const ReasoningEffortAliases = struct {
+    off: ?[]const u8 = null,
+    minimal: ?[]const u8 = null,
+    low: ?[]const u8 = null,
+    medium: ?[]const u8 = null,
+    high: ?[]const u8 = null,
+    xhigh: ?[]const u8 = null,
+    max: ?[]const u8 = null,
+
+    pub fn resolve(self: ReasoningEffortAliases, level: model.ThinkingLevel) ?[]const u8 {
+        return switch (level) {
+            .off => self.off,
+            .minimal => self.minimal orelse self.low orelse "minimal",
+            .low => self.low orelse self.minimal orelse "low",
+            .medium => self.medium orelse self.high orelse "medium",
+            .high => self.high orelse self.medium orelse "high",
+            .xhigh => self.xhigh orelse self.max orelse self.high orelse "high",
+            .max => self.max orelse self.xhigh orelse self.high orelse "high",
+        };
+    }
 };
 
 pub const Compat = struct {
@@ -190,14 +219,15 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
     }
     try json.objectField(@tagName(config.compat.max_tokens_field));
     try json.write(try context_budget.clampMaxTokens(allocator, projected, tools, config.context_window, config.max_tokens));
-    if (config.thinking_level != .off) {
-        const effort = switch (config.thinking_level) {
-            .off => unreachable,
-            .minimal => "minimal",
-            .low => "low",
-            .medium => "medium",
-            .high, .xhigh, .max => "high",
-        };
+    if (config.temperature) |temperature| {
+        try json.objectField("temperature");
+        try json.write(temperature);
+    }
+    if (config.top_p) |top_p| {
+        try json.objectField("top_p");
+        try json.write(top_p);
+    }
+    if (config.reasoning_effort_aliases.resolve(config.thinking_level)) |effort| {
         try json.objectField("reasoning_effort");
         try json.write(effort);
     }
@@ -314,8 +344,41 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
         }
         try json.endArray();
     }
+    try writeExtraBody(&json, config.extra_body);
     try json.endObject();
     return out.toOwnedSlice();
+}
+
+fn writeExtraBody(json: *std.json.Stringify, extra_body: ?std.json.Value) !void {
+    const body = extra_body orelse return;
+    if (body != .object) return error.InvalidExtraBody;
+    var it = body.object.iterator();
+    while (it.next()) |entry| {
+        if (isManagedRequestField(entry.key_ptr.*)) continue;
+        try json.objectField(entry.key_ptr.*);
+        try json.write(entry.value_ptr.*);
+    }
+}
+
+fn isManagedRequestField(name: []const u8) bool {
+    const managed = [_][]const u8{
+        "model",
+        "messages",
+        "stream",
+        "stream_options",
+        "store",
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "reasoning_effort",
+        "tools",
+        "tool_choice",
+        "functions",
+        "function_call",
+    };
+    for (managed) |managed_field| if (std.mem.eql(u8, name, managed_field)) return true;
+    return false;
 }
 
 fn writeToolImagesUserMessage(json: *std.json.Stringify, images: []const model.Image) !void {
@@ -521,20 +584,26 @@ pub const Decoder = struct {
                 if (finish) |reason| try self.setFinish(reason.string);
                 for ([_][]const u8{ "content", "reasoning_content", "reasoning", "reasoning_text", "tool_calls" }) |key| {
                     if (delta.object.get(key)) |v| {
-                        if (v != .null) return error.DataAfterFinish;
+                        // OpenRouter/DeepSeek repeat empty delta fields on the
+                        // terminal and usage chunks after a finish_reason.
+                        const empty = if (std.mem.eql(u8, key, "tool_calls"))
+                            v == .array and v.array.items.len == 0
+                        else
+                            v == .string and v.string.len == 0;
+                        if (v != .null and !empty) return error.DataAfterFinish;
                     }
                 }
                 continue;
             }
             self.stage = "delta.content";
             if (field(delta, "content")) |content| switch (content) {
-                .string => try self.emit(.{ .text_delta = content.string }),
+                .string => if (content.string.len > 0) try self.emit(.{ .text_delta = content.string }),
                 .array => |parts| for (parts.items) |part| {
                     if (part != .object) return error.InvalidResponse;
                     const kind = field(part, "type") orelse return error.InvalidResponse;
                     const text = field(part, "text") orelse return error.InvalidResponse;
                     if (kind != .string or !std.mem.eql(u8, kind.string, "text") or text != .string) return error.InvalidResponse;
-                    try self.emit(.{ .text_delta = text.string });
+                    if (text.string.len > 0) try self.emit(.{ .text_delta = text.string });
                 },
                 else => return error.InvalidResponse,
             };

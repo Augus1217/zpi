@@ -168,7 +168,8 @@ fn models(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Opt
         try writer.writeAll("            hint: run `zpi init`, `zpi auth login <provider>`, or `zpi auth set <provider> --stdin`\n");
         warnings.* += 1;
     }
-    const thinking = options.thinking orelse selection.thinking_suffix orelse settings.default_thinking_level orelse .off;
+    const configured_thinking = try settings.thinkingFor(arena.allocator(), selection.provider, selection.model);
+    const thinking = options.thinking orelse selection.thinking_suffix orelse configured_thinking orelse selection.default_thinking_level orelse .off;
     try writer.print("  thinking: {s}\n", .{@tagName(thinking)});
 }
 

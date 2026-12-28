@@ -4,6 +4,7 @@ const openai = @import("openai");
 
 const Capture = struct {
     text: std.ArrayList(u8) = .empty,
+    text_deltas: usize = 0,
     thinking: std.ArrayList(u8) = .empty,
     thinking_blocks: std.ArrayList(u8) = .empty,
     thinking_block_count: usize = 0,
@@ -25,7 +26,10 @@ const Capture = struct {
         const self: *Capture = @ptrCast(@alignCast(context));
         switch (event) {
             .start => self.starts += 1,
-            .text_delta => |text| try self.text.appendSlice(std.testing.allocator, text),
+            .text_delta => |text| {
+                self.text_deltas += 1;
+                try self.text.appendSlice(std.testing.allocator, text);
+            },
             .thinking_delta => |text| try self.thinking.appendSlice(std.testing.allocator, text),
             .thinking_block => |block| {
                 self.thinking_block_count += 1;
@@ -349,6 +353,34 @@ test "duplicate terminal choices and usage trailers are accepted but new data is
     defer invalid.deinit();
     try invalid.feed(terminal);
     try std.testing.expectError(error.DataAfterFinish, invalid.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"},\"finish_reason\":null}]}"));
+}
+
+test "empty post-finish deltas from OpenRouter are ignored" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"reasoning\":null,\"tool_calls\":[]},\"finish_reason\":\"stop\"}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":\"stop\"}]}");
+    try decoder.feed("{\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}");
+    try decoder.feed("[DONE]");
+    try std.testing.expectEqual(@as(usize, 1), capture.finishes);
+}
+
+test "empty OpenRouter content chunks alongside reasoning emit no empty text deltas" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\"We\"},\"finish_reason\":null}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning\":\" need\"},\"finish_reason\":null}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\",\"reasoning\":null},\"finish_reason\":null}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+    try decoder.feed("[DONE]");
+    try std.testing.expectEqualStrings("We need", capture.thinking.items);
+    try std.testing.expectEqualStrings("answer", capture.text.items);
+    try std.testing.expectEqual(@as(usize, 1), capture.text_deltas);
 }
 
 test "decoder accepts sparse or 1-based tool_calls wire indices without creating phantom empty slots" {
@@ -812,4 +844,69 @@ test "conflicting tool indices and IDs cannot coalesce calls" {
         \\{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_1","function":{"arguments":"7}"}}]}}]}
     ));
     try std.testing.expectEqual(0, capture.calls);
+}
+
+test "OpenAI Chat Completions supports sampling reasoning aliases and guarded extra_body" {
+    const a = std.testing.allocator;
+    const msgs = [_]model.Message{.{ .role = .user, .content = &.{.{ .text = "hi" }} }};
+    var extra = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"provider":{"only":["deepseek"],"allow_fallbacks":false},"transforms":["middle-out"],"model":"evil","messages":[],"stream":false,"stream_options":{"include_usage":false},"store":true,"max_tokens":1,"max_completion_tokens":1,"temperature":1.9,"top_p":0.5,"reasoning_effort":"low","tools":[],"tool_choice":"none","functions":[],"function_call":"none"}
+    , .{});
+    defer extra.deinit();
+    const aliases: openai.ReasoningEffortAliases = .{ .off = "none", .low = "low", .high = "high", .max = "max", .xhigh = "max" };
+    const body = try openai.encodeRequest(a, .{
+        .endpoint = "http://127.0.0.1/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+        .thinking_level = .off,
+        .temperature = 0.2,
+        .top_p = 1.0,
+        .reasoning_effort_aliases = aliases,
+        .extra_body = extra.value,
+    }, &msgs, &.{});
+    defer a.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("m", obj.get("model").?.string);
+    try std.testing.expect(obj.get("stream").?.bool);
+    try std.testing.expectEqual(@as(usize, 1), obj.get("messages").?.array.items.len);
+    try std.testing.expectEqual(@as(i64, 1024), obj.get("max_tokens").?.integer);
+    try std.testing.expect(obj.get("max_completion_tokens") == null);
+    try std.testing.expect(obj.get("store") == null);
+    try std.testing.expect(obj.get("tools") == null);
+    try std.testing.expect(obj.get("tool_choice") == null);
+    try std.testing.expect(obj.get("functions") == null);
+    try std.testing.expect(obj.get("function_call") == null);
+    try std.testing.expectEqualStrings("none", obj.get("reasoning_effort").?.string);
+    const temperature: f64 = switch (obj.get("temperature").?) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        .number_string => |s| try std.fmt.parseFloat(f64, s),
+        else => return error.TestUnexpectedResult,
+    };
+    const top_p: f64 = switch (obj.get("top_p").?) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        .number_string => |s| try std.fmt.parseFloat(f64, s),
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(f64, 0.2), temperature);
+    try std.testing.expectEqual(@as(f64, 1.0), top_p);
+    const provider = obj.get("provider").?.object;
+    try std.testing.expectEqualStrings("deepseek", provider.get("only").?.array.items[0].string);
+    try std.testing.expect(!provider.get("allow_fallbacks").?.bool);
+    try std.testing.expectEqualStrings("middle-out", obj.get("transforms").?.array.items[0].string);
+
+    const max_body = try openai.encodeRequest(a, .{
+        .endpoint = "http://127.0.0.1/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+        .thinking_level = .max,
+        .reasoning_effort_aliases = aliases,
+    }, &msgs, &.{});
+    defer a.free(max_body);
+    var max_parsed = try std.json.parseFromSlice(std.json.Value, a, max_body, .{});
+    defer max_parsed.deinit();
+    try std.testing.expectEqualStrings("max", max_parsed.value.object.get("reasoning_effort").?.string);
 }

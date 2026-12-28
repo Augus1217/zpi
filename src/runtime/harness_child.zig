@@ -173,6 +173,7 @@ pub fn runChild(
     const child_thinking: zpi.model.ThinkingLevel = request.thinking_level orelse
         (if (routed_model != null) child_selection.thinking_suffix else null) orelse
         (if (routed_model != null) (try self.settings.thinkingFor(ctx.allocator, child_selection.provider, child_selection.model)) else null) orelse
+        (if (routed_model != null) child_selection.default_thinking_level else null) orelse
         self.thinking_level;
 
     var chat: zpi.openai.Client = undefined;

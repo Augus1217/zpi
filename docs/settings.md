@@ -82,6 +82,41 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 | `defaultThinkingLevel` | `string` | `null` | Default reasoning level: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Overridden by `--thinking` or `:<level>` model suffix. |
 | `modelThinkingLevels` | `Record<string, string>` | `{}` | Per-model thinking level overrides keyed by `"<provider>/<modelId>"`. Takes precedence over `defaultThinkingLevel`. |
 
+### Custom Models & Routing (`models.json`)
+
+Custom provider entries in `~/.zpi/agent/models.json` accept the following optional fields at provider, `models[]`, and `modelOverrides` level. Later layers override earlier ones (provider → model → override); object-valued `extra_body` (max nesting depth 32) and `reasoningEffortAliases` merge recursively, while arrays and scalars replace.
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `temperature` | `number` | Sampling temperature from `0` to `2`. Sent for OpenAI Chat Completions providers. |
+| `topP` | `number` | Nucleus sampling `top_p` from `0` to `1`. Sent for OpenAI Chat Completions providers. |
+| `defaultThinkingLevel` | `string` | Default reasoning level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) when neither CLI/session nor `settings.json` selects one. |
+| `reasoningEffortAliases` | `Record<string, string \| null>` | Maps Zpi thinking levels to wire `reasoning_effort` values for OpenAI Chat Completions. A `null` value clears an inherited alias; without an `off` alias, `off` omits `reasoning_effort`. |
+| `extra_body` | `object` | Additional OpenAI Chat Completions request fields merged after Zpi-managed fields. Managed keys (`model`, `messages`, `stream`, `stream_options`, `store`, `max_tokens`, `max_completion_tokens`, `temperature`, `top_p`, `reasoning_effort`, `tools`, `tool_choice`, `functions`, `function_call`) are ignored if present. |
+
+Example with OpenRouter upstream pinning and reasoning-effort aliases:
+
+```jsonc
+{
+  "providers": {
+    "or-deepseek": {
+      "api": "openai-completions",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "apiKey": "$OPENROUTER_API_KEY",
+      "temperature": 0.2,
+      "topP": 1,
+      "defaultThinkingLevel": "max",
+      "reasoningEffortAliases": {
+        "off": "none", "minimal": "low", "low": "low", "medium": "high",
+        "high": "high", "xhigh": "max", "max": "max"
+      },
+      "extra_body": { "provider": { "only": ["deepseek"], "allow_fallbacks": false } },
+      "models": [{ "id": "deepseek/deepseek-chat" }]
+    }
+  }
+}
+```
+
 ### Tools, Plugins & Hooks
 
 | Key | Type | Default | Description |

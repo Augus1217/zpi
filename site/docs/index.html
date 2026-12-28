@@ -224,14 +224,19 @@ zpi auth set openai --api-key-env OPENAI_API_KEY
 printf '%s' "$MY_KEY" | zpi auth set openrouter --stdin</code></pre>
             </div>
             <div class="doc-tab-panel" data-panel="relay">
-              <p>If you use an API relay/proxy (or already maintain a pi <code>~/.pi/agent/models.json</code>), copy it into <code>~/.zpi/agent/models.json</code> and create a minimal <code>~/.zpi/agent/settings.json</code> to skip the onboarding wizard:</p>
+              <p>If you use an API relay/proxy (or already maintain a pi <code>~/.pi/agent/models.json</code>), copy it into <code>~/.zpi/agent/models.json</code> and create a minimal <code>~/.zpi/agent/settings.json</code> to skip the onboarding wizard. OpenAI Chat Completions providers also accept layered <code>temperature</code>, <code>topP</code>, <code>defaultThinkingLevel</code>, <code>reasoningEffortAliases</code>, and guarded <code>extra_body</code> (e.g. OpenRouter upstream pinning):</p>
 <pre><code># ~/.zpi/agent/models.json
 {
   "providers": {
     "my-relay": {
       "baseUrl": "https://relay.example.com/v1",
       "api": "openai-completions",
-      "apiKey": "RELAY_API_KEY",
+      "apiKey": "$RELAY_API_KEY",
+      "temperature": 0.2,
+      "topP": 1,
+      "defaultThinkingLevel": "high",
+      "reasoningEffortAliases": { "off": "none", "high": "high", "max": "max" },
+      "extra_body": { "provider": { "only": ["deepseek"], "allow_fallbacks": false } },
       "models": [
         { "id": "claude-sonnet-4-6", "contextWindow": 200000, "maxTokens": 16384 }
       ]

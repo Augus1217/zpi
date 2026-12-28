@@ -717,6 +717,7 @@ pub const Harness = struct {
             self.selection.thinking_suffix orelse
             (if (saved_thinking) |saved| saved.thinking else null) orelse
             (try self.settings.thinkingFor(a, self.selection.provider, self.selection.model)) orelse
+            self.selection.default_thinking_level orelse
             .off;
         self.explicit_thinking = if (saved_thinking) |saved| saved.explicit_thinking else options.thinking != null;
         // Keep a fresh session lazy until it has conversation content.
@@ -1036,6 +1037,10 @@ pub const Harness = struct {
                 .max_tokens = sel.max_tokens,
                 .context_window = sel.context_window,
                 .thinking_level = thinking,
+                .temperature = sel.temperature,
+                .top_p = sel.top_p,
+                .reasoning_effort_aliases = sel.reasoning_effort_aliases,
+                .extra_body = sel.extra_body,
                 .compat = sel.openai_compat,
             },
             .environ = self.environ,
@@ -1982,7 +1987,7 @@ pub const Harness = struct {
             .default_provider = self.selection.provider,
         });
         const next_thinking = next_selection.thinking_suffix orelse
-            (if (!self.explicit_thinking) (try self.settings.thinkingFor(a, next_selection.provider, next_selection.model)) else null) orelse
+            (if (!self.explicit_thinking) ((try self.settings.thinkingFor(a, next_selection.provider, next_selection.model)) orelse next_selection.default_thinking_level) else null) orelse
             self.thinking_level;
         const next_compaction = try self.settings.compactionFor(a, next_selection.provider, next_selection.model);
         try self.store.setSessionConfig(sessionConfig(next_selection, next_thinking, self.explicit_thinking));
@@ -2292,6 +2297,11 @@ pub const Harness = struct {
         self.openai_client.config.headers = self.selection.headers;
         self.openai_client.config.max_tokens = self.selection.max_tokens;
         self.openai_client.config.context_window = self.selection.context_window;
+        self.openai_client.config.thinking_level = self.thinking_level;
+        self.openai_client.config.temperature = self.selection.temperature;
+        self.openai_client.config.top_p = self.selection.top_p;
+        self.openai_client.config.reasoning_effort_aliases = self.selection.reasoning_effort_aliases;
+        self.openai_client.config.extra_body = self.selection.extra_body;
         self.openai_client.config.compat = self.selection.openai_compat;
 
         self.responses_client.config.endpoint = self.selection.endpoint;
@@ -4297,6 +4307,10 @@ pub const Harness = struct {
         self.openai_client.config.max_tokens = self.selection.max_tokens;
         self.openai_client.config.context_window = self.selection.context_window;
         self.openai_client.config.thinking_level = self.thinking_level;
+        self.openai_client.config.temperature = self.selection.temperature;
+        self.openai_client.config.top_p = self.selection.top_p;
+        self.openai_client.config.reasoning_effort_aliases = self.selection.reasoning_effort_aliases;
+        self.openai_client.config.extra_body = self.selection.extra_body;
         self.openai_client.config.compat = self.selection.openai_compat;
 
         self.responses_client.config.endpoint = self.selection.endpoint;
@@ -4745,6 +4759,7 @@ pub const Harness = struct {
         });
         const thinking = sel.thinking_suffix orelse
             (try self.settings.thinkingFor(a, sel.provider, sel.model)) orelse
+            sel.default_thinking_level orelse
             .off;
         const label = try a.print("fallback:{s}/{s}", .{ sel.provider, sel.model });
 
