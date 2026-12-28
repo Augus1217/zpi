@@ -46,13 +46,13 @@ async function copyToClipboard(text, btn) {
   }, 1500);
 }
 
-// 1. Attach copy buttons to every code block
+// 1. Attach a dedicated copy header bar above every code block (never overlaps long lines)
 document.querySelectorAll(".doc-article pre").forEach((pre) => {
   if (pre.parentElement?.classList.contains("doc-code-wrap")) return;
   const wrap = document.createElement("div");
   wrap.className = "doc-code-wrap";
-  pre.parentNode.insertBefore(wrap, pre);
-  wrap.appendChild(pre);
+  const bar = document.createElement("div");
+  bar.className = "doc-code-bar";
 
   const btn = document.createElement("button");
   btn.type = "button";
@@ -64,7 +64,11 @@ document.querySelectorAll(".doc-article pre").forEach((pre) => {
     const code = pre.querySelector("code");
     copyToClipboard((code ? code.textContent : pre.textContent) || "", btn);
   });
-  wrap.appendChild(btn);
+  bar.appendChild(btn);
+
+  pre.parentNode.insertBefore(wrap, pre);
+  wrap.appendChild(bar);
+  wrap.appendChild(pre);
 });
 
 // 2. Deep-link heading anchors
@@ -226,19 +230,39 @@ function setActiveSection(id) {
 }
 
 if (sections.length > 0) {
-  const observer = new IntersectionObserver(
-    (entries) => {
-      const visible = entries
-        .filter((e) => e.isIntersecting)
-        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-      if (visible.length > 0) {
-        setActiveSection(visible[0].target.id);
+  let scrollRaf = 0;
+  function updateActiveFromScroll() {
+    scrollRaf = 0;
+    const atBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+    if (atBottom) {
+      setActiveSection(sections[sections.length - 1].id);
+      return;
+    }
+    let current = sections[0].id;
+    for (const sec of sections) {
+      if (sec.getBoundingClientRect().top <= 120) {
+        current = sec.id;
+      } else {
+        break;
       }
-    },
-    { rootMargin: "-88px 0px -65% 0px", threshold: 0.01 }
-  );
-  sections.forEach((sec) => observer.observe(sec));
+    }
+    setActiveSection(current);
+  }
+  function scheduleScrollUpdate() {
+    if (!scrollRaf) scrollRaf = requestAnimationFrame(updateActiveFromScroll);
+  }
+
+  window.addEventListener("scroll", scheduleScrollUpdate, { passive: true });
+  window.addEventListener("resize", scheduleScrollUpdate, { passive: true });
+  window.addEventListener("hashchange", () => {
+    const hash = window.location.hash.replace(/^#/, "");
+    if (navLinksById.has(hash)) setActiveSection(hash);
+  });
 
   const initialHash = window.location.hash.replace(/^#/, "");
-  setActiveSection(navLinksById.has(initialHash) ? initialHash : sections[0].id);
+  if (navLinksById.has(initialHash)) {
+    setActiveSection(initialHash);
+  } else {
+    updateActiveFromScroll();
+  }
 }

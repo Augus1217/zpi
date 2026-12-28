@@ -172,10 +172,13 @@ pub fn runChild(
         };
     } else parent_model.selection;
     const child_thinking: zpi.model.ThinkingLevel = request.thinking_level orelse
-        (if (routed_model != null) child_selection.thinking_suffix else null) orelse
-        (if (routed_model != null) (try self.settings.thinkingFor(ctx.allocator, child_selection.provider, child_selection.model)) else null) orelse
-        (if (routed_model != null) child_selection.default_thinking_level else null) orelse
-        parent_model.thinking_level;
+        (if (routed_model != null)
+            child_selection.thinking_suffix orelse
+                (try self.settings.thinkingFor(ctx.allocator, child_selection.provider, child_selection.model)) orelse
+                child_selection.default_thinking_level orelse
+                (if (parent_model.explicit_thinking) parent_model.thinking_level else .off)
+        else
+            parent_model.thinking_level);
 
     var chat: zpi.openai.Client = undefined;
     var responses: zpi.openai_responses.Client = undefined;
@@ -206,7 +209,7 @@ pub fn runChild(
         .child = &child,
         .defs = child_defs,
         .context_window = child_selection.context_window,
-        .settings = self.compaction_settings,
+        .settings = parent_model.compaction_settings,
     };
     child.compaction_hook = .{
         .context = &child_compactor,

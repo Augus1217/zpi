@@ -2,7 +2,7 @@
 
 Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGENT_DIR/settings.json` when `PI_CODING_AGENT_DIR` is set).
 
-- **Format**: Bounded JSONC subset (supports `//` line comments, `/* ... */` block comments, and trailing commas), max size **4 MiB**.
+- **Format**: Bounded JSONC subset (supports `//` line comments and trailing commas; block comments are unsupported), max size **4 MiB**.
 - **Fail-closed validation**: Invalid JSON, wrong field types, or out-of-range values fail startup with `InvalidSettings` rather than silently falling back.
 - **CLI precedence**: Explicit CLI flags always override values from `settings.json`.
 - **Project-local settings**: `<project>/.zpi/agent/settings.json` is never trusted automatically. Only `loadProjectContext: true` is read from it, and only when `--trust-project` is passed (or saved interactively via `/context trust --save`).

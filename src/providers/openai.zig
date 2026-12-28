@@ -353,16 +353,46 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
 
 const max_extra_body_depth: usize = 32;
 
+/// Strict RFC 8259 JSON number grammar validator for raw `.number_string`
+/// values: rejects `+1`, `1_0`, leading zeros (`01`), whitespace, and `NaN`,
+/// while accepting arbitrary-precision valid JSON numbers such as `1e400`.
+fn isValidJsonNumber(s: []const u8) bool {
+    if (s.len == 0) return false;
+    var i: usize = 0;
+    if (s[i] == '-') {
+        i += 1;
+        if (i >= s.len) return false;
+    }
+    if (s[i] == '0') {
+        i += 1;
+    } else if (s[i] >= '1' and s[i] <= '9') {
+        i += 1;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {}
+    } else {
+        return false;
+    }
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        const frac_start = i;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {}
+        if (i == frac_start) return false;
+    }
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        i += 1;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+        const exp_start = i;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {}
+        if (i == exp_start) return false;
+    }
+    return i == s.len;
+}
+
 fn validateExtraBodyValue(value: std.json.Value, depth: usize) !void {
     if (depth >= max_extra_body_depth) return error.InvalidExtraBody;
     switch (value) {
         .null, .bool, .integer, .string => {},
         .float => |f| if (!std.math.isFinite(f)) return error.InvalidExtraBody,
-        .number_string => |s| {
-            if (s.len == 0 or std.mem.trim(u8, s, " \t\r\n").len != s.len) return error.InvalidExtraBody;
-            const parsed = std.fmt.parseFloat(f64, s) catch return error.InvalidExtraBody;
-            if (!std.math.isFinite(parsed)) return error.InvalidExtraBody;
-        },
+        .number_string => |s| if (!isValidJsonNumber(s)) return error.InvalidExtraBody,
         .array => |arr| for (arr.items) |item| try validateExtraBodyValue(item, depth + 1),
         .object => |obj| {
             var it = obj.iterator();

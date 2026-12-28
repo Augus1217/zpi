@@ -712,7 +712,14 @@ pub const Harness = struct {
         if (options.validate_credentials) {
             try config.validateCredentialPresence(self.selection);
         }
-        const saved_thinking = if (options.thinking == null and self.selection.thinking_suffix == null) saved_config else null;
+        const same_saved_route = if (saved_config) |saved|
+            std.mem.eql(u8, saved.provider, self.selection.provider) and std.mem.eql(u8, saved.model, self.selection.model)
+        else
+            false;
+        const saved_thinking = if (options.thinking == null and self.selection.thinking_suffix == null) blk: {
+            const saved = saved_config orelse break :blk null;
+            break :blk if (saved.explicit_thinking or same_saved_route) saved else null;
+        } else null;
         self.thinking_level = options.thinking orelse
             self.selection.thinking_suffix orelse
             (if (saved_thinking) |saved| saved.thinking else null) orelse
@@ -2003,10 +2010,22 @@ pub const Harness = struct {
         return .{ .switched = self.statusSummaryLocked() };
     }
 
-    pub fn snapshotModelConfig(self: *Harness) struct { selection: Selection, thinking_level: zpi.model.ThinkingLevel } {
+    pub const ModelSnapshot = struct {
+        selection: Selection,
+        thinking_level: zpi.model.ThinkingLevel,
+        explicit_thinking: bool,
+        compaction_settings: zpi.compaction.Settings,
+    };
+
+    pub fn snapshotModelConfig(self: *Harness) ModelSnapshot {
         self.model_mutex.lockUncancelable(self.io);
         defer self.model_mutex.unlock(self.io);
-        return .{ .selection = self.selection, .thinking_level = self.thinking_level };
+        return .{
+            .selection = self.selection,
+            .thinking_level = self.thinking_level,
+            .explicit_thinking = self.explicit_thinking,
+            .compaction_settings = self.compaction_settings,
+        };
     }
 
     pub fn setThinking(self: *Harness, arg: []const u8) !zpi.model.ThinkingLevel {
@@ -2404,8 +2423,9 @@ pub const Harness = struct {
 
     pub fn recordSubagentUsageForGeneration(self: *Harness, launched_generation: u64, sel: Selection, usage: zpi.model.Usage, requests: usize) void {
         if (requests == 0 and !hasBillableUsage(usage)) return;
-        const diff_model = !std.mem.eql(u8, sel.provider, self.selection.provider) or
-            !std.mem.eql(u8, sel.model, self.selection.model);
+        const active = self.snapshotModelConfig();
+        const diff_model = !std.mem.eql(u8, sel.provider, active.selection.provider) or
+            !std.mem.eql(u8, sel.model, active.selection.model);
         self.subagent_usage_mutex.lockUncancelable(self.io);
         defer self.subagent_usage_mutex.unlock(self.io);
         if (self.session_generation != launched_generation) return;
@@ -2414,8 +2434,9 @@ pub const Harness = struct {
 
     pub fn recordCompactionUsageWithSelection(self: *Harness, sel: Selection, usage: zpi.model.Usage, requests: usize) void {
         if (requests == 0 and !hasBillableUsage(usage)) return;
-        const diff_model = !std.mem.eql(u8, sel.provider, self.selection.provider) or
-            !std.mem.eql(u8, sel.model, self.selection.model);
+        const active = self.snapshotModelConfig();
+        const diff_model = !std.mem.eql(u8, sel.provider, active.selection.provider) or
+            !std.mem.eql(u8, sel.model, active.selection.model);
         self.subagent_usage_mutex.lockUncancelable(self.io);
         defer self.subagent_usage_mutex.unlock(self.io);
         self.compaction_summary.add(sel.api, sel.cost, usage, requests, diff_model);

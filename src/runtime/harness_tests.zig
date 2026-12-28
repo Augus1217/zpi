@@ -879,6 +879,70 @@ test "switchModel resets implicit defaultThinkingLevel on unconfigured models bu
     try std.testing.expect(h.explicit_thinking);
     _ = try h.switchModel("fixture/plain");
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, h.thinking_level);
+    const snap = h.snapshotModelConfig();
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.high, snap.thinking_level);
+    try std.testing.expect(snap.explicit_thinking);
+    try std.testing.expectEqualStrings("plain", snap.selection.model);
+
+    // Startup `--session <A> --model B` must not inherit A's implicit defaultThinkingLevel,
+    // while an explicitly saved thinking level IS preserved across `--model B`.
+    const implicit_sess = try std.fs.path.join(a, &.{ root, "implicit-think.jsonl" });
+    defer a.free(implicit_sess);
+    {
+        var st = try zpi.session.Store.create(a, io, implicit_sess, root);
+        defer st.deinit();
+        try st.setSessionConfig(.{
+            .provider = "fixture",
+            .model = "thinker",
+            .thinking = .max,
+            .explicit_thinking = false,
+        });
+        _ = try st.appendMessage(.{ .role = .user, .content = &.{.{ .text = "hi" }} });
+    }
+    const h_override = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .session = implicit_sess,
+        .session_dir = root,
+        .models_file = models_path,
+        .provider = "fixture",
+        .model = "plain",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h_override.deinit();
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.off, h_override.thinking_level);
+    try std.testing.expect(!h_override.explicit_thinking);
+
+    const explicit_sess = try std.fs.path.join(a, &.{ root, "explicit-think.jsonl" });
+    defer a.free(explicit_sess);
+    {
+        var st = try zpi.session.Store.create(a, io, explicit_sess, root);
+        defer st.deinit();
+        try st.setSessionConfig(.{
+            .provider = "fixture",
+            .model = "thinker",
+            .thinking = .high,
+            .explicit_thinking = true,
+        });
+        _ = try st.appendMessage(.{ .role = .user, .content = &.{.{ .text = "hi" }} });
+    }
+    const h_explicit = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .session = explicit_sess,
+        .session_dir = root,
+        .models_file = models_path,
+        .provider = "fixture",
+        .model = "plain",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h_explicit.deinit();
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.high, h_explicit.thinking_level);
+    try std.testing.expect(h_explicit.explicit_thinking);
 }
 
 test "turn_error still fires after turn_started when reconcile fails with SessionCommitFailed" {

@@ -146,7 +146,7 @@
               <button class="doc-tab-btn" id="tab-install-windows" data-tab="windows" role="tab" aria-selected="false" aria-controls="panel-install-windows" tabindex="-1" type="button">Windows (Preview)</button>
               <button class="doc-tab-btn" id="tab-install-docker" data-tab="docker" role="tab" aria-selected="false" aria-controls="panel-install-docker" tabindex="-1" type="button">Docker</button>
             </div>
-            <div class="doc-tab-panel active" id="panel-install-shell" data-panel="shell" role="tabpanel" aria-labelledby="tab-install-shell">
+            <div class="doc-tab-panel active" id="panel-install-shell" data-panel="shell" role="tabpanel" aria-labelledby="tab-install-shell" tabindex="0">
 <pre><code># Auto-detects OS/arch, verifies SHA-256, and installs into ~/.local/bin/zpi
 curl -fsSL https://zpiagent.com/install.sh | sh
 
@@ -154,22 +154,22 @@ curl -fsSL https://zpiagent.com/install.sh | sh
 zpi init
 zpi doctor &amp;&amp; zpi</code></pre>
             </div>
-            <div class="doc-tab-panel" id="panel-install-headless" data-panel="headless" role="tabpanel" aria-labelledby="tab-install-headless" hidden>
+            <div class="doc-tab-panel" id="panel-install-headless" data-panel="headless" role="tabpanel" aria-labelledby="tab-install-headless" tabindex="0" hidden>
 <pre><code># Smaller no-TUI Linux binary (1.73–2.15 MB, ~1.01 MB download) for servers, CI &amp; containers
 curl -fsSL https://zpiagent.com/install.sh | ZPI_HEADLESS=1 sh
 # Or pass --headless when running install.sh directly:
 sh install.sh --headless</code></pre>
             </div>
-            <div class="doc-tab-panel" id="panel-install-brew" data-panel="brew" role="tabpanel" aria-labelledby="tab-install-brew" hidden>
+            <div class="doc-tab-panel" id="panel-install-brew" data-panel="brew" role="tabpanel" aria-labelledby="tab-install-brew" tabindex="0" hidden>
 <pre><code>brew install syuchua/tap/zpi
 zpi doctor &amp;&amp; zpi</code></pre>
             </div>
-            <div class="doc-tab-panel" id="panel-install-windows" data-panel="windows" role="tabpanel" aria-labelledby="tab-install-windows" hidden>
+            <div class="doc-tab-panel" id="panel-install-windows" data-panel="windows" role="tabpanel" aria-labelledby="tab-install-windows" tabindex="0" hidden>
 <pre><code>irm https://zpiagent.com/install.ps1 | iex
 zpi doctor
 zpi --shell pwsh</code></pre>
             </div>
-            <div class="doc-tab-panel" id="panel-install-docker" data-panel="docker" role="tabpanel" aria-labelledby="tab-install-docker" hidden>
+            <div class="doc-tab-panel" id="panel-install-docker" data-panel="docker" role="tabpanel" aria-labelledby="tab-install-docker" tabindex="0" hidden>
 <pre><code>docker run --rm -it \
   -e ANTHROPIC_API_KEY \
   -v "$PWD:/workspace" \
@@ -204,7 +204,7 @@ zpi update --only-plugins</code></pre>
               <button class="doc-tab-btn" id="tab-auth-apikey" data-tab="apikey" role="tab" aria-selected="false" aria-controls="panel-auth-apikey" tabindex="-1" type="button">API Key / Env Ref</button>
               <button class="doc-tab-btn" id="tab-auth-relay" data-tab="relay" role="tab" aria-selected="false" aria-controls="panel-auth-relay" tabindex="-1" type="button">Custom Relay (models.json)</button>
             </div>
-            <div class="doc-tab-panel active" id="panel-auth-oauth" data-panel="oauth" role="tabpanel" aria-labelledby="tab-auth-oauth">
+            <div class="doc-tab-panel active" id="panel-auth-oauth" data-panel="oauth" role="tabpanel" aria-labelledby="tab-auth-oauth" tabindex="0">
 <pre><code># Guided onboarding (select provider, OAuth/API key, default model, sandbox check)
 zpi init
 
@@ -215,7 +215,7 @@ zpi auth status
 # Refresh the built-in model catalog from upstream metadata
 zpi models sync</code></pre>
             </div>
-            <div class="doc-tab-panel" id="panel-auth-apikey" data-panel="apikey" role="tabpanel" aria-labelledby="tab-auth-apikey" hidden>
+            <div class="doc-tab-panel" id="panel-auth-apikey" data-panel="apikey" role="tabpanel" aria-labelledby="tab-auth-apikey" tabindex="0" hidden>
 <pre><code># Store an environment variable reference (never persists plaintext secrets)
 zpi auth set anthropic --api-key-env ANTHROPIC_API_KEY
 zpi auth set openai --api-key-env OPENAI_API_KEY
@@ -223,10 +223,10 @@ zpi auth set openai --api-key-env OPENAI_API_KEY
 # Or pipe a key via stdin (avoids shell history exposure)
 printf '%s' "$MY_KEY" | zpi auth set openrouter --stdin</code></pre>
             </div>
-            <div class="doc-tab-panel" id="panel-auth-relay" data-panel="relay" role="tabpanel" aria-labelledby="tab-auth-relay" hidden>
+            <div class="doc-tab-panel" id="panel-auth-relay" data-panel="relay" role="tabpanel" aria-labelledby="tab-auth-relay" tabindex="0" hidden>
               <p>If you use an API relay/proxy (or already maintain a pi <code>~/.pi/agent/models.json</code>), copy it into <code>~/.zpi/agent/models.json</code> and create a minimal <code>~/.zpi/agent/settings.json</code> to skip the onboarding wizard. OpenAI Chat Completions providers also accept layered <code>temperature</code>, <code>topP</code>, <code>defaultThinkingLevel</code>, <code>reasoningEffortAliases</code>, and guarded <code>extra_body</code> (e.g. OpenRouter upstream pinning):</p>
-<pre><code># ~/.zpi/agent/models.json
-{
+              <p><strong><code>~/.zpi/agent/models.json</code></strong></p>
+<pre><code>{
   "providers": {
     "my-relay": {
       "baseUrl": "https://relay.example.com/v1",
@@ -242,10 +242,9 @@ printf '%s' "$MY_KEY" | zpi auth set openrouter --stdin</code></pre>
       ]
     }
   }
-}
-
-# ~/.zpi/agent/settings.json
-{
+}</code></pre>
+              <p><strong><code>~/.zpi/agent/settings.json</code></strong></p>
+<pre><code>{
   "defaultProvider": "my-relay",
   "defaultModel": "claude-sonnet-4-6"
 }</code></pre>
@@ -480,14 +479,14 @@ zpi --unattended \
 
           <div class="doc-callout callout-security">
             <div class="doc-callout-title">Security · Explicit Project Resource Opt-Ins</div>
-            <p>Project-level resources are treated as untrusted data unless explicitly opted in. Use <code>--enable-project-context</code> to load only <code>AGENTS.md</code> / <code>CLAUDE.md</code>; use granular flags for <code>--trust-project-skills</code> (project <code>SKILL.md</code> &amp; declarative <code>tools.json</code>), <code>--trust-project-prompts</code>, and <code>--trust-project-mcp</code>. Passing the aggregate flag <code>--trust-project</code> enables project context together with all three trust flags (skills, prompts, and MCP servers). Built-in <code>web_search</code>, <code>web_fetch</code>, and remote MCP OAuth/HTTP endpoints enforce fail-closed SSRF blocking against loopback and private/link-local ranges.</p>
+            <p>Project-level resources are treated as untrusted data unless explicitly opted in. Pass <code>--enable-project-context</code> (or set <code>loadProjectContext: true</code>) to load <code>AGENTS.md</code> / <code>CLAUDE.md</code>; use granular flags for <code>--trust-project-skills</code> (project <code>SKILL.md</code> &amp; declarative <code>tools.json</code>), <code>--trust-project-prompts</code>, and <code>--trust-project-mcp</code>. Passing the aggregate flag <code>--trust-project</code> enables skills, prompts, and MCP servers together and honors <code>loadProjectContext: true</code> from <code>&lt;project&gt;/.zpi/agent/settings.json</code> (context files still require either <code>--enable-project-context</code> or <code>loadProjectContext: true</code>). Built-in <code>web_search</code>, <code>web_fetch</code>, and remote MCP OAuth/HTTP endpoints enforce fail-closed SSRF blocking against loopback and private/link-local ranges.</p>
           </div>
         </section>
 
         <!-- 11. SETTINGS & CLI -->
         <section id="settings-cli">
           <h2><code>settings.json</code> &amp; CLI Execution Modes</h2>
-          <p>User settings live at <code>~/.zpi/agent/settings.json</code> (bounded JSONC supporting <code>//</code>, <code>/* ... */</code>, and trailing commas; max 4 MiB; fail-closed validation). Explicit CLI flags always override settings.</p>
+          <p>User settings live at <code>~/.zpi/agent/settings.json</code> (bounded JSONC subset supporting <code>//</code> line comments and trailing commas; block comments are unsupported; max 4 MiB; fail-closed validation). Explicit CLI flags always override settings.</p>
 
 <pre><code>{
   "defaultProvider": "anthropic",

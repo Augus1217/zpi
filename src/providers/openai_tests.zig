@@ -964,16 +964,32 @@ test "encodeRequest validates sampling, case-insensitive managed fields, and ext
     try std.testing.expect(parsed.value.object.get("Reasoning_Effort") == null);
     try std.testing.expect(parsed.value.object.get("custom_flag").?.bool);
 
-    // Malformed .number_string in manually constructed extra_body is rejected.
-    var bad_obj: std.json.ObjectMap = .empty;
-    defer bad_obj.deinit(a);
-    try bad_obj.put(a, "bad_num", .{ .number_string = "not-a-number" });
-    try std.testing.expectError(error.InvalidExtraBody, openai.encodeRequest(a, .{
-        .endpoint = "http://127.0.0.1/v1/chat/completions",
-        .model_id = "m",
-        .api_key = "",
-        .extra_body = .{ .object = bad_obj },
-    }, &msgs, &.{}));
+    // Malformed .number_string tokens (including Zig/non-JSON syntax like +1, 1_0, 01) are rejected,
+    // while valid RFC 8259 JSON numbers (including large exponents like 1e400) are accepted.
+    for ([_][]const u8{ "not-a-number", "+1", "1_0", "01", ".5", "1.", "NaN", " 1" }) |bad_tok| {
+        var bad_obj: std.json.ObjectMap = .empty;
+        defer bad_obj.deinit(a);
+        try bad_obj.put(a, "bad_num", .{ .number_string = bad_tok });
+        try std.testing.expectError(error.InvalidExtraBody, openai.encodeRequest(a, .{
+            .endpoint = "http://127.0.0.1/v1/chat/completions",
+            .model_id = "m",
+            .api_key = "",
+            .extra_body = .{ .object = bad_obj },
+        }, &msgs, &.{}));
+    }
+    for ([_][]const u8{ "0", "-0.25e-10", "1e400" }) |good_tok| {
+        var good_obj: std.json.ObjectMap = .empty;
+        defer good_obj.deinit(a);
+        try good_obj.put(a, "big_num", .{ .number_string = good_tok });
+        const ok_body = try openai.encodeRequest(a, .{
+            .endpoint = "http://127.0.0.1/v1/chat/completions",
+            .model_id = "m",
+            .api_key = "",
+            .extra_body = .{ .object = good_obj },
+        }, &msgs, &.{});
+        defer a.free(ok_body);
+        try std.testing.expect(std.mem.indexOf(u8, ok_body, good_tok) != null);
+    }
 }
 
 test "post-finish empty structured content and reasoning deltas are accepted while late text is rejected" {

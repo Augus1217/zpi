@@ -649,20 +649,16 @@ pub fn run(io: std.Io, options: Submit) !void {
                     continue;
                 }
             }
-            const command = next[0 .. std.mem.indexOfAny(u8, next, " \t\r\n") orelse next.len];
-            if (!shouldEchoQueuedFollowup(next, entry.plugin_epoch != null, pasted_images.containsAttachment(next))) {
-                const is_bang = isBangMode(next);
-                if (!submit.fullscreen and !is_bang and (components.autocomplete.isBuiltin(command) or entry.plugin_epoch != null)) {
-                    const safe = try terminal.safeUtf8Alloc(submit.allocator, next);
-                    defer submit.allocator.free(safe);
-                    try tc.write(safe);
-                    try tc.write("\n");
-                }
-                user_message_echoed = !submit.fullscreen and !is_bang and (components.autocomplete.isBuiltin(command) or entry.plugin_epoch != null);
-            } else {
-                try echoSubmittedUserMessage(submit.allocator, th, tc, submit.conversation_view, next);
-                user_message_echoed = true;
-            }
+            user_message_echoed = try processQueuedFollowupEcho(
+                submit.allocator,
+                th,
+                tc,
+                submit.conversation_view,
+                submit.fullscreen,
+                next,
+                entry.plugin_epoch != null,
+                pasted_images.containsAttachment(next),
+            );
             break :blk next;
         } else if (bg_queue.items.len > 0) blk: {
             pending_dialog = null;
@@ -834,15 +830,12 @@ pub fn run(io: std.Io, options: Submit) !void {
                 .color = color,
                 .use_sgr = use_sgr,
             };
-            switch (try @call(.never_inline, handleSlashCommand, .{ &st, text })) {
+            const slash_outcome = try @call(.never_inline, handleSlashCommand, .{ &st, text });
+            resolveTransientOutputAfterSlash(&transient_output_start, slash_outcome);
+            switch (slash_outcome) {
                 .handled => continue,
-                .exit_tui => {
-                    transient_output_start = null;
-                    return;
-                },
-                .run_prompt => {
-                    transient_output_start = null;
-                },
+                .exit_tui => return,
+                .run_prompt => {},
             }
         }
         transient_output_start = null;
@@ -864,6 +857,36 @@ fn shouldEchoQueuedFollowup(next: []const u8, is_plugin: bool, has_attachment: b
     if (is_plugin or has_attachment or isBangMode(next)) return false;
     const command = next[0 .. std.mem.indexOfAny(u8, next, " \t\r\n") orelse next.len];
     return !components.autocomplete.isBuiltin(command);
+}
+
+fn processQueuedFollowupEcho(
+    allocator: std.mem.Allocator,
+    th: theme.Theme,
+    tc: ScreenIo,
+    conversation_view: ?*ConversationView,
+    fullscreen: bool,
+    next: []const u8,
+    is_plugin: bool,
+    has_attachment: bool,
+) !bool {
+    if (!shouldEchoQueuedFollowup(next, is_plugin, has_attachment)) {
+        const command = next[0 .. std.mem.indexOfAny(u8, next, " \t\r\n") orelse next.len];
+        const is_bang = isBangMode(next);
+        const is_local_slash = components.autocomplete.isBuiltin(command) or is_plugin;
+        if (!fullscreen and !is_bang and is_local_slash) {
+            const safe = try terminal.safeUtf8Alloc(allocator, next);
+            defer allocator.free(safe);
+            try tc.write(safe);
+            try tc.write("\n");
+        }
+        return !fullscreen and !is_bang and is_local_slash;
+    }
+    try echoSubmittedUserMessage(allocator, th, tc, conversation_view, next);
+    return true;
+}
+
+fn resolveTransientOutputAfterSlash(transient_start: *?usize, outcome: SlashOutcome) void {
+    if (outcome != .handled) transient_start.* = null;
 }
 
 fn echoSubmittedUserMessage(
@@ -4501,14 +4524,22 @@ test "echoSubmittedUserMessage renders multiline slash prompts into Conversation
     }
 }
 
-test "shouldEchoQueuedFollowup skips bang commands, builtins, plugins, and attachments" {
-    try std.testing.expect(shouldEchoQueuedFollowup("regular prompt", false, false));
-    try std.testing.expect(shouldEchoQueuedFollowup("/skill:review\ncheck auth.zig", false, false));
-    try std.testing.expect(!shouldEchoQueuedFollowup("!git status", false, false));
-    try std.testing.expect(!shouldEchoQueuedFollowup("!!uname -a", false, false));
-    try std.testing.expect(!shouldEchoQueuedFollowup("/help", false, false));
-    try std.testing.expect(!shouldEchoQueuedFollowup("/plugin:mem:list", true, false));
-    try std.testing.expect(!shouldEchoQueuedFollowup("inspect [Image #1]", false, true));
+test "processQueuedFollowupEcho skips bang commands in fullscreen so shell handlers do not double-echo" {
+    const a = std.testing.allocator;
+    const tc = ScreenIo{ .io = std.testing.io, .file = .stdout(), .painter = null };
+    const th = theme.Theme.init(.none);
+    var view = ConversationView.init(a);
+    defer view.deinit();
+
+    try std.testing.expect(!(try processQueuedFollowupEcho(a, th, tc, &view, true, "!git status", false, false)));
+    try std.testing.expect(!(try processQueuedFollowupEcho(a, th, tc, &view, true, "!!uname -a", false, false)));
+    try std.testing.expect(!(try processQueuedFollowupEcho(a, th, tc, &view, true, "/help", false, false)));
+    try std.testing.expect(!(try processQueuedFollowupEcho(a, th, tc, &view, true, "/plugin:mem:list", true, false)));
+    try std.testing.expect(!(try processQueuedFollowupEcho(a, th, tc, &view, true, "inspect [Image #1]", false, true)));
+    try std.testing.expectEqual(@as(usize, 0), view.end());
+
+    try std.testing.expect(try processQueuedFollowupEcho(a, th, tc, &view, true, "/skill:review\ncheck auth.zig", false, false));
+    try std.testing.expect(view.end() > 0);
 }
 
 test "multiline slash prompt dispatched as run_prompt does not arm transient output clearing" {
@@ -4565,8 +4596,9 @@ test "multiline slash prompt dispatched as run_prompt does not arm transient out
         .use_sgr = false,
     };
     const outcome = try handleSlashCommand(&st, prompt);
+    resolveTransientOutputAfterSlash(&transient_start, outcome);
     try std.testing.expectEqual(SlashOutcome.run_prompt, outcome);
-    if (outcome == .run_prompt) transient_start = null;
+    try std.testing.expect(transient_start == null);
 
     try echoSubmittedUserMessage(a, th, tc, &view, prompt);
     try view.appendText("assistant reply\n");

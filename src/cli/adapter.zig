@@ -2338,10 +2338,11 @@ pub const CliAdapter = struct {
                 self.finishThinking() catch {};
                 self.finishMarkdown() catch {};
                 self.status_mutex.lockUncancelable(self.io);
+                const was_active = self.active_turn;
                 self.active_turn = false;
                 self.status_mutex.unlock(self.io);
                 if (self.mode == .interactive) {
-                    self.reportHerdrState("idle") catch {};
+                    if (was_active) self.reportHerdrState("idle") catch {};
                     self.outSegment("\n", "", "") catch {};
                 }
                 if (self.mode == .json) try self.json(.{ .type = "error", .error_code = @errorName(err) });
@@ -2424,9 +2425,10 @@ pub const CliAdapter = struct {
                     if (notice) |line| try self.errSegment(line, "", "");
                     if (is_terminal) {
                         self.status_mutex.lockUncancelable(self.io);
+                        const was_active = self.active_turn;
                         self.active_turn = false;
                         self.status_mutex.unlock(self.io);
-                        self.reportHerdrState("idle") catch {};
+                        if (was_active) self.reportHerdrState("idle") catch {};
                     }
                 }
             },
