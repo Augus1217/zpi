@@ -1271,10 +1271,6 @@ footer {
   position: relative;
   margin: 12px 0 18px;
 }
-.doc-code-wrap pre {
-  margin: 0;
-  padding-right: 68px;
-}
 .doc-article pre {
   background: var(--bg-code);
   border: 1px solid var(--border);
@@ -1286,6 +1282,10 @@ footer {
   line-height: 1.62;
   color: #e4e4e7;
   margin: 12px 0 18px;
+}
+.doc-article .doc-code-wrap pre {
+  margin: 0;
+  padding-right: 68px;
 }
 .doc-copy-btn {
   position: absolute;
@@ -1507,7 +1507,20 @@ footer {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   background: rgba(255, 255, 255, 0.025);
+}
+.doc-table-wrap .doc-table th {
   white-space: nowrap;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 .doc-table td { color: var(--text-muted); }
 .release-card {

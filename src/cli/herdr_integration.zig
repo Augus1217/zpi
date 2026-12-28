@@ -47,8 +47,10 @@ pub fn reportState(
 }
 
 /// Herdr ignores reports whose sequence is at or below the last one it saw,
-/// including after a zpi process restart. Anchor new sequences to wall-clock
-/// time while still advancing strictly within one process.
+/// including after a zpi process restart. Anchoring to wall-clock milliseconds
+/// guarantees strict monotonicity within a single process and provides a
+/// best-effort floor across restarts (same-millisecond restarts or backward
+/// host clock jumps are not coordinated across processes).
 fn nextSeq(seq: *std.atomic.Value(u64), now_ms: i64) u64 {
     const floor: u64 = if (now_ms > 0) @intCast(now_ms) else 0;
     _ = seq.fetchMax(floor, .monotonic);
@@ -95,4 +97,11 @@ test "herdr report sequence tracks wall clock across restarts" {
 
     const d = nextSeq(&restarted, 1_600_000_000_000);
     try std.testing.expectEqual(c + 1, d);
+
+    // Best-effort cross-process behavior: same-millisecond or backward-clock
+    // restarts still stay strictly monotonic within the new process.
+    var same_ms: std.atomic.Value(u64) = .init(0);
+    const e = nextSeq(&same_ms, 1_700_000_000_000);
+    try std.testing.expectEqual(a, e);
+    try std.testing.expectEqual(e + 1, nextSeq(&same_ms, 1_699_999_999_000));
 }

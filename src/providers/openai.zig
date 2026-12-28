@@ -49,12 +49,12 @@ pub const ReasoningEffortAliases = struct {
     pub fn resolve(self: ReasoningEffortAliases, level: model.ThinkingLevel) ?[]const u8 {
         return switch (level) {
             .off => self.off,
-            .minimal => self.minimal orelse self.low orelse "minimal",
-            .low => self.low orelse self.minimal orelse "low",
-            .medium => self.medium orelse self.high orelse "medium",
-            .high => self.high orelse self.medium orelse "high",
-            .xhigh => self.xhigh orelse self.max orelse self.high orelse "high",
-            .max => self.max orelse self.xhigh orelse self.high orelse "high",
+            .minimal => self.minimal orelse "minimal",
+            .low => self.low orelse "low",
+            .medium => self.medium orelse "medium",
+            .high => self.high orelse "high",
+            .xhigh => self.xhigh orelse "high",
+            .max => self.max orelse "high",
         };
     }
 };
@@ -220,10 +220,12 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
     try json.objectField(@tagName(config.compat.max_tokens_field));
     try json.write(try context_budget.clampMaxTokens(allocator, projected, tools, config.context_window, config.max_tokens));
     if (config.temperature) |temperature| {
+        if (!std.math.isFinite(temperature) or temperature < 0 or temperature > 2) return error.InvalidTemperature;
         try json.objectField("temperature");
         try json.write(temperature);
     }
     if (config.top_p) |top_p| {
+        if (!std.math.isFinite(top_p) or top_p < 0 or top_p > 1) return error.InvalidTopP;
         try json.objectField("top_p");
         try json.write(top_p);
     }
@@ -349,12 +351,33 @@ pub fn encodeRequest(allocator: std.mem.Allocator, config: Config, messages: []c
     return out.toOwnedSlice();
 }
 
+const max_extra_body_depth: usize = 32;
+
+fn validateExtraBodyValue(value: std.json.Value, depth: usize) !void {
+    if (depth >= max_extra_body_depth) return error.InvalidExtraBody;
+    switch (value) {
+        .null, .bool, .integer, .string => {},
+        .float => |f| if (!std.math.isFinite(f)) return error.InvalidExtraBody,
+        .number_string => |s| {
+            if (s.len == 0 or std.mem.trim(u8, s, " \t\r\n").len != s.len) return error.InvalidExtraBody;
+            const parsed = std.fmt.parseFloat(f64, s) catch return error.InvalidExtraBody;
+            if (!std.math.isFinite(parsed)) return error.InvalidExtraBody;
+        },
+        .array => |arr| for (arr.items) |item| try validateExtraBodyValue(item, depth + 1),
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |entry| try validateExtraBodyValue(entry.value_ptr.*, depth + 1);
+        },
+    }
+}
+
 fn writeExtraBody(json: *std.json.Stringify, extra_body: ?std.json.Value) !void {
     const body = extra_body orelse return;
     if (body != .object) return error.InvalidExtraBody;
     var it = body.object.iterator();
     while (it.next()) |entry| {
         if (isManagedRequestField(entry.key_ptr.*)) continue;
+        try validateExtraBodyValue(entry.value_ptr.*, 1);
         try json.objectField(entry.key_ptr.*);
         try json.write(entry.value_ptr.*);
     }
@@ -377,7 +400,7 @@ fn isManagedRequestField(name: []const u8) bool {
         "functions",
         "function_call",
     };
-    for (managed) |managed_field| if (std.mem.eql(u8, name, managed_field)) return true;
+    for (managed) |managed_field| if (std.ascii.eqlIgnoreCase(name, managed_field)) return true;
     return false;
 }
 
@@ -584,13 +607,7 @@ pub const Decoder = struct {
                 if (finish) |reason| try self.setFinish(reason.string);
                 for ([_][]const u8{ "content", "reasoning_content", "reasoning", "reasoning_text", "tool_calls" }) |key| {
                     if (delta.object.get(key)) |v| {
-                        // OpenRouter/DeepSeek repeat empty delta fields on the
-                        // terminal and usage chunks after a finish_reason.
-                        const empty = if (std.mem.eql(u8, key, "tool_calls"))
-                            v == .array and v.array.items.len == 0
-                        else
-                            v == .string and v.string.len == 0;
-                        if (v != .null and !empty) return error.DataAfterFinish;
+                        if (!try isEmptyPostFinishField(key, v)) return error.DataAfterFinish;
                     }
                 }
                 continue;
@@ -701,6 +718,39 @@ pub const Decoder = struct {
 fn field(obj: std.json.Value, key: []const u8) ?std.json.Value {
     const value = obj.object.get(key) orelse return null;
     return if (value == .null) null else value;
+}
+
+fn isEmptyPostFinishField(key: []const u8, v: std.json.Value) !bool {
+    if (v == .null) return true;
+    if (std.mem.eql(u8, key, "tool_calls")) {
+        return v == .array and v.array.items.len == 0;
+    }
+    if (std.mem.eql(u8, key, "content")) {
+        return switch (v) {
+            .string => |s| s.len == 0,
+            .array => |parts| blk: {
+                for (parts.items) |part| {
+                    if (part != .object) return error.InvalidResponse;
+                    const kind = field(part, "type") orelse return error.InvalidResponse;
+                    const text = field(part, "text") orelse return error.InvalidResponse;
+                    if (kind != .string or !std.mem.eql(u8, kind.string, "text") or text != .string) return error.InvalidResponse;
+                    if (text.string.len > 0) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+    // reasoning_content / reasoning / reasoning_text
+    return switch (v) {
+        .string => |s| s.len == 0,
+        .object => blk: {
+            const text = field(v, "text") orelse return error.InvalidResponse;
+            if (text != .string) return error.InvalidResponse;
+            break :blk text.string.len == 0;
+        },
+        else => false,
+    };
 }
 
 fn reasoningDelta(delta: std.json.Value) !?[]const u8 {

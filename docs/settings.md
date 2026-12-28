@@ -92,7 +92,7 @@ Custom provider entries in `~/.zpi/agent/models.json` accept the following optio
 | `topP` | `number` | Nucleus sampling `top_p` from `0` to `1`. Sent for OpenAI Chat Completions providers. |
 | `defaultThinkingLevel` | `string` | Default reasoning level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) when neither CLI/session nor `settings.json` selects one. |
 | `reasoningEffortAliases` | `Record<string, string \| null>` | Maps Zpi thinking levels to wire `reasoning_effort` values for OpenAI Chat Completions. A `null` value clears an inherited alias; without an `off` alias, `off` omits `reasoning_effort`. |
-| `extra_body` | `object` | Additional OpenAI Chat Completions request fields merged after Zpi-managed fields. Managed keys (`model`, `messages`, `stream`, `stream_options`, `store`, `max_tokens`, `max_completion_tokens`, `temperature`, `top_p`, `reasoning_effort`, `tools`, `tool_choice`, `functions`, `function_call`) are ignored if present. |
+| `extra_body` | `object` | Additional OpenAI Chat Completions request fields merged after Zpi-managed fields (max nesting depth 32). Managed keys (`model`, `messages`, `stream`, `stream_options`, `store`, `max_tokens`, `max_completion_tokens`, `temperature`, `top_p`, `reasoning_effort`, `tools`, `tool_choice`, `functions`, `function_call`) are ignored case-insensitively if present. |
 
 Example with OpenRouter upstream pinning and reasoning-effort aliases:
 

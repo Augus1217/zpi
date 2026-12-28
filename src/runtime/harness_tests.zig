@@ -796,12 +796,19 @@ test "newSession and switching sessions via resumeSession clear todo_store while
     , .{});
     defer parsed.deinit();
 
-    // 1. Fresh pending_create session: `/new` early-return path still clears todo_store.
+    // 1. Fresh pending_create session with plugin_count > 0 hits the actual early-return
+    // fast path (session_generation unchanged) and must still clear todo_store.
+    try std.testing.expect(h.store.pending_create);
+    const gen_before = h.currentSessionGeneration();
+    h.plugin_count = 1;
+    defer h.plugin_count = 0;
     try h.todo_store.replaceFromValue(io, a, parsed.value);
     var footer_buf: [96]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), h.todoCount());
     try std.testing.expect(h.formatTodoFooter(&footer_buf).len > 0);
     _ = try h.newSession();
+    h.plugin_count = 0;
+    try std.testing.expectEqual(gen_before, h.currentSessionGeneration());
     try std.testing.expectEqual(@as(usize, 0), h.todoCount());
     try std.testing.expectEqual(@as(usize, 0), h.formatTodoFooter(&footer_buf).len);
 
@@ -821,4 +828,117 @@ test "newSession and switching sessions via resumeSession clear todo_store while
     _ = try h.resumeSession(s2_path);
     try std.testing.expectEqual(@as(usize, 0), h.todoCount());
     try std.testing.expectEqual(@as(usize, 0), h.formatTodoFooter(&footer_buf).len);
+}
+
+test "switchModel resets implicit defaultThinkingLevel on unconfigured models but preserves explicit thinking" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, a);
+    defer a.free(cwd);
+    const root = try std.fs.path.resolveAlloc(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(root);
+    const models_path = try std.fs.path.join(a, &.{ root, "models.json" });
+    defer a.free(models_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = models_path,
+        .data =
+        \\{"providers":{"fixture":{"api":"openai-completions","baseUrl":"http://127.0.0.1/v1","apiKey":"k","models":[{"id":"thinker","defaultThinkingLevel":"max"},{"id":"plain"}]}}}
+        ,
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .session_dir = root,
+        .models_file = models_path,
+        .provider = "fixture",
+        .model = "thinker",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.max, h.thinking_level);
+    try std.testing.expect(!h.explicit_thinking);
+
+    // Switching to an unconfigured model drops the previous model's implicit default.
+    _ = try h.switchModel("fixture/plain");
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.off, h.thinking_level);
+
+    // Switching back picks up thinker's implicit default again.
+    _ = try h.switchModel("fixture/thinker");
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.max, h.thinking_level);
+
+    // Once the user sets an explicit level, switching preserves it.
+    _ = try h.setThinking("high");
+    try std.testing.expect(h.explicit_thinking);
+    _ = try h.switchModel("fixture/plain");
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.high, h.thinking_level);
+}
+
+test "turn_error still fires after turn_started when reconcile fails with SessionCommitFailed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, a);
+    defer a.free(cwd);
+    const root = try std.fs.path.resolveAlloc(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(root);
+
+    const Recorder = struct {
+        started: usize = 0,
+        errors: usize = 0,
+        last_err: ?anyerror = null,
+        fn emit(ctx: *anyopaque, event: Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (event) {
+                .turn_started => self.started += 1,
+                .turn_error => |err| {
+                    self.errors += 1;
+                    self.last_err = err;
+                },
+                else => {},
+            }
+        }
+    };
+    const FailingProvider = struct {
+        runtime: *agent.Agent,
+        fn run(ctx: *anyopaque, _: std.mem.Allocator, _: []const zpi.model.Message, _: []const zpi.model.ToolDefinition, _: zpi.model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.runtime.commit_failed = true;
+            return error.ProviderHttpError;
+        }
+    };
+
+    var rec: Recorder = .{};
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .session_dir = root,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "test-key",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, .{ .context = &rec, .emit = Recorder.emit });
+    defer h.deinit();
+
+    var failing = FailingProvider{ .runtime = &h.runtime };
+    h.runtime.provider = .{ .context = &failing, .run_fn = FailingProvider.run };
+    h.runtime.retry.enabled = false;
+
+    const err = h.submit("trigger commit failure");
+    try std.testing.expectError(error.SessionCommitFailed, err);
+    try std.testing.expectEqual(@as(usize, 1), rec.started);
+    try std.testing.expectEqual(@as(usize, 1), rec.errors);
+    try std.testing.expectEqual(@as(?anyerror, error.SessionCommitFailed), rec.last_err);
 }

@@ -1,23 +1,48 @@
 // Interactive behaviors for Zpi documentation portal
 
+const liveRegion = document.getElementById("docLiveRegion");
+function announceStatus(message) {
+  if (!liveRegion) return;
+  liveRegion.textContent = "";
+  requestAnimationFrame(() => {
+    liveRegion.textContent = message;
+  });
+}
+
 async function copyToClipboard(text, btn) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
+  let ok = false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+  }
+  if (!ok) {
     const ta = document.createElement("textarea");
     ta.value = text;
     ta.setAttribute("readonly", "");
     ta.style.position = "fixed";
     ta.style.opacity = "0";
     document.body.appendChild(ta);
-    ta.select();
-    document.execCommand("copy");
-    document.body.removeChild(ta);
+    try {
+      ta.select();
+      ok = Boolean(document.execCommand("copy"));
+    } catch {
+      ok = false;
+    } finally {
+      document.body.removeChild(ta);
+    }
   }
-  const prev = btn.textContent;
-  btn.textContent = "Copied!";
-  setTimeout(() => {
-    btn.textContent = prev;
+
+  const orig = btn.dataset.origLabel || "Copy";
+  if (btn._copyTimer) clearTimeout(btn._copyTimer);
+  btn.textContent = ok ? "Copied!" : "Copy failed";
+  announceStatus(ok ? "Copied code snippet to clipboard." : "Could not copy code snippet.");
+  btn._copyTimer = setTimeout(() => {
+    btn.textContent = orig;
+    btn._copyTimer = null;
   }, 1500);
 }
 
@@ -32,6 +57,7 @@ document.querySelectorAll(".doc-article pre").forEach((pre) => {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "doc-copy-btn";
+  btn.dataset.origLabel = "Copy";
   btn.textContent = "Copy";
   btn.setAttribute("aria-label", "Copy code snippet");
   btn.addEventListener("click", () => {
@@ -53,43 +79,68 @@ document.querySelectorAll(".doc-article section[id] > h2, .doc-article h3[id]").
   heading.appendChild(link);
 });
 
-// 3. Tabbed code/config blocks
+// 3. Accessible tabbed code/config blocks (ARIA tabs + roving tabindex + arrow keys)
 document.querySelectorAll("[data-doc-tabs]").forEach((group) => {
   const buttons = Array.from(group.querySelectorAll(".doc-tab-btn"));
   const panels = Array.from(group.querySelectorAll(".doc-tab-panel"));
-  buttons.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.tab;
-      buttons.forEach((b) => {
-        const active = b.dataset.tab === target;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", active ? "true" : "false");
-      });
-      panels.forEach((p) => {
-        p.classList.toggle("active", p.dataset.panel === target);
-      });
+
+  function activateTab(targetBtn, focus) {
+    const target = targetBtn.dataset.tab;
+    buttons.forEach((b) => {
+      const active = b.dataset.tab === target;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+      b.tabIndex = active ? 0 : -1;
+    });
+    panels.forEach((p) => {
+      const active = p.dataset.panel === target;
+      p.classList.toggle("active", active);
+      p.hidden = !active;
+    });
+    if (focus) targetBtn.focus();
+  }
+
+  buttons.forEach((btn, idx) => {
+    btn.addEventListener("click", () => activateTab(btn, false));
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        activateTab(buttons[(idx + 1) % buttons.length], true);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        activateTab(buttons[(idx - 1 + buttons.length) % buttons.length], true);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        activateTab(buttons[0], true);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        activateTab(buttons[buttons.length - 1], true);
+      }
     });
   });
 });
 
-// 4. Mobile TOC drawer toggle
+// 4. Unified mobile TOC drawer state
 const tocToggle = document.getElementById("docTocToggle");
 const sidebar = document.getElementById("docSidebar");
+
+function setSidebarOpen(open) {
+  if (!sidebar) return;
+  sidebar.classList.toggle("open", open);
+  if (tocToggle) {
+    tocToggle.setAttribute("aria-expanded", open ? "true" : "false");
+    const chevron = tocToggle.querySelector("[data-chevron]");
+    if (chevron) chevron.textContent = open ? "▲" : "▼";
+  }
+}
+
 if (tocToggle && sidebar) {
   tocToggle.addEventListener("click", () => {
-    const isOpen = sidebar.classList.toggle("open");
-    tocToggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
-    const chevron = tocToggle.querySelector("[data-chevron]");
-    if (chevron) chevron.textContent = isOpen ? "▲" : "▼";
+    setSidebarOpen(!sidebar.classList.contains("open"));
   });
   sidebar.querySelectorAll(".doc-nav-link").forEach((a) => {
     a.addEventListener("click", () => {
-      if (window.innerWidth <= 960) {
-        sidebar.classList.remove("open");
-        tocToggle.setAttribute("aria-expanded", "false");
-        const chevron = tocToggle.querySelector("[data-chevron]");
-        if (chevron) chevron.textContent = "▼";
-      }
+      if (window.innerWidth <= 960) setSidebarOpen(false);
     });
   });
 }
@@ -141,12 +192,12 @@ if (searchInput) {
     const typing = tag === "INPUT" || tag === "TEXTAREA" || document.activeElement?.isContentEditable;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      if (sidebar && window.innerWidth <= 960) sidebar.classList.add("open");
+      if (window.innerWidth <= 960) setSidebarOpen(true);
       searchInput.focus();
       searchInput.select();
     } else if (e.key === "/" && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      if (sidebar && window.innerWidth <= 960) sidebar.classList.add("open");
+      if (window.innerWidth <= 960) setSidebarOpen(true);
       searchInput.focus();
     }
   });

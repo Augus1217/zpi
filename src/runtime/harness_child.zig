@@ -154,6 +154,7 @@ pub fn runChild(
         }
     }
 
+    const parent_model = self.snapshotModelConfig();
     const routed_model: ?[]const u8 = request.model orelse
         (if (request.read_only) self.settings.routing.subagent_read_only else null) orelse
         self.settings.routing.subagent;
@@ -162,19 +163,19 @@ pub fn runChild(
             .model = req_model,
             .endpoint = self.endpoint_override,
             .api_key = self.api_key_override,
-            .override_for_provider = self.selection.provider,
+            .override_for_provider = parent_model.selection.provider,
             .models_file = self.models_file,
-            .default_provider = self.selection.provider,
+            .default_provider = parent_model.selection.provider,
         }) catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => return err,
             else => return error.InvalidSubagentModel,
         };
-    } else self.selection;
+    } else parent_model.selection;
     const child_thinking: zpi.model.ThinkingLevel = request.thinking_level orelse
         (if (routed_model != null) child_selection.thinking_suffix else null) orelse
         (if (routed_model != null) (try self.settings.thinkingFor(ctx.allocator, child_selection.provider, child_selection.model)) else null) orelse
         (if (routed_model != null) child_selection.default_thinking_level else null) orelse
-        self.thinking_level;
+        parent_model.thinking_level;
 
     var chat: zpi.openai.Client = undefined;
     var responses: zpi.openai_responses.Client = undefined;

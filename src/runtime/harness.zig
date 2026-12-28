@@ -1987,8 +1987,12 @@ pub const Harness = struct {
             .default_provider = self.selection.provider,
         });
         const next_thinking = next_selection.thinking_suffix orelse
-            (if (!self.explicit_thinking) ((try self.settings.thinkingFor(a, next_selection.provider, next_selection.model)) orelse next_selection.default_thinking_level) else null) orelse
-            self.thinking_level;
+            (if (self.explicit_thinking)
+                self.thinking_level
+            else
+                (try self.settings.thinkingFor(a, next_selection.provider, next_selection.model)) orelse
+                    next_selection.default_thinking_level orelse
+                    .off);
         const next_compaction = try self.settings.compactionFor(a, next_selection.provider, next_selection.model);
         try self.store.setSessionConfig(sessionConfig(next_selection, next_thinking, self.explicit_thinking));
         self.selection = next_selection;
@@ -1999,7 +2003,15 @@ pub const Harness = struct {
         return .{ .switched = self.statusSummaryLocked() };
     }
 
+    pub fn snapshotModelConfig(self: *Harness) struct { selection: Selection, thinking_level: zpi.model.ThinkingLevel } {
+        self.model_mutex.lockUncancelable(self.io);
+        defer self.model_mutex.unlock(self.io);
+        return .{ .selection = self.selection, .thinking_level = self.thinking_level };
+    }
+
     pub fn setThinking(self: *Harness, arg: []const u8) !zpi.model.ThinkingLevel {
+        self.model_mutex.lockUncancelable(self.io);
+        defer self.model_mutex.unlock(self.io);
         if (arg.len == 0) return self.thinking_level;
         const level = zpi.model.ThinkingLevel.parse(arg) orelse return error.InvalidThinkingLevel;
         try self.store.setSessionConfig(sessionConfig(self.selection, level, true));
@@ -2187,6 +2199,8 @@ pub const Harness = struct {
         self.store = next_store;
         self.runtime = staged;
         if (saved) |value| {
+            self.model_mutex.lockUncancelable(self.io);
+            defer self.model_mutex.unlock(self.io);
             self.selection = selection;
             self.thinking_level = value.thinking;
             self.explicit_thinking = value.explicit_thinking;
@@ -2281,14 +2295,17 @@ pub const Harness = struct {
     }
 
     pub fn reloadAuth(self: *Harness) !void {
+        const current = self.snapshotModelConfig();
         const a = self.arena.allocator();
         const refreshed = try config.load(a, self.io, self.environ, .{
-            .provider = self.selection.provider,
-            .model = self.selection.model,
+            .provider = current.selection.provider,
+            .model = current.selection.model,
             .endpoint = self.endpoint_override,
             .api_key = self.api_key_override,
             .models_file = self.models_file,
         });
+        self.model_mutex.lockUncancelable(self.io);
+        defer self.model_mutex.unlock(self.io);
         self.selection = refreshed;
         self.applySelectionToClients();
     }
@@ -4215,9 +4232,12 @@ pub const Harness = struct {
         try self.emitEvent(.turn_started);
         const preparation_started = zpi.model.Timing.start(self.runtime.timing, self.io);
         self.runtime.promptMessage(message, .{ .context = self, .emit = agentEmitErased }) catch |err| {
-            try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
-            try self.emitEvent(.{ .turn_error = err });
-            return err;
+            var final_err = err;
+            self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased }) catch |reconcile_err| {
+                if (final_err != error.SessionCommitFailed) final_err = reconcile_err;
+            };
+            self.emitEvent(.{ .turn_error = final_err }) catch {};
+            return final_err;
         };
         zpi.model.Timing.finish(self.runtime.timing, self.io, preparation_started, "prompt_to_settlement_including_turn");
         var final_text: []const u8 = "";

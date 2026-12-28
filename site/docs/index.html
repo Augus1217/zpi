@@ -139,14 +139,14 @@
           <p>Official release archives are SHA-256 verified for macOS (arm64/x64), Linux (x64/arm64, glibc &amp; musl, full and headless no-TUI), and Windows x64 Preview.</p>
 
           <div class="doc-tabs" data-doc-tabs>
-            <div class="doc-tab-list" role="tablist">
-              <button class="doc-tab-btn active" data-tab="shell" role="tab" aria-selected="true" type="button">Shell (macOS / Linux)</button>
-              <button class="doc-tab-btn" data-tab="headless" role="tab" aria-selected="false" type="button">Linux Headless</button>
-              <button class="doc-tab-btn" data-tab="brew" role="tab" aria-selected="false" type="button">Homebrew</button>
-              <button class="doc-tab-btn" data-tab="windows" role="tab" aria-selected="false" type="button">Windows (Preview)</button>
-              <button class="doc-tab-btn" data-tab="docker" role="tab" aria-selected="false" type="button">Docker</button>
+            <div class="doc-tab-list" role="tablist" aria-label="Installation methods">
+              <button class="doc-tab-btn active" id="tab-install-shell" data-tab="shell" role="tab" aria-selected="true" aria-controls="panel-install-shell" tabindex="0" type="button">Shell (macOS / Linux)</button>
+              <button class="doc-tab-btn" id="tab-install-headless" data-tab="headless" role="tab" aria-selected="false" aria-controls="panel-install-headless" tabindex="-1" type="button">Linux Headless</button>
+              <button class="doc-tab-btn" id="tab-install-brew" data-tab="brew" role="tab" aria-selected="false" aria-controls="panel-install-brew" tabindex="-1" type="button">Homebrew</button>
+              <button class="doc-tab-btn" id="tab-install-windows" data-tab="windows" role="tab" aria-selected="false" aria-controls="panel-install-windows" tabindex="-1" type="button">Windows (Preview)</button>
+              <button class="doc-tab-btn" id="tab-install-docker" data-tab="docker" role="tab" aria-selected="false" aria-controls="panel-install-docker" tabindex="-1" type="button">Docker</button>
             </div>
-            <div class="doc-tab-panel active" data-panel="shell">
+            <div class="doc-tab-panel active" id="panel-install-shell" data-panel="shell" role="tabpanel" aria-labelledby="tab-install-shell">
 <pre><code># Auto-detects OS/arch, verifies SHA-256, and installs into ~/.local/bin/zpi
 curl -fsSL https://zpiagent.com/install.sh | sh
 
@@ -154,22 +154,22 @@ curl -fsSL https://zpiagent.com/install.sh | sh
 zpi init
 zpi doctor &amp;&amp; zpi</code></pre>
             </div>
-            <div class="doc-tab-panel" data-panel="headless">
+            <div class="doc-tab-panel" id="panel-install-headless" data-panel="headless" role="tabpanel" aria-labelledby="tab-install-headless" hidden>
 <pre><code># Smaller no-TUI Linux binary (1.73–2.15 MB, ~1.01 MB download) for servers, CI &amp; containers
 curl -fsSL https://zpiagent.com/install.sh | ZPI_HEADLESS=1 sh
 # Or pass --headless when running install.sh directly:
 sh install.sh --headless</code></pre>
             </div>
-            <div class="doc-tab-panel" data-panel="brew">
+            <div class="doc-tab-panel" id="panel-install-brew" data-panel="brew" role="tabpanel" aria-labelledby="tab-install-brew" hidden>
 <pre><code>brew install syuchua/tap/zpi
 zpi doctor &amp;&amp; zpi</code></pre>
             </div>
-            <div class="doc-tab-panel" data-panel="windows">
+            <div class="doc-tab-panel" id="panel-install-windows" data-panel="windows" role="tabpanel" aria-labelledby="tab-install-windows" hidden>
 <pre><code>irm https://zpiagent.com/install.ps1 | iex
 zpi doctor
 zpi --shell pwsh</code></pre>
             </div>
-            <div class="doc-tab-panel" data-panel="docker">
+            <div class="doc-tab-panel" id="panel-install-docker" data-panel="docker" role="tabpanel" aria-labelledby="tab-install-docker" hidden>
 <pre><code>docker run --rm -it \
   -e ANTHROPIC_API_KEY \
   -v "$PWD:/workspace" \
@@ -199,12 +199,12 @@ zpi update --only-plugins</code></pre>
           <p>Zpi speaks native wire protocols for <strong>Anthropic</strong> (Messages + prompt caching + extended thinking), <strong>OpenAI</strong> (Responses &amp; Chat Completions), <strong>Google Gemini</strong> (SSE + thinking), <strong>DeepSeek</strong>, <strong>OpenRouter</strong>, <strong>Ollama</strong>, and any OpenAI- or Anthropic-compatible relay endpoint. All credential files are written atomically with owner-only <code>0600</code> permissions under <code>~/.zpi/agent/</code> (or <code>$PI_CODING_AGENT_DIR</code>).</p>
 
           <div class="doc-tabs" data-doc-tabs>
-            <div class="doc-tab-list" role="tablist">
-              <button class="doc-tab-btn active" data-tab="oauth" role="tab" aria-selected="true" type="button">Interactive &amp; OAuth</button>
-              <button class="doc-tab-btn" data-tab="apikey" role="tab" aria-selected="false" type="button">API Key / Env Ref</button>
-              <button class="doc-tab-btn" data-tab="relay" role="tab" aria-selected="false" type="button">Custom Relay (models.json)</button>
+            <div class="doc-tab-list" role="tablist" aria-label="Authentication methods">
+              <button class="doc-tab-btn active" id="tab-auth-oauth" data-tab="oauth" role="tab" aria-selected="true" aria-controls="panel-auth-oauth" tabindex="0" type="button">Interactive &amp; OAuth</button>
+              <button class="doc-tab-btn" id="tab-auth-apikey" data-tab="apikey" role="tab" aria-selected="false" aria-controls="panel-auth-apikey" tabindex="-1" type="button">API Key / Env Ref</button>
+              <button class="doc-tab-btn" id="tab-auth-relay" data-tab="relay" role="tab" aria-selected="false" aria-controls="panel-auth-relay" tabindex="-1" type="button">Custom Relay (models.json)</button>
             </div>
-            <div class="doc-tab-panel active" data-panel="oauth">
+            <div class="doc-tab-panel active" id="panel-auth-oauth" data-panel="oauth" role="tabpanel" aria-labelledby="tab-auth-oauth">
 <pre><code># Guided onboarding (select provider, OAuth/API key, default model, sandbox check)
 zpi init
 
@@ -215,7 +215,7 @@ zpi auth status
 # Refresh the built-in model catalog from upstream metadata
 zpi models sync</code></pre>
             </div>
-            <div class="doc-tab-panel" data-panel="apikey">
+            <div class="doc-tab-panel" id="panel-auth-apikey" data-panel="apikey" role="tabpanel" aria-labelledby="tab-auth-apikey" hidden>
 <pre><code># Store an environment variable reference (never persists plaintext secrets)
 zpi auth set anthropic --api-key-env ANTHROPIC_API_KEY
 zpi auth set openai --api-key-env OPENAI_API_KEY
@@ -223,7 +223,7 @@ zpi auth set openai --api-key-env OPENAI_API_KEY
 # Or pipe a key via stdin (avoids shell history exposure)
 printf '%s' "$MY_KEY" | zpi auth set openrouter --stdin</code></pre>
             </div>
-            <div class="doc-tab-panel" data-panel="relay">
+            <div class="doc-tab-panel" id="panel-auth-relay" data-panel="relay" role="tabpanel" aria-labelledby="tab-auth-relay" hidden>
               <p>If you use an API relay/proxy (or already maintain a pi <code>~/.pi/agent/models.json</code>), copy it into <code>~/.zpi/agent/models.json</code> and create a minimal <code>~/.zpi/agent/settings.json</code> to skip the onboarding wizard. OpenAI Chat Completions providers also accept layered <code>temperature</code>, <code>topP</code>, <code>defaultThinkingLevel</code>, <code>reasoningEffortAliases</code>, and guarded <code>extra_body</code> (e.g. OpenRouter upstream pinning):</p>
 <pre><code># ~/.zpi/agent/models.json
 {
@@ -261,7 +261,7 @@ printf '%s' "$MY_KEY" | zpi auth set openrouter --stdin</code></pre>
         <!-- 4. TUI WORKFLOWS -->
         <section id="tui-workflows">
           <h2>Interactive TUI, Slash Commands &amp; Shortcuts</h2>
-          <p>Zpi launches a retained-diff fullscreen TUI (<code>--tui-mode fullscreen</code>, or <code>--tui-mode inline</code> for scrollback-native output) with Markdown syntax highlighting, CJK-aware tables, inline diffs, mouse selection, OSC 52 clipboard fallback, and live mid-turn steering.</p>
+          <p>Zpi launches a retained-diff fullscreen TUI (<code>--tui-mode fullscreen</code>, or <code>--tui-mode regular</code> for scrollback-native output) with Markdown syntax highlighting, CJK-aware tables, inline diffs, mouse selection, OSC 52 clipboard fallback, and live mid-turn steering.</p>
 
           <h3 id="tui-slash-commands">Slash Command Reference</h3>
           <div class="doc-table-wrap">
@@ -480,7 +480,7 @@ zpi --unattended \
 
           <div class="doc-callout callout-security">
             <div class="doc-callout-title">Security · Explicit Project Resource Opt-Ins</div>
-            <p>Project-level resources are treated as untrusted data unless explicitly opted in: <code>--trust-project</code> (<code>AGENTS.md</code> / <code>CLAUDE.md</code>), <code>--trust-project-skills</code> (project <code>SKILL.md</code> &amp; declarative <code>tools.json</code>), <code>--trust-project-prompts</code>, and <code>--trust-project-mcp</code>. Built-in <code>web_search</code>, <code>web_fetch</code>, and remote MCP OAuth/HTTP endpoints enforce fail-closed SSRF blocking against loopback and private/link-local ranges.</p>
+            <p>Project-level resources are treated as untrusted data unless explicitly opted in. Use <code>--enable-project-context</code> to load only <code>AGENTS.md</code> / <code>CLAUDE.md</code>; use granular flags for <code>--trust-project-skills</code> (project <code>SKILL.md</code> &amp; declarative <code>tools.json</code>), <code>--trust-project-prompts</code>, and <code>--trust-project-mcp</code>. Passing the aggregate flag <code>--trust-project</code> enables project context together with all three trust flags (skills, prompts, and MCP servers). Built-in <code>web_search</code>, <code>web_fetch</code>, and remote MCP OAuth/HTTP endpoints enforce fail-closed SSRF blocking against loopback and private/link-local ranges.</p>
           </div>
         </section>
 
@@ -540,9 +540,9 @@ zpi --unattended \
                 <tr><th>Invocation</th><th>Mode</th><th>Typical Use Case</th></tr>
               </thead>
               <tbody>
-                <tr><td><code>zpi</code></td><td>Interactive Fullscreen TUI</td><td>Daily coding sessions (<code>--tui-mode inline</code> for scrollback mode)</td></tr>
+                <tr><td><code>zpi</code></td><td>Interactive Fullscreen TUI</td><td>Daily coding sessions (<code>--tui-mode regular</code> for scrollback mode)</td></tr>
                 <tr><td><code>zpi -p "prompt"</code></td><td>Single-Shot Print</td><td>Scripts, shell pipelines, quick queries (<code>--no-session</code> for ephemeral runs)</td></tr>
-                <tr><td><code>zpi --mode json -p "..."</code></td><td>JSON Event Stream</td><td>Structured CI/automation parsing (pair with <code>--output-schema</code>)</td></tr>
+                <tr><td><code>zpi --mode json "..."</code></td><td>JSON Event Stream</td><td>Structured CI/automation parsing (pair with <code>--output-schema</code>)</td></tr>
                 <tr><td><code>zpi --mode rpc</code></td><td>JSONL RPC v1</td><td>Embedding Zpi from TypeScript/Python SDKs or web backends</td></tr>
                 <tr><td><code>zpi --mode acp</code></td><td>Agent Client Protocol v1</td><td>Native editor integration (Zed, Neovim, JetBrains, VS Code ACP clients)</td></tr>
               </tbody>
@@ -659,6 +659,7 @@ zpi doctor</code></pre>
       </div>
     </footer>
   </main>
+  <div id="docLiveRegion" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script type="module" src="/src/docs.js"></script>
 </body>
 </html>

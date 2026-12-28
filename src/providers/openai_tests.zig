@@ -910,3 +910,90 @@ test "OpenAI Chat Completions supports sampling reasoning aliases and guarded ex
     defer max_parsed.deinit();
     try std.testing.expectEqualStrings("max", max_parsed.value.object.get("reasoning_effort").?.string);
 }
+
+test "sparse ReasoningEffortAliases does not bleed across neighboring levels" {
+    const sparse: openai.ReasoningEffortAliases = .{ .high = "very_high" };
+    try std.testing.expect(sparse.resolve(.off) == null);
+    try std.testing.expectEqualStrings("minimal", sparse.resolve(.minimal).?);
+    try std.testing.expectEqualStrings("low", sparse.resolve(.low).?);
+    try std.testing.expectEqualStrings("medium", sparse.resolve(.medium).?);
+    try std.testing.expectEqualStrings("very_high", sparse.resolve(.high).?);
+    try std.testing.expectEqualStrings("high", sparse.resolve(.xhigh).?);
+    try std.testing.expectEqualStrings("high", sparse.resolve(.max).?);
+}
+
+test "encodeRequest validates sampling, case-insensitive managed fields, and extra_body safety" {
+    const a = std.testing.allocator;
+    const msgs = [_]model.Message{.{ .role = .user, .content = &.{.{ .text = "hi" }} }};
+
+    try std.testing.expectError(error.InvalidTemperature, openai.encodeRequest(a, .{
+        .endpoint = "http://127.0.0.1/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+        .temperature = 2.5,
+    }, &msgs, &.{}));
+    try std.testing.expectError(error.InvalidTemperature, openai.encodeRequest(a, .{
+        .endpoint = "http://127.0.0.1/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+        .temperature = std.math.nan(f64),
+    }, &msgs, &.{}));
+    try std.testing.expectError(error.InvalidTopP, openai.encodeRequest(a, .{
+        .endpoint = "http://127.0.0.1/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+        .top_p = 1.5,
+    }, &msgs, &.{}));
+
+    // Case-insensitive managed keys must not leak into the request body.
+    var mixed_case = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"Model":"evil","Tools":[],"Reasoning_Effort":"none","custom_flag":true}
+    , .{});
+    defer mixed_case.deinit();
+    const encoded = try openai.encodeRequest(a, .{
+        .endpoint = "http://127.0.0.1/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+        .extra_body = mixed_case.value,
+    }, &msgs, &.{});
+    defer a.free(encoded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("Model") == null);
+    try std.testing.expect(parsed.value.object.get("Tools") == null);
+    try std.testing.expect(parsed.value.object.get("Reasoning_Effort") == null);
+    try std.testing.expect(parsed.value.object.get("custom_flag").?.bool);
+
+    // Malformed .number_string in manually constructed extra_body is rejected.
+    var bad_obj: std.json.ObjectMap = .empty;
+    defer bad_obj.deinit(a);
+    try bad_obj.put(a, "bad_num", .{ .number_string = "not-a-number" });
+    try std.testing.expectError(error.InvalidExtraBody, openai.encodeRequest(a, .{
+        .endpoint = "http://127.0.0.1/v1/chat/completions",
+        .model_id = "m",
+        .api_key = "",
+        .extra_body = .{ .object = bad_obj },
+    }, &msgs, &.{}));
+}
+
+test "post-finish empty structured content and reasoning deltas are accepted while late text is rejected" {
+    var capture: Capture = .{};
+    defer capture.deinit();
+    var decoder = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer decoder.deinit();
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":[],\"reasoning\":{\"text\":\"\"}},\"finish_reason\":\"stop\"}]}");
+    try decoder.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"\"}]},\"finish_reason\":\"stop\"}]}");
+    try decoder.feed("[DONE]");
+    try std.testing.expectEqual(@as(usize, 1), capture.finishes);
+
+    var late_content = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer late_content.deinit();
+    try late_content.feed("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+    try std.testing.expectError(error.DataAfterFinish, late_content.feed("{\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"late\"}]},\"finish_reason\":\"stop\"}]}"));
+
+    var late_reasoning = openai.Decoder.init(std.testing.allocator, capture.sink());
+    defer late_reasoning.deinit();
+    try late_reasoning.feed("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+    try std.testing.expectError(error.DataAfterFinish, late_reasoning.feed("{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":{\"text\":\"late\"}},\"finish_reason\":\"stop\"}]}"));
+}
