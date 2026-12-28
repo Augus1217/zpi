@@ -197,6 +197,176 @@ pub const StartupResources = struct {
     }
 };
 
+pub const RoutedUsageSummary = struct {
+    usage: zpi.model.Usage = .{},
+    requests: usize = 0,
+    total_tokens: u64 = 0,
+    estimated_usd: f64 = 0.0,
+    has_unpriced: bool = false,
+    mixed_models: bool = false,
+
+    pub fn add(
+        self: *RoutedUsageSummary,
+        api: Api,
+        cost: ?ModelCost,
+        u: zpi.model.Usage,
+        reqs: usize,
+        different_model: bool,
+    ) void {
+        self.usage.input_tokens +|= u.input_tokens;
+        self.usage.output_tokens +|= u.output_tokens;
+        self.usage.cache_read_tokens +|= u.cache_read_tokens;
+        self.usage.cache_write_tokens +|= u.cache_write_tokens;
+        self.usage.total_tokens +|= u.total_tokens;
+        self.requests +|= reqs;
+        self.total_tokens +|= totalTokensForApi(api, u);
+        if (cost) |pricing| {
+            self.estimated_usd += pricing.estimateUsdForApi(api, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens);
+        } else if (reqs > 0 or u.input_tokens > 0 or u.output_tokens > 0) {
+            self.has_unpriced = true;
+        }
+        if (different_model) self.mixed_models = true;
+    }
+};
+
+pub fn hasBillableUsage(u: zpi.model.Usage) bool {
+    return u.input_tokens > 0 or u.output_tokens > 0 or u.cache_read_tokens > 0 or u.cache_write_tokens > 0;
+}
+
+pub const SessionUsageTracker = struct {
+    primary: RoutedUsageSummary = .{},
+    fallback: RoutedUsageSummary = .{},
+    primary_cache_gross_usd: f64 = 0.0,
+    primary_cache_net_usd: f64 = 0.0,
+    primary_key_buf: [192]u8 = undefined,
+    primary_key_len: usize = 0,
+    primary_api: ?Api = null,
+    req_usage: zpi.model.Usage = .{},
+    req_api: ?Api = null,
+    req_cost: ?ModelCost = null,
+    req_is_fallback: bool = false,
+
+    pub const Snapshot = struct {
+        primary: RoutedUsageSummary,
+        fallback: RoutedUsageSummary,
+        primary_cache_gross_usd: f64,
+        primary_cache_net_usd: f64,
+        primary_differs_from_current: bool,
+    };
+
+    fn matchesRecordedPrimary(self: *const SessionUsageTracker, provider: []const u8, model: []const u8, api: Api) bool {
+        if (self.primary_key_len == 0) return true;
+        var buf: [192]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "{s}\x00{s}", .{ provider, model }) catch return false;
+        if (!std.mem.eql(u8, self.primary_key_buf[0..self.primary_key_len], key)) return false;
+        if (self.primary_api) |pa| if (pa != api) return false;
+        return true;
+    }
+
+    pub fn beginRequest(
+        self: *SessionUsageTracker,
+        primary_provider: []const u8,
+        primary_model: []const u8,
+        serving_provider: []const u8,
+        serving_model: []const u8,
+        serving_api: Api,
+        serving_cost: ?ModelCost,
+    ) void {
+        self.flushActive();
+        const is_fb = !std.mem.eql(u8, serving_provider, primary_provider) or !std.mem.eql(u8, serving_model, primary_model);
+        self.req_is_fallback = is_fb;
+        self.req_api = serving_api;
+        self.req_cost = serving_cost;
+        if (is_fb) {
+            self.fallback.requests +|= 1;
+            self.fallback.mixed_models = true;
+            if (serving_cost == null) self.fallback.has_unpriced = true;
+        } else {
+            self.primary.requests +|= 1;
+            if (serving_cost == null) self.primary.has_unpriced = true;
+            if (self.primary_key_len == 0) {
+                if (std.fmt.bufPrint(&self.primary_key_buf, "{s}\x00{s}", .{ serving_provider, serving_model })) |k| {
+                    self.primary_key_len = k.len;
+                } else |_| {}
+                self.primary_api = serving_api;
+            } else if (!self.matchesRecordedPrimary(serving_provider, serving_model, serving_api)) {
+                self.primary.mixed_models = true;
+            }
+        }
+    }
+
+    pub fn updateActiveUsage(self: *SessionUsageTracker, usage: zpi.model.Usage) void {
+        self.req_usage = .{
+            .input_tokens = usage.input_tokens,
+            .output_tokens = usage.output_tokens,
+            .cache_read_tokens = usage.cache_read_tokens,
+            .cache_write_tokens = usage.cache_write_tokens,
+            .total_tokens = usage.total_tokens,
+        };
+    }
+
+    pub fn flushActive(self: *SessionUsageTracker) void {
+        if (hasBillableUsage(self.req_usage)) {
+            const api = self.req_api orelse .openai_completions;
+            if (self.req_is_fallback) {
+                self.fallback.add(api, self.req_cost, self.req_usage, 0, true);
+            } else {
+                self.primary.add(api, self.req_cost, self.req_usage, 0, false);
+                if (self.req_cost) |pricing| if (self.req_usage.cache_read_tokens > 0) {
+                    const sav = pricing.estimateCacheSavingsUsd(self.req_usage.cache_read_tokens, self.req_usage.cache_write_tokens);
+                    self.primary_cache_gross_usd += sav.gross_usd;
+                    self.primary_cache_net_usd += sav.net_usd;
+                };
+            }
+        }
+        self.req_usage = .{};
+    }
+
+    pub fn reset(self: *SessionUsageTracker) void {
+        self.* = .{};
+    }
+
+    pub fn snapshot(
+        self: *const SessionUsageTracker,
+        current_provider: []const u8,
+        current_model: []const u8,
+        current_api: Api,
+    ) Snapshot {
+        var prim = self.primary;
+        var fb = self.fallback;
+        var sav_gross = self.primary_cache_gross_usd;
+        var sav_net = self.primary_cache_net_usd;
+        if (hasBillableUsage(self.req_usage)) {
+            const api = self.req_api orelse current_api;
+            if (self.req_is_fallback) {
+                fb.add(api, self.req_cost, self.req_usage, 0, true);
+            } else {
+                prim.add(api, self.req_cost, self.req_usage, 0, false);
+                if (self.req_cost) |pricing| if (self.req_usage.cache_read_tokens > 0) {
+                    const sav = pricing.estimateCacheSavingsUsd(self.req_usage.cache_read_tokens, self.req_usage.cache_write_tokens);
+                    sav_gross += sav.gross_usd;
+                    sav_net += sav.net_usd;
+                };
+            }
+        }
+        const differs = prim.requests > 0 and !self.matchesRecordedPrimary(current_provider, current_model, current_api);
+        return .{
+            .primary = prim,
+            .fallback = fb,
+            .primary_cache_gross_usd = sav_gross,
+            .primary_cache_net_usd = sav_net,
+            .primary_differs_from_current = differs,
+        };
+    }
+};
+
+pub fn totalTokensForApi(api: Api, u: zpi.model.Usage) u64 {
+    return switch (api) {
+        .anthropic_messages => u.input_tokens +| u.output_tokens +| u.cache_read_tokens +| u.cache_write_tokens,
+        .openai_completions, .openai_responses, .gemini_generate_content => u.input_tokens +| u.output_tokens,
+    };
+}
+
 pub const StatusSummary = struct {
     provider: []const u8,
     model: []const u8,
@@ -271,6 +441,10 @@ pub const Harness = struct {
     prompt_cache_key_buf: [32]u8 = undefined,
     prompt_cache_key_len: usize = 0,
     provider: zpi.model.Provider,
+    fallback_state: ?*RouteClients = null,
+    fallback_cursor: usize = 0,
+    no_proxy: bool = false,
+    session_generation: u64 = 0,
     store: zpi.session.Store,
     mcp_clients: []zpi.mcp.Client,
     mcp_started: usize,
@@ -280,6 +454,7 @@ pub const Harness = struct {
     session_mcp_cancel: ?zpi.model.Cancel = null,
     allow_loopback_web_fetch: bool = false,
     discovered_skills: []Skill,
+    trust_project_skills: bool = false,
     skills_prompt: []const u8,
     discovered_templates: []const Template,
     discovered_mcp_prompts: []const zpi.mcp_tools.DiscoveredPrompt = &.{},
@@ -345,10 +520,8 @@ pub const Harness = struct {
     checkpoint_mutex: std.Io.Mutex = .init,
     checkpoints: checkpoint.Store = .{},
     subagent_usage_mutex: std.Io.Mutex = .init,
-    subagent_usage: zpi.model.Usage = .{},
-    subagent_requests: usize = 0,
-    compaction_usage: zpi.model.Usage = .{},
-    compaction_requests: usize = 0,
+    subagent_summary: RoutedUsageSummary = .{},
+    compaction_summary: RoutedUsageSummary = .{},
     subagent_manager: subagent.AsyncManager = .{},
     subagent_session_seq: std.atomic.Value(usize) = .init(1),
     approval: ?*const fn (?*anyopaque, zpi.security.Request) anyerror!zpi.security.ApprovalOutcome = null,
@@ -521,7 +694,9 @@ pub const Harness = struct {
             break :blk opened;
         };
         errdefer self.store.deinit();
+        errdefer self.checkpoints.deinit(gpa);
         self.cwd = cwd;
+        self.loadPersistedCheckpoints();
 
         const saved_config = self.store.session_config;
         const saved_route = if (options.provider == null and options.model == null) saved_config else null;
@@ -568,17 +743,17 @@ pub const Harness = struct {
         self.mcp_clients = try a.alloc(zpi.mcp.Client, options.mcp_servers.len);
         errdefer for (self.mcp_clients[0..self.mcp_started]) |*client| client.deinit();
 
-        self.discovered_skills = try skills.discover(
-            a,
-            io,
-            host_cwd,
-            cwd,
-            home,
-            environ.get("PI_CODING_AGENT_DIR"),
-            options.skills,
-            options.trust_project or options.trust_project_skills,
-            !options.no_skills,
-        );
+        self.trust_project_skills = options.trust_project or options.trust_project_skills;
+        self.discovered_skills = try skills.discoverWithOptions(a, io, .{
+            .launch_cwd = host_cwd,
+            .cwd = cwd,
+            .home = home,
+            .agent_dir_env = environ.get("PI_CODING_AGENT_DIR"),
+            .settings_paths = self.settings.skill_paths,
+            .explicit_paths = options.skills,
+            .trust_project = self.trust_project_skills,
+            .enabled = !options.no_skills,
+        });
         errdefer skills.freeSkills(a, self.discovered_skills);
         self.skills_prompt = try skills.formatPrompt(a, self.discovered_skills);
 
@@ -612,7 +787,8 @@ pub const Harness = struct {
         delegation.* = .{
             .parent = self,
             .run_child = runChildErased,
-            .record_usage = recordSubagentUsageErased,
+            .record_usage = null,
+            .session_generation_fn = currentSessionGenerationErased,
             .async_manager = &self.subagent_manager,
             .gpa = gpa,
             .fail_stop = self.unattended,
@@ -739,6 +915,13 @@ pub const Harness = struct {
             .context = self,
             .pop_steering = popSteeringErased,
         };
+        if (self.settings.routing.fallbacks.len > 0) {
+            self.runtime.fallback_hook = .{
+                .context = self,
+                .next = fallbackNextErased,
+                .release = fallbackReleaseErased,
+            };
+        }
         self.runtime.before_tool_context = self;
         self.runtime.before_tool_execute = beforeToolExecuteErased;
         self.runtime.before_tool_gate = beforeToolGateErased;
@@ -827,87 +1010,113 @@ pub const Harness = struct {
         };
     }
 
+    pub fn configureClientBundle(
+        self: *Harness,
+        sel: Selection,
+        thinking: zpi.model.ThinkingLevel,
+        cancel: ?zpi.model.Cancel,
+        prompt_cache_key: ?[]const u8,
+        openai_out: *zpi.openai.Client,
+        responses_out: *zpi.openai_responses.Client,
+        anthropic_out: *zpi.anthropic.Client,
+        gemini_out: *zpi.gemini.Client,
+    ) void {
+        const proxy_policy: zpi.openai.ProxyPolicy = if (self.no_proxy) .none else .system;
+        const resp_proxy: zpi.openai_responses.ProxyPolicy = if (self.no_proxy) .none else .system;
+        const anth_proxy: zpi.anthropic.ProxyPolicy = if (self.no_proxy) .none else .system;
+        const gem_proxy: zpi.gemini.ProxyPolicy = if (self.no_proxy) .none else .system;
+
+        openai_out.* = .{
+            .io = self.io,
+            .config = .{
+                .endpoint = sel.endpoint,
+                .model_id = sel.model,
+                .api_key = sel.api_key,
+                .headers = sel.headers,
+                .max_tokens = sel.max_tokens,
+                .context_window = sel.context_window,
+                .thinking_level = thinking,
+                .compat = sel.openai_compat,
+            },
+            .environ = self.environ,
+            .proxy_policy = proxy_policy,
+            .http_pool = &self.http_pool,
+            .cancel = cancel,
+        };
+        responses_out.* = .{
+            .io = self.io,
+            .config = .{
+                .endpoint = sel.endpoint,
+                .model_id = sel.model,
+                .api_key = sel.api_key,
+                .headers = sel.headers,
+                .max_tokens = sel.max_tokens,
+                .context_window = sel.context_window,
+                .thinking_level = thinking,
+                .codex_backend = std.mem.eql(u8, sel.provider, "openai-codex"),
+                .prompt_cache_key = prompt_cache_key,
+            },
+            .environ = self.environ,
+            .proxy_policy = resp_proxy,
+            .http_pool = &self.http_pool,
+            .cancel = cancel,
+        };
+        anthropic_out.* = .{
+            .io = self.io,
+            .config = .{
+                .endpoint = sel.endpoint,
+                .model_id = sel.model,
+                .api_key = sel.api_key,
+                .use_oauth_bearer = sel.use_oauth_bearer,
+                .headers = sel.headers,
+                .max_tokens = sel.max_tokens,
+                .context_window = sel.context_window,
+                .thinking_level = thinking,
+            },
+            .environ = self.environ,
+            .proxy_policy = anth_proxy,
+            .http_pool = &self.http_pool,
+            .cancel = cancel,
+        };
+        gemini_out.* = .{
+            .io = self.io,
+            .config = .{
+                .endpoint = sel.endpoint,
+                .model_id = sel.model,
+                .api_key = sel.api_key,
+                .use_oauth_bearer = sel.use_oauth_bearer,
+                .headers = sel.headers,
+                .max_tokens = sel.max_tokens,
+                .context_window = sel.context_window,
+                .thinking_level = thinking,
+            },
+            .environ = self.environ,
+            .proxy_policy = gem_proxy,
+            .http_pool = &self.http_pool,
+            .cancel = cancel,
+        };
+    }
+
     fn initProviderClients(
         self: *Harness,
         io: std.Io,
         environ: *const std.process.Environ.Map,
         options: Options,
     ) void {
-        const proxy_policy: zpi.openai.ProxyPolicy = if (options.no_proxy) .none else .system;
-        const resp_proxy: zpi.openai_responses.ProxyPolicy = if (options.no_proxy) .none else .system;
-        const anth_proxy: zpi.anthropic.ProxyPolicy = if (options.no_proxy) .none else .system;
-        const gem_proxy: zpi.gemini.ProxyPolicy = if (options.no_proxy) .none else .system;
-
-        self.openai_client = .{
-            .io = io,
-            .config = .{
-                .endpoint = self.selection.endpoint,
-                .model_id = self.selection.model,
-                .api_key = self.selection.api_key,
-                .headers = self.selection.headers,
-                .max_tokens = self.selection.max_tokens,
-                .context_window = self.selection.context_window,
-                .thinking_level = self.thinking_level,
-                .compat = self.selection.openai_compat,
-            },
-            .environ = environ,
-            .proxy_policy = proxy_policy,
-            .http_pool = &self.http_pool,
-            .cancel = options.cancel_token,
-        };
+        _ = io;
+        _ = environ;
+        self.no_proxy = options.no_proxy;
         self.refreshPromptCacheKey();
-        self.responses_client = .{
-            .io = io,
-            .config = .{
-                .endpoint = self.selection.endpoint,
-                .model_id = self.selection.model,
-                .api_key = self.selection.api_key,
-                .headers = self.selection.headers,
-                .max_tokens = self.selection.max_tokens,
-                .context_window = self.selection.context_window,
-                .thinking_level = self.thinking_level,
-                .codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex"),
-                .prompt_cache_key = self.promptCacheKey(),
-            },
-            .environ = environ,
-            .proxy_policy = resp_proxy,
-            .http_pool = &self.http_pool,
-            .cancel = options.cancel_token,
-        };
-        self.anthropic_client = .{
-            .io = io,
-            .config = .{
-                .endpoint = self.selection.endpoint,
-                .model_id = self.selection.model,
-                .api_key = self.selection.api_key,
-                .use_oauth_bearer = self.selection.use_oauth_bearer,
-                .headers = self.selection.headers,
-                .max_tokens = self.selection.max_tokens,
-                .context_window = self.selection.context_window,
-                .thinking_level = self.thinking_level,
-            },
-            .environ = environ,
-            .proxy_policy = anth_proxy,
-            .http_pool = &self.http_pool,
-            .cancel = options.cancel_token,
-        };
-        self.gemini_client = .{
-            .io = io,
-            .config = .{
-                .endpoint = self.selection.endpoint,
-                .model_id = self.selection.model,
-                .api_key = self.selection.api_key,
-                .use_oauth_bearer = self.selection.use_oauth_bearer,
-                .headers = self.selection.headers,
-                .max_tokens = self.selection.max_tokens,
-                .context_window = self.selection.context_window,
-                .thinking_level = self.thinking_level,
-            },
-            .environ = environ,
-            .proxy_policy = gem_proxy,
-            .http_pool = &self.http_pool,
-            .cancel = options.cancel_token,
-        };
+        self.configureClientBundle(
+            self.selection,
+            self.thinking_level,
+            options.cancel_token,
+            self.promptCacheKey(),
+            &self.openai_client,
+            &self.responses_client,
+            &self.anthropic_client,
+            &self.gemini_client,
+        );
         self.provider = switch (self.selection.api) {
             .openai_completions => self.openai_client.provider(),
             .openai_responses => self.responses_client.provider(),
@@ -1279,6 +1488,10 @@ pub const Harness = struct {
         self.checkpoints.deinit(self.gpa);
         self.todo_store.deinit(self.gpa);
         self.context_store.deinit();
+        if (self.fallback_state) |fb| {
+            fb.destroy(self.gpa);
+            self.fallback_state = null;
+        }
         for (self.steering_queue.items) |msg| self.gpa.free(msg.text);
         self.steering_queue.deinit(self.gpa);
         self.runtime.deinit();
@@ -1482,6 +1695,10 @@ pub const Harness = struct {
         return harness_status.formatPluginsStatusAlloc(self, a);
     }
 
+    pub fn formatSkillsStatusAlloc(self: *const Harness, a: std.mem.Allocator) ![]u8 {
+        return harness_status.formatSkillsStatusAlloc(self, a);
+    }
+
     pub fn formatMcpStatusAlloc(self: *const Harness, a: std.mem.Allocator, probe: bool) ![]u8 {
         return harness_status.formatMcpStatusAlloc(self, a, probe);
     }
@@ -1619,6 +1836,28 @@ pub const Harness = struct {
         self.emitEvent(.{ .performance = .{ .phase = phase, .elapsed_ns = elapsed_ns } }) catch {};
     }
 
+    pub fn activeServingStatus(self: *Harness) StatusSummary {
+        self.model_mutex.lockUncancelable(self.io);
+        defer self.model_mutex.unlock(self.io);
+        const sel = self.activeServingSelection();
+        return .{
+            .provider = sel.provider,
+            .model = sel.model,
+            .api = sel.api,
+            .thinking_level = self.thinking_level,
+            .cwd = self.cwd,
+            .context_window = sel.context_window,
+            .cost = sel.cost,
+            .hide_thinking_block = self.settings.hide_thinking_block,
+            .quiet_startup = self.settings.quiet_startup,
+        };
+    }
+
+    fn activeServingSelection(self: *const Harness) Selection {
+        if (self.fallback_state) |fb| return fb.selection;
+        return self.selection;
+    }
+
     pub fn statusSummary(self: *Harness) StatusSummary {
         self.model_mutex.lockUncancelable(self.io);
         defer self.model_mutex.unlock(self.io);
@@ -1682,7 +1921,8 @@ pub const Harness = struct {
             list.deinit(allocator);
         }
         for (self.discovered_skills) |skill| {
-            try list.append(allocator, try std.fmt.allocPrint(allocator, "/skill:{s}", .{skill.name}));
+            if (!skill.user_invocable) continue;
+            try list.append(allocator, try allocator.print("/skill:{s}", .{skill.name}));
         }
         for (self.discovered_templates) |tmpl| {
             try list.append(allocator, try std.fmt.allocPrint(allocator, "/{s}", .{tmpl.name}));
@@ -1813,6 +2053,7 @@ pub const Harness = struct {
         staged.observation_masking = self.runtime.observation_masking;
         staged.compaction_hook = self.runtime.compaction_hook;
         staged.steering_hook = self.runtime.steering_hook;
+        staged.fallback_hook = self.runtime.fallback_hook;
         staged.before_tool_context = self;
         staged.before_tool_execute = beforeToolExecuteErased;
         staged.before_tool_gate = beforeToolGateErased;
@@ -1847,10 +2088,9 @@ pub const Harness = struct {
         self.checkpoints.clear(self.gpa);
         self.checkpoint_mutex.unlock(self.io);
         self.subagent_usage_mutex.lockUncancelable(self.io);
-        self.subagent_usage = .{};
-        self.subagent_requests = 0;
-        self.compaction_usage = .{};
-        self.compaction_requests = 0;
+        self.subagent_summary = .{};
+        self.compaction_summary = .{};
+        self.session_generation +%= 1;
         self.subagent_usage_mutex.unlock(self.io);
         return self.statusSummary();
     }
@@ -1917,6 +2157,7 @@ pub const Harness = struct {
         staged.observation_masking = self.runtime.observation_masking;
         staged.compaction_hook = self.runtime.compaction_hook;
         staged.steering_hook = self.runtime.steering_hook;
+        staged.fallback_hook = self.runtime.fallback_hook;
         staged.before_tool_context = self;
         staged.before_tool_execute = beforeToolExecuteErased;
         staged.before_tool_gate = beforeToolGateErased;
@@ -1950,6 +2191,12 @@ pub const Harness = struct {
         self.expireSessionGrants();
         self.usage_anchor = null;
         self.context_store.clear();
+        self.loadPersistedCheckpoints();
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        self.subagent_summary = .{};
+        self.compaction_summary = .{};
+        self.session_generation +%= 1;
+        self.subagent_usage_mutex.unlock(self.io);
         installed = true;
         self.replacePluginScope("resume");
         try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
@@ -2110,28 +2357,50 @@ pub const Harness = struct {
         };
     }
 
-    fn recordSubagentUsageErased(parent: *anyopaque, usage: subagent.Usage, requests: usize) void {
+    pub fn currentSessionGeneration(self: *Harness) u64 {
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        defer self.subagent_usage_mutex.unlock(self.io);
+        return self.session_generation;
+    }
+
+    fn currentSessionGenerationErased(parent: *anyopaque) u64 {
         const self: *Harness = @ptrCast(@alignCast(parent));
-        self.subagent_usage_mutex.lockUncancelable(self.io);
-        defer self.subagent_usage_mutex.unlock(self.io);
-        self.subagent_usage.input_tokens +|= usage.inputTokens;
-        self.subagent_usage.output_tokens +|= usage.outputTokens;
-        self.subagent_usage.cache_read_tokens +|= usage.cacheReadTokens;
-        self.subagent_usage.cache_write_tokens +|= usage.cacheWriteTokens;
-        self.subagent_usage.total_tokens +|= usage.totalTokens;
-        self.subagent_requests +|= requests;
+        return self.currentSessionGeneration();
     }
 
-    pub fn subagentUsageSummary(self: *Harness) struct { usage: zpi.model.Usage, requests: usize } {
-        self.subagent_usage_mutex.lockUncancelable(self.io);
-        defer self.subagent_usage_mutex.unlock(self.io);
-        return .{ .usage = self.subagent_usage, .requests = self.subagent_requests };
+    pub fn recordSubagentUsageWithSelection(self: *Harness, sel: Selection, usage: zpi.model.Usage, requests: usize) void {
+        self.recordSubagentUsageForGeneration(self.currentSessionGeneration(), sel, usage, requests);
     }
 
-    pub fn compactionUsageSummary(self: *Harness) struct { usage: zpi.model.Usage, requests: usize } {
+    pub fn recordSubagentUsageForGeneration(self: *Harness, launched_generation: u64, sel: Selection, usage: zpi.model.Usage, requests: usize) void {
+        if (requests == 0 and !hasBillableUsage(usage)) return;
+        const diff_model = !std.mem.eql(u8, sel.provider, self.selection.provider) or
+            !std.mem.eql(u8, sel.model, self.selection.model);
         self.subagent_usage_mutex.lockUncancelable(self.io);
         defer self.subagent_usage_mutex.unlock(self.io);
-        return .{ .usage = self.compaction_usage, .requests = self.compaction_requests };
+        if (self.session_generation != launched_generation) return;
+        self.subagent_summary.add(sel.api, sel.cost, usage, requests, diff_model);
+    }
+
+    pub fn recordCompactionUsageWithSelection(self: *Harness, sel: Selection, usage: zpi.model.Usage, requests: usize) void {
+        if (requests == 0 and !hasBillableUsage(usage)) return;
+        const diff_model = !std.mem.eql(u8, sel.provider, self.selection.provider) or
+            !std.mem.eql(u8, sel.model, self.selection.model);
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        defer self.subagent_usage_mutex.unlock(self.io);
+        self.compaction_summary.add(sel.api, sel.cost, usage, requests, diff_model);
+    }
+
+    pub fn subagentUsageSummary(self: *Harness) RoutedUsageSummary {
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        defer self.subagent_usage_mutex.unlock(self.io);
+        return self.subagent_summary;
+    }
+
+    pub fn compactionUsageSummary(self: *Harness) RoutedUsageSummary {
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        defer self.subagent_usage_mutex.unlock(self.io);
+        return self.compaction_summary;
     }
 
     fn runChildErased(parent: *anyopaque, ctx: agent.ToolContext, request: subagent.Request, sink: agent.Sink) anyerror!subagent.ChildOutput {
@@ -2705,7 +2974,7 @@ pub const Harness = struct {
         if (path_val != .string or path_val.string.len == 0) return;
         self.checkpoint_mutex.lockUncancelable(self.io);
         defer self.checkpoint_mutex.unlock(self.io);
-        try self.checkpoints.recordBeforeWrite(self.gpa, tool_ctx.io, tool_ctx.cwd, path_val.string);
+        try self.checkpoints.stageBeforeWrite(self.gpa, tool_ctx.io, tool_ctx.cwd, path_val.string);
     }
 
     fn refreshPromptCacheKey(self: *Harness) void {
@@ -2775,6 +3044,18 @@ pub const Harness = struct {
 
     fn afterToolExecuteErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value, result: agent.ToolResult) anyerror!?[]const u8 {
         const self: *Harness = @ptrCast(@alignCast(context.?));
+        if (tool.builtin and !result.is_error and
+            (std.mem.eql(u8, tool.definition.name, "write") or std.mem.eql(u8, tool.definition.name, "edit")) and
+            arguments == .object)
+        {
+            if (arguments.object.get("path")) |pv| {
+                if (pv == .string and pv.string.len > 0) {
+                    self.checkpoint_mutex.lockUncancelable(self.io);
+                    defer self.checkpoint_mutex.unlock(self.io);
+                    self.checkpoints.confirmWrite(self.gpa, tool_ctx.io, tool_ctx.cwd, pv.string);
+                }
+            }
+        }
         var feedback: std.ArrayList(u8) = .empty;
         errdefer feedback.deinit(tool_ctx.allocator);
 
@@ -3386,6 +3667,20 @@ pub const Harness = struct {
             self.runtime.retry.max_delay_ms,
         });
         try out.print(a, "  Subagent isolation: {s}\n", .{@tagName(self.subagent_isolation)});
+        if (!self.settings.routing.isEmpty()) {
+            try out.appendSlice(a, "  Routing:\n");
+            if (self.settings.routing.compaction) |c| try out.print(a, "    compaction:       {s}\n", .{c});
+            if (self.settings.routing.subagent) |s| try out.print(a, "    subagent:         {s}\n", .{s});
+            if (self.settings.routing.subagent_read_only) |sr| try out.print(a, "    subagentReadOnly: {s}\n", .{sr});
+            if (self.settings.routing.fallbacks.len > 0) {
+                try out.appendSlice(a, "    fallbacks:        ");
+                for (self.settings.routing.fallbacks, 0..) |fb, i| {
+                    if (i > 0) try out.appendSlice(a, " -> ");
+                    try out.appendSlice(a, fb);
+                }
+                try out.append(a, '\n');
+            }
+        }
         return out.toOwnedSlice(a);
     }
 
@@ -3704,6 +3999,45 @@ pub const Harness = struct {
         return allocator.dupe(u8, res.output);
     }
 
+    fn checkpointLeafExists(ctx: *const anyopaque, leaf_id: []const u8) bool {
+        const store: *const zpi.session.Store = @ptrCast(@alignCast(ctx));
+        return store.entryIndex(leaf_id) != null;
+    }
+
+    pub fn lastCheckpointError(self: *Harness) ?anyerror {
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        return self.checkpoints.last_persist_error orelse self.checkpoints.last_capture_error;
+    }
+
+    fn persistCheckpoints(self: *Harness) void {
+        if (self.store.pending_create or self.store.file_inode == 0) return;
+        const path = self.store.file_path orelse return;
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        self.checkpoints.saveSidecar(self.gpa, self.io, path, self.store.file_inode, self.cwd) catch {};
+    }
+
+    fn loadPersistedCheckpoints(self: *Harness) void {
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        if (self.store.pending_create or self.store.file_inode == 0) {
+            self.checkpoints.clear(self.gpa);
+            return;
+        }
+        const path = self.store.file_path orelse {
+            self.checkpoints.clear(self.gpa);
+            return;
+        };
+        const validator: checkpoint.LeafValidator = .{
+            .context = &self.store,
+            .exists = checkpointLeafExists,
+        };
+        self.checkpoints.loadSidecar(self.gpa, self.io, path, self.store.file_inode, self.cwd, validator) catch |err| {
+            self.checkpoints.markLoadFailed(self.gpa, err);
+        };
+    }
+
     pub fn rewind(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
         if (self.runtime.running) return error.AgentBusy;
         const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
@@ -3714,10 +4048,19 @@ pub const Harness = struct {
         }
         var target_id: ?usize = null;
         var also_branch = false;
+        var also_summary = false;
+        var keep_history = false;
+        var preview_diff = false;
         var words = std.mem.tokenizeAny(u8, trimmed, " \t\r\n");
         while (words.next()) |word| {
-            if (std.mem.eql(u8, word, "--branch")) {
+            if (std.mem.eql(u8, word, "diff") or std.mem.eql(u8, word, "--diff")) {
+                preview_diff = true;
+            } else if (std.mem.eql(u8, word, "--branch")) {
                 also_branch = true;
+            } else if (std.mem.eql(u8, word, "--summary")) {
+                also_summary = true;
+            } else if (std.mem.eql(u8, word, "--keep")) {
+                keep_history = true;
             } else if (std.mem.eql(u8, word, "last")) {
                 target_id = null;
             } else {
@@ -3725,8 +4068,53 @@ pub const Harness = struct {
                 target_id = std.fmt.parseInt(usize, digits, 10) catch return error.InvalidRewindArguments;
             }
         }
+        if (also_summary and !also_branch) return error.InvalidRewindArguments;
+        if (preview_diff) {
+            if (also_branch or also_summary or keep_history) return error.InvalidRewindArguments;
+            self.checkpoint_mutex.lockUncancelable(self.io);
+            defer self.checkpoint_mutex.unlock(self.io);
+            return self.checkpoints.diffAlloc(allocator, self.io, self.cwd, target_id);
+        }
+
+        // Prepare and validate branch navigation (and optional summary) BEFORE
+        // mutating any workspace files so branch/summary errors never leave
+        // disk and conversation history out of sync.
+        var prepared_branch: ?harness_tree.PreparedBranch = null;
+        defer if (prepared_branch) |*pb| pb.deinit(self.gpa);
+        if (also_branch) {
+            self.checkpoint_mutex.lockUncancelable(self.io);
+            const target_leaf_opt = self.checkpoints.peekTargetLeafAlloc(self.gpa, target_id) catch |err| {
+                self.checkpoint_mutex.unlock(self.io);
+                return err;
+            };
+            self.checkpoint_mutex.unlock(self.io);
+            const target_leaf = target_leaf_opt orelse return error.RewindMissingBranchLeaf;
+            defer self.gpa.free(target_leaf);
+            prepared_branch = try harness_tree.prepareBranch(self, target_leaf, also_summary, loadStoredMessages);
+        }
+
+        const now_ms: i64 = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        const preserve = also_branch or keep_history;
+        const persist_opt: ?checkpoint.PersistTarget = if (!self.store.pending_create and self.store.file_inode != 0)
+            if (self.store.file_path) |p| .{
+                .session_path = p,
+                .session_inode = self.store.file_inode,
+                .workspace_root = self.cwd,
+            } else null
+        else
+            null;
+
+        if (self.runtime.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
+
         self.checkpoint_mutex.lockUncancelable(self.io);
-        var summary = self.checkpoints.rewindTo(self.gpa, self.io, target_id) catch |err| {
+        var summary = self.checkpoints.rewindWithOptions(self.gpa, self.io, target_id, .{
+            .workspace_root = self.cwd,
+            .save_safety = preserve,
+            .keep_history = preserve,
+            .safety_leaf = self.store.active_leaf,
+            .created_at_ms = now_ms,
+            .persist = persist_opt,
+        }) catch |err| {
             self.checkpoint_mutex.unlock(self.io);
             return err;
         };
@@ -3734,30 +4122,62 @@ pub const Harness = struct {
         defer summary.deinit(self.gpa);
 
         var branched = false;
-        if (also_branch) {
-            if (summary.target_leaf) |leaf_id| {
-                const tree_res = self.runTreeCommand(leaf_id) catch null;
-                if (tree_res) |res| switch (res) {
-                    .branched => branched = true,
-                    .already_active => {},
-                    .list => |*p| {
-                        var owned = p.*;
-                        owned.deinit();
-                    },
-                };
+        var summarized = false;
+        if (prepared_branch) |*pb| {
+            const tree_res = pb.commit(self) catch |err| {
+                // Compensate workspace mutations using the committed safety snapshot so disk
+                // and conversation history stay consistent on cancel or session-write failure.
+                if (summary.safety_id) |sid| {
+                    self.checkpoint_mutex.lockUncancelable(self.io);
+                    defer self.checkpoint_mutex.unlock(self.io);
+                    if (self.checkpoints.rewindWithOptions(self.gpa, self.io, sid, .{
+                        .workspace_root = self.cwd,
+                        .save_safety = false,
+                        .keep_history = false,
+                        .persist = persist_opt,
+                    })) |comp_sum| {
+                        var comp_mut = comp_sum;
+                        comp_mut.deinit(self.gpa);
+                        return err;
+                    } else |comp_err| {
+                        self.checkpoints.last_persist_error = comp_err;
+                        return error.RewindBranchCommitFailed;
+                    }
+                }
+                return err;
+            };
+            switch (tree_res) {
+                .branched => |b| {
+                    branched = true;
+                    summarized = b.summarized;
+                },
+                .already_active => {},
+                .list => |*p| {
+                    var owned = p.*;
+                    owned.deinit();
+                },
             }
         }
-        return std.fmt.allocPrint(
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(
             allocator,
-            "[rewind: undone {d} checkpoint(s) back to #{d} — restored {d} file(s), deleted {d} new file(s){s}]\n",
+            "[rewind: undone {d} checkpoint(s) back to #{d} — restored {d} file(s), deleted {d} new file(s)",
             .{
                 summary.checkpoints_undone,
                 summary.target_id,
                 summary.restored_files,
                 summary.deleted_files,
-                if (branched) ", branched conversation" else "",
             },
         );
+        if (branched) {
+            try out.appendSlice(allocator, if (summarized) ", branched conversation (summarized)" else ", branched conversation");
+        }
+        if (summary.safety_id) |sid| {
+            try out.print(allocator, ", safety snapshot #{d}", .{sid});
+        }
+        try out.appendSlice(allocator, "]\n");
+        return out.toOwnedSlice(allocator);
     }
 
     fn submitPreparedMessage(self: *Harness, message: zpi.model.Message) !SubmitResult {
@@ -3766,12 +4186,18 @@ pub const Harness = struct {
         {
             self.checkpoint_mutex.lockUncancelable(self.io);
             defer self.checkpoint_mutex.unlock(self.io);
-            self.checkpoints.beginTurn(self.gpa, firstMessageText(message), self.store.active_leaf) catch {};
+            self.checkpoints.beginTurn(self.gpa, firstMessageText(message), self.store.active_leaf) catch |err| {
+                self.checkpoints.last_capture_error = err;
+            };
         }
         defer {
-            self.checkpoint_mutex.lockUncancelable(self.io);
-            defer self.checkpoint_mutex.unlock(self.io);
-            self.checkpoints.commitTurn(self.gpa);
+            const now_ms: i64 = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            {
+                self.checkpoint_mutex.lockUncancelable(self.io);
+                defer self.checkpoint_mutex.unlock(self.io);
+                self.checkpoints.commitTurnMeta(self.gpa, self.store.active_leaf, now_ms);
+            }
+            self.persistCheckpoints();
         }
         try self.emitEvent(.turn_started);
         const preparation_started = zpi.model.Timing.start(self.runtime.timing, self.io);
@@ -4021,7 +4447,8 @@ pub const Harness = struct {
     fn agentEmitErased(context: *anyopaque, event: agent.Event) anyerror!void {
         const self: *Harness = @ptrCast(@alignCast(context));
         if (event == .provider and event.provider == .usage) {
-            const prompt_tokens = promptTokensForApi(self.selection.api, event.provider.usage);
+            const serving = self.activeServingSelection();
+            const prompt_tokens = promptTokensForApi(serving.api, event.provider.usage);
             if (prompt_tokens > 0 and self.runtime.messages.items.len > 0) {
                 self.usage_anchor = .{
                     .message_count = self.runtime.messages.items.len,
@@ -4089,25 +4516,49 @@ pub const Harness = struct {
 
         const tokens_before = (try zpi.context_budget.estimateAnchoredInputTokens(self.gpa, self.runtime.messages.items, defs, self.usage_anchor)).tokens;
         const summarized_count = plan.cut_index - plan.summarize_start;
-        const sum_res = try zpi.compaction.summarizeWithUsage(
-            self.gpa,
-            self.provider,
-            msgs[plan.summarize_start..plan.cut_index],
-            plan.previous_summary,
-            custom_instructions,
-        );
-        const summary = sum_res.summary;
+        const summary: []u8 = blk: {
+            if (self.settings.routing.compaction) |route_spec| {
+                if (self.resolveRouteClient(route_spec)) |route| {
+                    defer route.destroy(self.gpa);
+                    var routed_usage: zpi.model.Usage = .{};
+                    if (zpi.compaction.summarizeWithUsageOut(
+                        self.gpa,
+                        route.provider(),
+                        msgs[plan.summarize_start..plan.cut_index],
+                        plan.previous_summary,
+                        custom_instructions,
+                        &routed_usage,
+                    )) |r| {
+                        self.recordCompactionUsageWithSelection(route.selection, r.usage, 1);
+                        break :blk r.summary;
+                    } else |err| {
+                        if (hasBillableUsage(routed_usage)) {
+                            self.recordCompactionUsageWithSelection(route.selection, routed_usage, 1);
+                        }
+                        if (err == error.Canceled or err == error.OutOfMemory) return err;
+                    }
+                } else |err| {
+                    if (err == error.Canceled or err == error.OutOfMemory) return err;
+                }
+            }
+            var primary_usage: zpi.model.Usage = .{};
+            const r = zpi.compaction.summarizeWithUsageOut(
+                self.gpa,
+                self.provider,
+                msgs[plan.summarize_start..plan.cut_index],
+                plan.previous_summary,
+                custom_instructions,
+                &primary_usage,
+            ) catch |err| {
+                if (hasBillableUsage(primary_usage)) {
+                    self.recordCompactionUsageWithSelection(self.selection, primary_usage, 1);
+                }
+                return err;
+            };
+            self.recordCompactionUsageWithSelection(self.selection, r.usage, 1);
+            break :blk r.summary;
+        };
         defer self.gpa.free(summary);
-        {
-            self.subagent_usage_mutex.lockUncancelable(self.io);
-            defer self.subagent_usage_mutex.unlock(self.io);
-            self.compaction_usage.input_tokens +|= sum_res.usage.input_tokens;
-            self.compaction_usage.output_tokens +|= sum_res.usage.output_tokens;
-            self.compaction_usage.cache_read_tokens +|= sum_res.usage.cache_read_tokens;
-            self.compaction_usage.cache_write_tokens +|= sum_res.usage.cache_write_tokens;
-            self.compaction_usage.total_tokens +|= sum_res.usage.total_tokens;
-            self.compaction_requests +|= 1;
-        }
 
         const first_kept_id: ?[]const u8 = if (plan.cut_index < projected.len) projected[plan.cut_index].id else null;
         _ = try self.store.appendCompaction(summary, first_kept_id, tokens_before);
@@ -4198,12 +4649,160 @@ pub const Harness = struct {
             .{ .role = .system, .content = &.{.{ .text = zpi.compaction.summarization_system_prompt }} },
             .{ .role = .user, .content = &.{.{ .text = prompt }} },
         };
-        try self.provider.run(self.gpa, &input, &.{}, .{ .context = &capture, .emit = BranchSummaryCapture.emit });
+        var routed_ok = false;
+        if (self.settings.routing.compaction) |route_spec| {
+            if (self.resolveRouteClient(route_spec)) |route| {
+                defer route.destroy(self.gpa);
+                if (route.provider().run(self.gpa, &input, &.{}, .{ .context = &capture, .emit = BranchSummaryCapture.emit })) {
+                    if (capture.reason == .stop and std.mem.trim(u8, capture.text.items, " \t\r\n").len > 0) {
+                        self.recordCompactionUsageWithSelection(route.selection, capture.usage, 1);
+                        routed_ok = true;
+                    } else if (capture.reason == .aborted) {
+                        if (hasBillableUsage(capture.usage)) {
+                            self.recordCompactionUsageWithSelection(route.selection, capture.usage, 1);
+                        }
+                        return error.Canceled;
+                    } else {
+                        if (hasBillableUsage(capture.usage)) {
+                            self.recordCompactionUsageWithSelection(route.selection, capture.usage, 1);
+                        }
+                        capture.text.clearRetainingCapacity();
+                        capture.reason = null;
+                        capture.usage = .{};
+                    }
+                } else |err| {
+                    if (hasBillableUsage(capture.usage)) {
+                        self.recordCompactionUsageWithSelection(route.selection, capture.usage, 1);
+                    }
+                    if (err == error.Canceled or err == error.OutOfMemory) return err;
+                    capture.text.clearRetainingCapacity();
+                    capture.reason = null;
+                    capture.usage = .{};
+                }
+            } else |err| {
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+            }
+        }
+        if (!routed_ok) {
+            self.provider.run(self.gpa, &input, &.{}, .{ .context = &capture, .emit = BranchSummaryCapture.emit }) catch |err| {
+                if (hasBillableUsage(capture.usage)) {
+                    self.recordCompactionUsageWithSelection(self.selection, capture.usage, 1);
+                }
+                return err;
+            };
+            if (capture.reason == .stop or hasBillableUsage(capture.usage)) {
+                self.recordCompactionUsageWithSelection(self.selection, capture.usage, 1);
+            }
+        }
         if (capture.reason == .aborted) return error.Canceled;
         if (capture.reason != .stop) return error.BranchSummaryFailed;
         const summary = std.mem.trim(u8, capture.text.items, " \t\r\n");
         if (summary.len == 0) return error.BranchSummaryFailed;
         return try self.gpa.dupe(u8, summary);
+    }
+
+    /// Heap-allocated provider client bundle for tiered routing (compaction,
+    /// branch summarization, and turn-level provider fallbacks) so provider
+    /// context pointers stay address-stable while running.
+    const RouteClients = struct {
+        arena: std.heap.ArenaAllocator,
+        selection: Selection,
+        label: []const u8,
+        openai_client: zpi.openai.Client,
+        responses_client: zpi.openai_responses.Client,
+        anthropic_client: zpi.anthropic.Client,
+        gemini_client: zpi.gemini.Client,
+
+        fn provider(self: *RouteClients) zpi.model.Provider {
+            return switch (self.selection.api) {
+                .openai_completions => self.openai_client.provider(),
+                .openai_responses => self.responses_client.provider(),
+                .anthropic_messages => self.anthropic_client.provider(),
+                .gemini_generate_content => self.gemini_client.provider(),
+            };
+        }
+
+        fn destroy(self: *RouteClients, gpa: std.mem.Allocator) void {
+            self.arena.deinit();
+            gpa.destroy(self);
+        }
+    };
+
+    fn resolveRouteClient(self: *Harness, spec: []const u8) !*RouteClients {
+        const route = try self.gpa.create(RouteClients);
+        errdefer self.gpa.destroy(route);
+        route.arena = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer route.arena.deinit();
+        const a = route.arena.allocator();
+
+        const sel = try config.load(a, self.io, self.environ, .{
+            .model = spec,
+            .endpoint = self.endpoint_override,
+            .api_key = self.api_key_override,
+            .override_for_provider = self.selection.provider,
+            .models_file = self.models_file,
+            .default_provider = self.selection.provider,
+        });
+        const thinking = sel.thinking_suffix orelse
+            (try self.settings.thinkingFor(a, sel.provider, sel.model)) orelse
+            .off;
+        const label = try a.print("fallback:{s}/{s}", .{ sel.provider, sel.model });
+
+        route.selection = sel;
+        route.label = label;
+        self.configureClientBundle(
+            sel,
+            thinking,
+            self.runtime.cancel,
+            self.promptCacheKey(),
+            &route.openai_client,
+            &route.responses_client,
+            &route.anthropic_client,
+            &route.gemini_client,
+        );
+        return route;
+    }
+
+    fn fallbackNextErased(context: *anyopaque, req: agent.FallbackRequest) anyerror!?agent.FallbackTarget {
+        const self: *Harness = @ptrCast(@alignCast(context));
+        const chain = self.settings.routing.fallbacks;
+        if (req.attempt_index == 0) self.fallback_cursor = 0;
+        var idx = self.fallback_cursor;
+        while (idx < chain.len) : (idx += 1) {
+            const spec = chain[idx];
+            const route = self.resolveRouteClient(spec) catch |err| {
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                continue;
+            };
+            if (std.mem.eql(u8, route.selection.provider, self.selection.provider) and
+                std.mem.eql(u8, route.selection.model, self.selection.model))
+            {
+                route.destroy(self.gpa);
+                continue;
+            }
+            self.model_mutex.lockUncancelable(self.io);
+            const old = self.fallback_state;
+            self.fallback_state = route;
+            self.model_mutex.unlock(self.io);
+            if (old) |prev| prev.destroy(self.gpa);
+            self.fallback_cursor = idx + 1;
+            return .{
+                .provider = route.provider(),
+                .label = route.label,
+            };
+        }
+        self.fallback_cursor = chain.len;
+        return null;
+    }
+
+    fn fallbackReleaseErased(context: *anyopaque) void {
+        const self: *Harness = @ptrCast(@alignCast(context));
+        self.fallback_cursor = 0;
+        self.model_mutex.lockUncancelable(self.io);
+        const old = self.fallback_state;
+        self.fallback_state = null;
+        self.model_mutex.unlock(self.io);
+        if (old) |fb| fb.destroy(self.gpa);
     }
 
     fn firstMessageText(message: zpi.model.Message) []const u8 {

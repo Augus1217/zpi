@@ -11,7 +11,7 @@ pub const doctor_help =
     \\
     \\Options:
     \\  --trust-project            Include project skills, prompts, context settings, and MCP config
-    \\  --trust-project-skills     Include project skills from .agents/skills and .zpi/agent/skills
+    \\  --trust-project-skills     Include project skills from .agents/skills, .zpi/agent/skills, .claude/skills, .codex/skills, .opencode/skills
     \\  --trust-project-prompts    Include project prompt templates from .zpi/prompts
     \\  --trust-project-mcp        Include project MCP servers from .zpi/mcp.json or .mcp.json
     \\  --enable-project-context   Inspect project AGENTS.md/CLAUDE.md context loading

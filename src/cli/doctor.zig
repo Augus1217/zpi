@@ -253,20 +253,37 @@ fn mcpReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: 
 }
 
 fn skillsReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
-    const found = skills.discover(a, io, options.host_cwd, options.cwd orelse options.host_cwd, options.home, options.environ.get("PI_CODING_AGENT_DIR"), options.skills, options.trust_project or options.trust_project_skills, true) catch |err| {
+    const project_cwd = options.cwd orelse options.host_cwd;
+    const loaded_settings = settings_mod.load(a, io, options.host_cwd, options.environ) catch settings_mod.Settings{};
+    const trust = options.trust_project or options.trust_project_skills;
+    const found = skills.discoverWithOptions(a, io, .{
+        .launch_cwd = options.host_cwd,
+        .cwd = project_cwd,
+        .home = options.home,
+        .agent_dir_env = options.environ.get("PI_CODING_AGENT_DIR"),
+        .settings_paths = loaded_settings.skill_paths,
+        .explicit_paths = options.skills,
+        .trust_project = trust,
+        .enabled = true,
+    }) catch |err| {
         try writer.print("  skills:   unavailable ({s})\n", .{@errorName(err)});
         return;
     };
     defer skills.freeSkills(a, found);
     var project_count: usize = 0;
-    for (found) |skill| if (isWithin(skill.path, options.cwd orelse options.host_cwd)) {
+    for (found) |skill| if (isWithin(skill.path, project_cwd)) {
         project_count += 1;
     };
-    try writer.print("  skills:   {d} available ({d} project){s}\n", .{
+    const untrusted: usize = if (!trust) skills.detectUntrustedProjectSkills(a, io, project_cwd) catch 0 else 0;
+    try writer.print("  skills:   {d} available ({d} project){s}", .{
         found.len,
         project_count,
-        if (options.trust_project or options.trust_project_skills) " [project trust enabled]" else "",
+        if (trust) " [project trust enabled]" else "",
     });
+    if (untrusted > 0) {
+        try writer.print(" ({d} untrusted project skill(s); pass --trust-project-skills)", .{untrusted});
+    }
+    try writer.writeAll("\n");
 }
 
 fn templatesReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {

@@ -342,3 +342,267 @@ test "wasm_core abort, updateConfig, schema auto-rejection, output_schema retry,
     try std.testing.expect(std.mem.indexOf(u8, enc_tr, "\"isError\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, enc_tr, "\"text\":\"hi edge\"") != null);
 }
+
+test "wasm_core importStateAlloc rolls back cleanly on OOM with tool calls/results/images and enforces context budget" {
+    const a = std.testing.allocator;
+    const cfg = "{\"provider\":\"openai\",\"model\":\"gpt-4.1-mini\",\"context_mode\":{\"mode\":\"on\",\"threshold_bytes\":512,\"on_threshold_bytes\":512}}";
+    // Valid 1x1 transparent PNG in base64.
+    const png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    const snapshot =
+        \\{
+        \\  "schema_version": 1,
+        \\  "turns": 2,
+        \\  "compactions": 0,
+        \\  "usage": { "input_tokens": 10, "output_tokens": 5, "total_tokens": 15, "cache_read_tokens": 0, "cache_write_tokens": 0 },
+        \\  "messages": [
+        \\    { "role": "system", "texts": ["Be concise."] },
+        \\    { "role": "user", "texts": ["Hello"], "images": [{ "mime_type": "image/png", "data": "
+    ++ png_b64 ++
+        \\" }] },
+        \\    {
+        \\      "role": "assistant",
+        \\      "texts": ["Checking context"],
+        \\      "thinkings": [{ "text": "plan", "signature": "sig-1", "item_id": "item-1" }],
+        \\      "tool_calls": [{ "id": "call_1", "name": "context_search", "arguments": { "query": "run" }, "thought_signature": "tsig-1" }]
+        \\    },
+        \\    {
+        \\      "role": "tool_result",
+        \\      "tool_call_id": "call_1",
+        \\      "tool_name": "context_search",
+        \\      "is_error": false,
+        \\      "texts": ["Found match"]
+        \\    }
+        \\  ],
+        \\  "context_entries": [
+        \\    {
+        \\      "id": "ctx_1",
+        \\      "tool_name": "read",
+        \\      "hint": "src/demo.py",
+        \\      "content": "class Demo:\n    def run(self):\n        return 42\n",
+        \\      "content_kind": "python",
+        \\      "digest_bytes": 120,
+        \\      "is_error": false
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var fail_idx: usize = 0;
+    while (fail_idx < 180) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = std.math.maxInt(usize) });
+        var sess = try CoreSession.createFromJson(fa.allocator(), cfg);
+        defer sess.deinit();
+        try sess.pushUser("existing message that must stay intact on failed import");
+
+        // Trigger OOM at every allocation point inside importStateAlloc.
+        fa.fail_index = fa.alloc_index + fail_idx;
+        const res = sess.importStateAlloc(snapshot);
+        fa.fail_index = std.math.maxInt(usize);
+        if (res) |ok_json| {
+            defer fa.allocator().free(ok_json);
+            try std.testing.expect(std.mem.indexOf(u8, ok_json, "\"ok\":true") != null);
+            break;
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            try std.testing.expectEqual(@as(usize, 1), sess.messages.items.len);
+        }
+    }
+
+    // R3-9: Importing 129 context entries must be rejected against default max_entries=128 without mutating session.
+    var over_json: std.ArrayList(u8) = .empty;
+    defer over_json.deinit(a);
+    try over_json.appendSlice(a, "{\"schema_version\":1,\"messages\":[],\"context_entries\":[");
+    for (0..129) |i| {
+        if (i > 0) try over_json.append(a, ',');
+        try over_json.print(a, "{{\"id\":\"ctx_{d}\",\"tool_name\":\"read\",\"hint\":\"a.txt\",\"content\":\"hello {d}\",\"digest_bytes\":10,\"is_error\":false}}", .{ i + 1, i });
+    }
+    try over_json.appendSlice(a, "]}");
+
+    var sess2 = try CoreSession.createFromJson(a, cfg);
+    defer sess2.deinit();
+    try sess2.pushUser("stay intact");
+    try std.testing.expectError(error.ContextBudgetExceeded, sess2.importStateAlloc(over_json.items));
+    try std.testing.expectEqual(@as(usize, 1), sess2.messages.items.len);
+}
+
+test "wasm_core finishStreamAlloc rolls back cleanly on OOM across built-in context calls, schema rejections, host calls, and compaction" {
+    const a = std.testing.allocator;
+    const cfg =
+        \\{
+        \\  "provider": "openai",
+        \\  "model": "gpt-4.1-mini",
+        \\  "context_mode": { "mode": "on", "threshold_bytes": 512, "on_threshold_bytes": 512 },
+        \\  "tools": [
+        \\    {
+        \\      "name": "echo",
+        \\      "description": "Echo text",
+        \\      "parameters": { "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] }
+        \\    }
+        \\  ]
+        \\}
+    ;
+    const sse_tools =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"checking\",\"content\":\"running tools\",\"tool_calls\":[" ++
+        "{\"index\":0,\"id\":\"c_ctx\",\"type\":\"function\",\"function\":{\"name\":\"context_search\",\"arguments\":\"{\\\"query\\\":\\\"needle\\\"}\"}}," ++
+        "{\"index\":1,\"id\":\"c_bad\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}," ++
+        "{\"index\":2,\"id\":\"c_ok\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\\\"hi\\\"}\"}}" ++
+        "]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+
+    var fail_idx: usize = 0;
+    while (fail_idx < 220) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = std.math.maxInt(usize) });
+        var sess = try CoreSession.createFromJson(fa.allocator(), cfg);
+        defer sess.deinit();
+        try sess.store.restoreEntryWithKind("ctx_1", "read", "demo.py", "def f():\n    return 'needle'\n", 20, false, .python);
+        try sess.pushUser("search and echo");
+        const act = try sess.stepAlloc();
+        fa.allocator().free(act);
+        const ev = try sess.feedSseAlloc(sse_tools);
+        fa.allocator().free(ev);
+
+        fa.fail_index = fa.alloc_index + fail_idx;
+        const fin = sess.finishStreamAlloc();
+        fa.fail_index = std.math.maxInt(usize);
+        if (fin) |ok_json| {
+            defer fa.allocator().free(ok_json);
+            try std.testing.expect(std.mem.indexOf(u8, ok_json, "\"auto_executed_context_calls\":1") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ok_json, "\"schema_rejected_calls\":1") != null);
+            try std.testing.expect(std.mem.indexOf(u8, ok_json, "\"pending_host_calls\":1") != null);
+            break;
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            // Existing history must remain clean with no partially appended messages or dangling pointers.
+            try std.testing.expectEqual(@as(usize, 1), sess.messages.items.len);
+        }
+    }
+
+    // Also inject OOM across compaction finishStreamAlloc.
+    const sse_comp =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"## Summary\\nCompacted\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const big_turn =
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu " ++
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu " ++
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ";
+    fail_idx = 0;
+    while (fail_idx < 120) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = std.math.maxInt(usize) });
+        var sess = try CoreSession.createFromJson(fa.allocator(), cfg);
+        defer sess.deinit();
+        sess.compaction_settings.keep_recent_tokens = 1;
+        try sess.pushUser(big_turn);
+        try sess.pushUser(big_turn);
+        try sess.pushUser("latest user prompt");
+        const req_c = try sess.requestCompactionAlloc("{\"force\":true}");
+        fa.allocator().free(req_c);
+        const c_act = try sess.stepAlloc();
+        fa.allocator().free(c_act);
+        const c_ev = try sess.feedSseAlloc(sse_comp);
+        fa.allocator().free(c_ev);
+
+        fa.fail_index = fa.alloc_index + fail_idx;
+        const c_fin = sess.finishStreamAlloc();
+        fa.fail_index = std.math.maxInt(usize);
+        if (c_fin) |ok_json| {
+            defer fa.allocator().free(ok_json);
+            try std.testing.expect(std.mem.indexOf(u8, ok_json, "\"compacted\":true") != null);
+            break;
+        } else |err| {
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            try std.testing.expectEqual(@as(usize, 3), sess.messages.items.len);
+            // R4-2: After compaction OOM, pending_compaction MUST be cleared and phase restored to .idle
+            // so the next ordinary user turn is NOT treated as a compaction summary.
+            try std.testing.expect(sess.pending_compaction == null);
+            try std.testing.expectEqual(Phase.idle, sess.phase);
+
+            try sess.pushUser("follow-up normal prompt");
+            const follow_act = try sess.stepAlloc();
+            fa.allocator().free(follow_act);
+            const follow_ev = try sess.feedSseAlloc(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"normal reply\"}}]}\n\n" ++
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                    "data: [DONE]\n\n",
+            );
+            fa.allocator().free(follow_ev);
+            const follow_fin = try sess.finishStreamAlloc();
+            defer fa.allocator().free(follow_fin);
+            try std.testing.expect(std.mem.indexOf(u8, follow_fin, "\"compacted\":true") == null);
+            try std.testing.expectEqual(@as(usize, 5), sess.messages.items.len);
+        }
+    }
+
+    // R4-2: Incomplete manual compaction stream MUST clear pending_compaction and phase so next turn succeeds normally.
+    {
+        var sess = try CoreSession.createFromJson(a, cfg);
+        defer sess.deinit();
+        sess.compaction_settings.enabled = false;
+        sess.compaction_settings.keep_recent_tokens = 1;
+        try sess.pushUser(big_turn);
+        try sess.pushUser(big_turn);
+        try sess.pushUser("keep me");
+        const rc = try sess.requestCompactionAlloc("{\"force\":true}");
+        a.free(rc);
+        const ca = try sess.stepAlloc();
+        a.free(ca);
+        const partial = try sess.feedSseAlloc("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n");
+        a.free(partial);
+        try std.testing.expectError(error.IncompleteStream, sess.finishStreamAlloc());
+        try std.testing.expect(sess.pending_compaction == null);
+        const idle_step = try sess.stepAlloc();
+        defer a.free(idle_step);
+        try std.testing.expect(std.mem.indexOf(u8, idle_step, "\"action\":\"idle\"") != null);
+
+        try sess.pushUser("normal prompt after incomplete compaction");
+        const na = try sess.stepAlloc();
+        a.free(na);
+        const nev = try sess.feedSseAlloc(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ordinary answer\"}}]}\n\n" ++
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+                "data: [DONE]\n\n",
+        );
+        a.free(nev);
+        const nfin = try sess.finishStreamAlloc();
+        defer a.free(nfin);
+        try std.testing.expect(std.mem.indexOf(u8, nfin, "\"compacted\":true") == null);
+        try std.testing.expectEqual(@as(usize, 5), sess.messages.items.len);
+    }
+
+    // Pre-existing P1: submitToolResultAlloc OOM & invalid-image safety (zero leaks, zero double-frees).
+    {
+        const png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        const valid_tr =
+            \\{"tool_call_id":"c_ok","tool_name":"echo","output":"hello tool output","hint":"out.txt","is_error":false,"images":[{"mime_type":"image/png","data":"
+        ++ png_b64 ++
+            \\"}]}
+        ;
+        const bad_img_tr =
+            \\{"tool_call_id":"c_ok","tool_name":"echo","output":"hello tool output","hint":"out.txt","is_error":false,"images":[{"mime_type":"image/png","data":"!!!not-base64!!!"}]}
+        ;
+        var sess_bad = try CoreSession.createFromJson(a, cfg);
+        defer sess_bad.deinit();
+        try std.testing.expectError(error.InvalidImageBase64, sess_bad.submitToolResultAlloc(bad_img_tr));
+        try std.testing.expectEqual(@as(usize, 0), sess_bad.messages.items.len);
+
+        fail_idx = 0;
+        while (fail_idx < 120) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = std.math.maxInt(usize) });
+            var sess = try CoreSession.createFromJson(fa.allocator(), cfg);
+            defer sess.deinit();
+            fa.fail_index = fa.alloc_index + fail_idx;
+            const tr_res = sess.submitToolResultAlloc(valid_tr);
+            fa.fail_index = std.math.maxInt(usize);
+            if (tr_res) |ok_json| {
+                defer fa.allocator().free(ok_json);
+                try std.testing.expect(std.mem.indexOf(u8, ok_json, "\"stored_bytes\":") != null);
+                try std.testing.expectEqual(@as(usize, 1), sess.messages.items.len);
+                break;
+            } else |err| {
+                try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+                try std.testing.expectEqual(@as(usize, 0), sess.messages.items.len);
+            }
+        }
+    }
+}

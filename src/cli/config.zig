@@ -32,6 +32,9 @@ pub const Overrides = struct {
     model: ?[]const u8 = null,
     endpoint: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
+    /// When set, `endpoint` and `api_key` overrides only apply when the
+    /// resolved canonical provider matches `override_for_provider`.
+    override_for_provider: ?[]const u8 = null,
     models_file: ?[]const u8 = null,
     default_provider: ?[]const u8 = null,
     default_model: ?[]const u8 = null,
@@ -133,7 +136,13 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     if (!has_literal_provider) {
         provider = catalog.normalizeProviderAlias(provider);
     }
-    if (!routed_from_prefix and overrides.provider == null and overrides.endpoint == null) {
+    const apply_cli_overrides = if (overrides.override_for_provider) |target|
+        std.mem.eql(u8, provider, target)
+    else
+        true;
+    const effective_endpoint = if (apply_cli_overrides) overrides.endpoint else null;
+    const effective_api_key = if (apply_cli_overrides) overrides.api_key else null;
+    if (!routed_from_prefix and overrides.provider == null and effective_endpoint == null) {
         if (model_override) |raw_model| {
             if (std.mem.indexOfScalar(u8, raw_model, '/')) |slash| {
                 if (slash == 0 or slash + 1 >= raw_model.len) return error.InvalidModel;
@@ -187,8 +196,12 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
 
     // Resolve OAuth / auth.json credentials when no explicit CLI key or env key overrides.
     var auth_headers: []const std.http.Header = &.{};
-    if (overrides.api_key == null and result.api_key.len == 0) {
-        if (oauth.resolveValidCredential(allocator, io, env, provider, overrides.allow_auth_refresh) catch null) |resolved_auth| {
+    if (effective_api_key == null and result.api_key.len == 0) {
+        const resolved_auth_opt = oauth.resolveValidCredential(allocator, io, env, provider, overrides.allow_auth_refresh) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => null,
+        };
+        if (resolved_auth_opt) |resolved_auth| {
             result.api_key = resolved_auth.token;
             result.use_oauth_bearer = resolved_auth.is_oauth;
             if (resolved_auth.endpoint_override) |ep| {
@@ -198,7 +211,7 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
         }
     } else if (builtin_prov != null) {
         // Even with env tokens (e.g. GITHUB_COPILOT_TOKEN), attach required provider headers.
-        auth_headers = oauth.providerRuntimeHeaders(allocator, provider, .{ .access = result.api_key }) catch &.{};
+        auth_headers = try oauth.providerRuntimeHeaders(allocator, provider, .{ .access = result.api_key });
     }
 
     var found_provider = builtin_prov != null;
@@ -268,7 +281,7 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                 try applyCompat(&result.openai_compat, model_compat);
                 try applyCompat(&result.openai_compat, override_compat);
             }
-            if (builtin_prov == null and entry.object.get("baseUrl") == null and overrides.endpoint == null)
+            if (builtin_prov == null and entry.object.get("baseUrl") == null and effective_endpoint == null)
                 return error.MissingProviderEndpoint;
         } else if (auth_headers.len > 0) {
             result.headers = auth_headers;
@@ -276,12 +289,12 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     } else if (auth_headers.len > 0) {
         result.headers = auth_headers;
     }
-    if (!found_provider and overrides.endpoint == null) return error.ProviderNotConfigured;
-    if (overrides.endpoint) |endpoint| {
+    if (!found_provider and effective_endpoint == null) return error.ProviderNotConfigured;
+    if (effective_endpoint) |endpoint| {
         result.endpoint = endpoint;
         result.has_custom_endpoint = true;
     }
-    if (overrides.api_key) |key| result.api_key = key;
+    if (effective_api_key) |key| result.api_key = key;
     try validateCredential(result.api_key);
     if (model_override) |model| result.model = model;
     try validateModelId(result.model);
@@ -1507,4 +1520,37 @@ test "listModelsFiltered hides unconfigured built-in providers by default and re
     });
     try std.testing.expectEqual(@as(usize, 1), hidden.len);
     try std.testing.expectEqualStrings("myrelay", hidden[0].provider);
+}
+
+test "override_for_provider preserves CLI endpoint and key across provider aliases and drops them for other providers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HOME", "/nonexistent-zpi-test-home");
+    try env.put("OPENAI_API_KEY", "env-openai-key");
+
+    // Alias `claude/...` resolves to canonical `anthropic` -> keeps primary `anthropic` overrides.
+    const same = try load(a, std.testing.io, &env, .{
+        .model = "claude/claude-haiku-4-5",
+        .endpoint = "https://proxy.example.test/v1",
+        .api_key = "cli-override-key",
+        .override_for_provider = "anthropic",
+        .default_provider = "anthropic",
+    });
+    try std.testing.expectEqualStrings("anthropic", same.provider);
+    try std.testing.expectEqualStrings("cli-override-key", same.api_key);
+    try std.testing.expect(std.mem.startsWith(u8, same.endpoint, "https://proxy.example.test/v1"));
+
+    // Cross-provider `openai/...` does NOT match `anthropic` -> ignores Anthropic's overrides.
+    const other = try load(a, std.testing.io, &env, .{
+        .model = "openai/gpt-5-mini",
+        .endpoint = "https://proxy.example.test/v1",
+        .api_key = "cli-override-key",
+        .override_for_provider = "anthropic",
+        .default_provider = "anthropic",
+    });
+    try std.testing.expectEqualStrings("openai", other.provider);
+    try std.testing.expectEqualStrings("env-openai-key", other.api_key);
+    try std.testing.expect(!std.mem.startsWith(u8, other.endpoint, "https://proxy.example.test/v1"));
 }

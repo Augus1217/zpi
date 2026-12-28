@@ -370,6 +370,18 @@ pub fn summarizeWithUsage(
     previous_summary: ?[]const u8,
     custom_instructions: ?[]const u8,
 ) !SummarizeResult {
+    return summarizeWithUsageOut(allocator, provider, messages_to_summarize, previous_summary, custom_instructions, null);
+}
+
+pub fn summarizeWithUsageOut(
+    allocator: std.mem.Allocator,
+    provider: model.Provider,
+    messages_to_summarize: []const model.Message,
+    previous_summary: ?[]const u8,
+    custom_instructions: ?[]const u8,
+    usage_out: ?*model.Usage,
+) !SummarizeResult {
+    if (usage_out) |out| out.* = .{};
     const prompt_text = try buildSummarizationUserPrompt(allocator, messages_to_summarize, previous_summary, custom_instructions);
     defer allocator.free(prompt_text);
 
@@ -401,6 +413,9 @@ pub fn summarizeWithUsage(
     };
     var cap = Capture{ .allocator = allocator };
     defer cap.text.deinit(allocator);
+    defer if (usage_out) |out| {
+        out.* = cap.usage;
+    };
     try provider.run(allocator, &request_msgs, &.{}, .{ .context = &cap, .emit = Capture.emit });
     const reason = cap.reason orelse return error.CompactionFailed;
     if (reason == .aborted) return error.Canceled;
@@ -525,4 +540,22 @@ test "compaction summarizeWithUsage tracks touched files and returns token usage
     try std.testing.expect(fake.saw_touched);
     try std.testing.expectEqual(@as(u64, 320), res.usage.input_tokens);
     try std.testing.expectEqual(@as(u64, 80), res.usage.output_tokens);
+
+    // R3-7: summarizeWithUsageOut preserves billable usage even when the provider fails after emitting usage.
+    const FailingUsage = struct {
+        fn run(_: *anyopaque, _: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            try sink.emit(sink.context, .start);
+            try sink.emit(sink.context, .{ .usage = .{ .input_tokens = 210, .output_tokens = 15, .cache_read_tokens = 40 } });
+            return error.HttpStatusError;
+        }
+    };
+    var fail_ctx: u8 = 0;
+    var captured_usage: model.Usage = .{};
+    try std.testing.expectError(
+        error.HttpStatusError,
+        summarizeWithUsageOut(a, .{ .context = &fail_ctx, .run_fn = FailingUsage.run }, &msgs, null, null, &captured_usage),
+    );
+    try std.testing.expectEqual(@as(u64, 210), captured_usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 15), captured_usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 40), captured_usage.cache_read_tokens);
 }

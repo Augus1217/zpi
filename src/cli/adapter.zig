@@ -79,15 +79,7 @@ pub const CliAdapter = struct {
     path_prompt_mutex: std.Io.Mutex = .init,
     cached_tokens: u64 = 0,
     stream_rate: StreamRate = .{},
-    committed_in_tokens: u64 = 0,
-    committed_out_tokens: u64 = 0,
-    committed_cache_read_tokens: u64 = 0,
-    committed_cache_write_tokens: u64 = 0,
-    req_in_tokens: u64 = 0,
-    req_out_tokens: u64 = 0,
-    req_cache_read_tokens: u64 = 0,
-    req_cache_write_tokens: u64 = 0,
-    usage_requests: usize = 0,
+    usage_tracker: harness.SessionUsageTracker = .{},
     harness: ?*harness.Harness = null,
 
     const writeSafe = tool_summary.writeSafe;
@@ -352,10 +344,7 @@ pub const CliAdapter = struct {
 
     pub fn updateRequestUsage(self: *CliAdapter, usage: zpi.model.Usage) void {
         self.status_mutex.lockUncancelable(self.io);
-        self.req_in_tokens = usage.input_tokens;
-        self.req_out_tokens = usage.output_tokens;
-        self.req_cache_read_tokens = usage.cache_read_tokens;
-        self.req_cache_write_tokens = usage.cache_write_tokens;
+        self.usage_tracker.updateActiveUsage(usage);
         self.status_mutex.unlock(self.io);
 
         // total_tokens is per-request input + output, not session context occupancy.
@@ -364,15 +353,7 @@ pub const CliAdapter = struct {
 
     pub fn resetLiveUsageAndRefresh(self: *CliAdapter) void {
         self.status_mutex.lockUncancelable(self.io);
-        self.committed_in_tokens = 0;
-        self.committed_out_tokens = 0;
-        self.committed_cache_read_tokens = 0;
-        self.committed_cache_write_tokens = 0;
-        self.req_in_tokens = 0;
-        self.req_out_tokens = 0;
-        self.req_cache_read_tokens = 0;
-        self.req_cache_write_tokens = 0;
-        self.usage_requests = 0;
+        self.usage_tracker.reset();
         self.status_mutex.unlock(self.io);
         self.refreshCachedStats();
     }
@@ -472,30 +453,29 @@ pub const CliAdapter = struct {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness orelse return .{};
         const status = h.statusSummary();
-        const cost_cfg = status.cost;
         self.status_mutex.lockUncancelable(self.io);
         const tokens = self.cached_tokens;
-        const in_tok = self.committed_in_tokens +| self.req_in_tokens;
-        const out_tok = self.committed_out_tokens +| self.req_out_tokens;
-        const cr_tok = self.committed_cache_read_tokens +| self.req_cache_read_tokens;
-        const cw_tok = self.committed_cache_write_tokens +| self.req_cache_write_tokens;
+        const snap = self.usage_tracker.snapshot(status.provider, status.model, status.api);
         const expanded = self.expanded_details;
         const rate = self.stream_rate;
         self.status_mutex.unlock(self.io);
         const sub = h.subagentUsageSummary();
         const comp = h.compactionUsageSummary();
-        const all_in = in_tok +| sub.usage.input_tokens +| comp.usage.input_tokens;
-        const all_out = out_tok +| sub.usage.output_tokens +| comp.usage.output_tokens;
-        const all_cr = cr_tok +| sub.usage.cache_read_tokens +| comp.usage.cache_read_tokens;
-        const all_cw = cw_tok +| sub.usage.cache_write_tokens +| comp.usage.cache_write_tokens;
-        const hit_pct: ?u8 = if (harness.ModelCost.cacheHitPercent(status.api, all_in, all_cr, all_cw)) |pct|
-            @intFromFloat(@min(100.0, @max(0.0, @round(pct))))
+        const main_in = snap.primary.usage.input_tokens;
+        const main_out = snap.primary.usage.output_tokens;
+        const main_cr = snap.primary.usage.cache_read_tokens;
+        const main_cw = snap.primary.usage.cache_write_tokens;
+        const all_in = main_in +| snap.fallback.usage.input_tokens +| sub.usage.input_tokens +| comp.usage.input_tokens;
+        const all_out = main_out +| snap.fallback.usage.output_tokens +| sub.usage.output_tokens +| comp.usage.output_tokens;
+        const hit_pct: ?u8 = if (!snap.primary.mixed_models and !snap.primary_differs_from_current)
+            if (harness.ModelCost.cacheHitPercent(status.api, main_in, main_cr, main_cw)) |pct|
+                @intFromFloat(@min(100.0, @max(0.0, @round(pct))))
+            else
+                null
         else
             null;
-        const est_usd: ?f64 = if (cost_cfg) |pricing|
-            if (!pricing.isZero()) pricing.estimateUsdForApi(status.api, all_in, all_out, all_cr, all_cw) else null
-        else
-            null;
+        const total_usd = snap.primary.estimated_usd + snap.fallback.estimated_usd + sub.estimated_usd + comp.estimated_usd;
+        const est_usd: ?f64 = if (total_usd > 0) total_usd else null;
         var info = tui.components.chrome.FooterInfo{
             .provider = status.provider,
             .model = status.model,
@@ -800,6 +780,9 @@ pub const CliAdapter = struct {
                 try self.commandReportOrLive(out.items);
             },
             .switched => |status| {
+                self.status_mutex.lockUncancelable(self.io);
+                self.usage_tracker.flushActive();
+                self.status_mutex.unlock(self.io);
                 self.refreshCachedStats();
                 const notice = try self.allocator.print("[model: {s}/{s} ({s}), thinking: {s}]\n", .{
                     status.provider,
@@ -828,7 +811,7 @@ pub const CliAdapter = struct {
     pub fn compactErased(context: *anyopaque, focus: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         _ = try self.harness.?.compact(focus);
-        self.resetLiveUsageAndRefresh();
+        self.refreshCachedStats();
     }
 
     pub fn treeSourceErased(context: *anyopaque) tui.TreeSource {
@@ -881,7 +864,7 @@ pub const CliAdapter = struct {
             },
             .already_active => try self.commandReportText("[already at this entry]\n"),
             .branched => |b| {
-                self.resetLiveUsageAndRefresh();
+                self.refreshCachedStats();
                 self.resetHistoryPagination();
                 if (self.fullscreen_view != null) _ = try self.renderSessionHistory();
                 const line = try self.allocator.print("[branched to {s}{s}]\n", .{ b.target, if (b.summarized) " with summary" else "" });
@@ -916,6 +899,15 @@ pub const CliAdapter = struct {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness orelse return;
         const text = try h.formatPluginsStatusAlloc(self.allocator);
+        defer self.allocator.free(text);
+        try self.commandReportText(text);
+        if (!std.mem.endsWith(u8, text, "\n")) try self.historyText("\n", false);
+    }
+
+    pub fn skillsInfoErased(context: *anyopaque) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const h = self.harness orelse return;
+        const text = try h.formatSkillsStatusAlloc(self.allocator);
         defer self.allocator.free(text);
         try self.commandReportText(text);
         if (!std.mem.endsWith(u8, text, "\n")) try self.historyText("\n", false);
@@ -1155,7 +1147,7 @@ pub const CliAdapter = struct {
         const text = try h.rewind(self.allocator, arg);
         defer self.allocator.free(text);
         if (std.mem.indexOf(u8, text, "branched conversation") != null) {
-            self.resetLiveUsageAndRefresh();
+            self.refreshCachedStats();
             self.resetHistoryPagination();
             if (self.fullscreen_view != null) _ = try self.renderSessionHistory();
         }
@@ -1345,35 +1337,61 @@ pub const CliAdapter = struct {
         const summary = h.statusSummary();
         const cost_cfg = h.modelCost();
         self.status_mutex.lockUncancelable(self.io);
-        const main_in = self.committed_in_tokens +| self.req_in_tokens;
-        const main_out = self.committed_out_tokens +| self.req_out_tokens;
-        const main_cr = self.committed_cache_read_tokens +| self.req_cache_read_tokens;
-        const main_cw = self.committed_cache_write_tokens +| self.req_cache_write_tokens;
-        const main_reqs = self.usage_requests;
+        const snap = self.usage_tracker.snapshot(summary.provider, summary.model, summary.api);
         self.status_mutex.unlock(self.io);
         const sub = h.subagentUsageSummary();
         const comp = h.compactionUsageSummary();
-        const in_tok = main_in +| sub.usage.input_tokens +| comp.usage.input_tokens;
-        const out_tok = main_out +| sub.usage.output_tokens +| comp.usage.output_tokens;
-        const cache_r = main_cr +| sub.usage.cache_read_tokens +| comp.usage.cache_read_tokens;
-        const cache_w = main_cw +| sub.usage.cache_write_tokens +| comp.usage.cache_write_tokens;
-        const reqs = main_reqs +| sub.requests +| comp.requests;
-        const total_tok: u64 = switch (summary.api) {
-            .anthropic_messages => in_tok +| out_tok +| cache_r +| cache_w,
-            .openai_completions, .openai_responses, .gemini_generate_content => in_tok +| out_tok,
-        };
-        const hit_pct = harness.ModelCost.cacheHitPercent(summary.api, in_tok, cache_r, cache_w);
+        const main_in = snap.primary.usage.input_tokens;
+        const main_out = snap.primary.usage.output_tokens;
+        const main_cr = snap.primary.usage.cache_read_tokens;
+        const main_cw = snap.primary.usage.cache_write_tokens;
+        const fb = snap.fallback;
+        const in_tok = main_in +| fb.usage.input_tokens +| sub.usage.input_tokens +| comp.usage.input_tokens;
+        const out_tok = main_out +| fb.usage.output_tokens +| sub.usage.output_tokens +| comp.usage.output_tokens;
+        const reqs = snap.primary.requests +| fb.requests +| sub.requests +| comp.requests;
+        const total_tok: u64 = snap.primary.total_tokens +| fb.total_tokens +| sub.total_tokens +| comp.total_tokens;
+        const mixed_models = snap.primary.mixed_models or snap.primary_differs_from_current or fb.mixed_models or sub.mixed_models or comp.mixed_models;
+        const hit_pct = if (!snap.primary.mixed_models and !snap.primary_differs_from_current)
+            harness.ModelCost.cacheHitPercent(summary.api, main_in, main_cr, main_cw)
+        else
+            null;
         const cm_stats = h.contextModeStats();
 
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
-        try buf.print(self.allocator, "Usage, Cache & Cost\n\nModel: {s}/{s} ({s})\nRequests: {d}\nInput tokens: {d}\nOutput tokens: {d}\n", .{ summary.provider, summary.model, summary.api.label(), reqs, in_tok, out_tok });
-        if (cache_r > 0 or cache_w > 0) {
+        try buf.print(self.allocator, "Usage, Cache & Cost\n\nModel: {s}/{s} ({s}){s}\nRequests: {d}\nInput tokens: {d}\nOutput tokens: {d}\n", .{
+            summary.provider,
+            summary.model,
+            summary.api.label(),
+            if (mixed_models) " [mixed models]" else "",
+            reqs,
+            in_tok,
+            out_tok,
+        });
+        const routed_cr = fb.usage.cache_read_tokens +| sub.usage.cache_read_tokens +| comp.usage.cache_read_tokens;
+        const routed_cw = fb.usage.cache_write_tokens +| sub.usage.cache_write_tokens +| comp.usage.cache_write_tokens;
+        if (main_cr > 0 or main_cw > 0) {
             if (hit_pct) |pct| {
-                try buf.print(self.allocator, "Prompt cache: {d:.1}% hit rate (read {d}, write {d})\n", .{ pct, cache_r, cache_w });
+                try buf.print(self.allocator, "Prompt cache{s}: {d:.1}% hit rate (read {d}, write {d})\n", .{
+                    if (mixed_models) " (primary)" else "",
+                    pct,
+                    main_cr,
+                    main_cw,
+                });
             } else {
-                try buf.print(self.allocator, "Cache read: {d}\nCache write: {d}\n", .{ cache_r, cache_w });
+                try buf.print(self.allocator, "Cache read{s}: {d}\nCache write{s}: {d}\n", .{
+                    if (mixed_models) " (primary)" else "",
+                    main_cr,
+                    if (mixed_models) " (primary)" else "",
+                    main_cw,
+                });
             }
+        }
+        if (routed_cr > 0 or routed_cw > 0) {
+            try buf.print(self.allocator, "Routed cache: read {d}, write {d}\n", .{ routed_cr, routed_cw });
+        }
+        if (fb.requests > 0) {
+            try buf.print(self.allocator, "Fallbacks: {d} request(s) ({d} in / {d} out tokens)\n", .{ fb.requests, fb.usage.input_tokens, fb.usage.output_tokens });
         }
         if (sub.requests > 0) {
             try buf.print(self.allocator, "Subagents: {d} request(s) ({d} in / {d} out tokens)\n", .{ sub.requests, sub.usage.input_tokens, sub.usage.output_tokens });
@@ -1382,17 +1400,26 @@ pub const CliAdapter = struct {
             try buf.print(self.allocator, "Compaction: {d} request(s) ({d} in / {d} out tokens)\n", .{ comp.requests, comp.usage.input_tokens, comp.usage.output_tokens });
         }
         try buf.print(self.allocator, "Total tokens: {d}\n", .{total_tok});
-        if (cost_cfg) |pricing| {
-            const usd = pricing.estimateUsdForApi(summary.api, in_tok, out_tok, cache_r, cache_w);
-            try buf.print(self.allocator, "Estimated cost: ${d:.6} (rates/1M: in=${d:.3}, out=${d:.3}", .{ usd, pricing.input, pricing.output });
-            if (pricing.cache_read > 0) try buf.print(self.allocator, ", cache_r=${d:.3}", .{pricing.cache_read});
-            if (pricing.cache_write > 0) try buf.print(self.allocator, ", cache_w=${d:.3}", .{pricing.cache_write});
-            try buf.appendSlice(self.allocator, ")\n");
-            if (cache_r > 0) {
-                const sav = pricing.estimateCacheSavingsUsd(cache_r, cache_w);
-                if (sav.gross_usd > 0) {
-                    try buf.print(self.allocator, "Cache savings: ~${d:.6} net (gross read savings ${d:.6})\n", .{ sav.net_usd, sav.gross_usd });
+        const total_usd = snap.primary.estimated_usd + fb.estimated_usd + sub.estimated_usd + comp.estimated_usd;
+        const any_unpriced = snap.primary.has_unpriced or fb.has_unpriced or sub.has_unpriced or comp.has_unpriced;
+        const any_priced = total_usd > 0 or (cost_cfg != null and !mixed_models);
+        if (any_priced) {
+            try buf.print(self.allocator, "Estimated cost: ${d:.6}", .{total_usd});
+            if (mixed_models) {
+                try buf.appendSlice(self.allocator, " (mixed models");
+                if (any_unpriced) {
+                    try buf.appendSlice(self.allocator, "; partial — some models lack pricing");
                 }
+                try buf.appendSlice(self.allocator, ")");
+            } else if (cost_cfg) |pricing| {
+                try buf.print(self.allocator, " (rates/1M: in=${d:.3}, out=${d:.3}", .{ pricing.input, pricing.output });
+                if (pricing.cache_read > 0) try buf.print(self.allocator, ", cache_r=${d:.3}", .{pricing.cache_read});
+                if (pricing.cache_write > 0) try buf.print(self.allocator, ", cache_w=${d:.3}", .{pricing.cache_write});
+                try buf.appendSlice(self.allocator, ")");
+            }
+            try buf.append(self.allocator, '\n');
+            if (snap.primary_cache_gross_usd > 0) {
+                try buf.print(self.allocator, "Cache savings: ~${d:.6} net (gross read savings ${d:.6})\n", .{ snap.primary_cache_net_usd, snap.primary_cache_gross_usd });
             }
         } else {
             try buf.appendSlice(self.allocator, "Estimated cost: pricing not configured in models.json\n");
@@ -2258,6 +2285,7 @@ pub const CliAdapter = struct {
             try self.commandReportText(out.items);
             return;
         }
+        const prev_gen = h.currentSessionGeneration();
         _ = try h.resumeSession(arg);
         self.resetHistoryPagination();
         self.status_mutex.lockUncancelable(self.io);
@@ -2270,7 +2298,11 @@ pub const CliAdapter = struct {
             view.setToolsExpanded(tools_expanded);
             view.thinking_expanded = thinking_expanded;
         }
-        self.resetLiveUsageAndRefresh();
+        if (h.currentSessionGeneration() != prev_gen) {
+            self.resetLiveUsageAndRefresh();
+        } else {
+            self.refreshCachedStats();
+        }
         const notice = try self.allocator.print("[resumed: {s}]\n", .{std.fs.path.basename(arg)});
         defer self.allocator.free(notice);
         if (self.fullscreen_view != null) {
@@ -2474,17 +2506,22 @@ pub const CliAdapter = struct {
                             try self.finishMarkdown();
                         },
                         .start => {
+                            const primary_status = if (self.harness) |h| h.statusSummary() else null;
+                            const serving_status = if (self.harness) |h| h.activeServingStatus() else null;
                             self.status_mutex.lockUncancelable(self.io);
                             self.stream_rate = .{};
-                            self.committed_in_tokens +|= self.req_in_tokens;
-                            self.committed_out_tokens +|= self.req_out_tokens;
-                            self.committed_cache_read_tokens +|= self.req_cache_read_tokens;
-                            self.committed_cache_write_tokens +|= self.req_cache_write_tokens;
-                            self.req_in_tokens = 0;
-                            self.req_out_tokens = 0;
-                            self.req_cache_read_tokens = 0;
-                            self.req_cache_write_tokens = 0;
-                            self.usage_requests += 1;
+                            if (primary_status != null and serving_status != null) {
+                                self.usage_tracker.beginRequest(
+                                    primary_status.?.provider,
+                                    primary_status.?.model,
+                                    serving_status.?.provider,
+                                    serving_status.?.model,
+                                    serving_status.?.api,
+                                    serving_status.?.cost,
+                                );
+                            } else {
+                                self.usage_tracker.beginRequest("", "", "", "", .openai_completions, null);
+                            }
                             self.status_mutex.unlock(self.io);
                         },
                         .usage => |u| self.updateRequestUsage(u),
@@ -2716,16 +2753,17 @@ pub const CliAdapter = struct {
                     if (self.mode == .json) {
                         try self.json(.{ .type = "auto_retry_start", .attempt = r.attempt, .max_attempts = r.max_attempts, .delay_ms = r.delay_ms, .error_code = r.error_code });
                     } else if (self.mode == .interactive) {
-                        var msg: [160]u8 = undefined;
                         if (comptime build_options.enable_tui) {
                             if (self.live_writer) |writer| {
                                 if (writer.set_phase) |set_phase| {
-                                    const detail = std.fmt.bufPrint(&msg, "{d}/{d} in {d}ms", .{ r.attempt, r.max_attempts, r.delay_ms }) catch "";
+                                    var detail_buf: [64]u8 = undefined;
+                                    const detail = std.fmt.bufPrint(&detail_buf, "{d}/{d} in {d}ms", .{ r.attempt, r.max_attempts, r.delay_ms }) catch "";
                                     set_phase(writer.context, .retrying, detail);
                                 }
                             }
                         }
-                        const line = try std.fmt.bufPrint(&msg, "\n[retrying {d}/{d} in {d}ms: {s}]\n", .{ r.attempt, r.max_attempts, r.delay_ms, r.error_code });
+                        const line = try self.allocator.print("\n[retrying {d}/{d} in {d}ms: {s}]\n", .{ r.attempt, r.max_attempts, r.delay_ms, r.error_code });
+                        defer self.allocator.free(line);
                         try self.errSegment(line, "", "");
                     }
                 },

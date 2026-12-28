@@ -41,6 +41,18 @@ pub const ShellHooks = struct {
     }
 };
 
+pub const Routing = struct {
+    compaction: ?[]const u8 = null,
+    subagent: ?[]const u8 = null,
+    subagent_read_only: ?[]const u8 = null,
+    fallbacks: []const []const u8 = &.{},
+
+    pub fn isEmpty(self: Routing) bool {
+        return self.compaction == null and self.subagent == null and
+            self.subagent_read_only == null and self.fallbacks.len == 0;
+    }
+};
+
 pub const Settings = struct {
     default_provider: ?[]const u8 = null,
     default_model: ?[]const u8 = null,
@@ -60,7 +72,9 @@ pub const Settings = struct {
     model_thinking_levels: []const ModelThinkingEntry = &.{},
     default_tools: ?[]const []const u8 = null,
     plugins: []const []const u8 = &.{},
+    skill_paths: []const []const u8 = &.{},
     hooks: ShellHooks = .{},
+    routing: Routing = .{},
     transcript_max_lines: usize = 32_768,
     subagent_isolation: ?SubagentIsolation = null,
     compaction: zpi.compaction.Settings = .{},
@@ -135,6 +149,13 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, launch_cwd: []const u8, en
                 dst.* = try resolveSettingPath(allocator, base, env, value);
             }
             settings.plugins = resolved_plugins;
+        }
+        if (settings.skill_paths.len > 0) {
+            const resolved_skills = try allocator.alloc([]const u8, settings.skill_paths.len);
+            for (settings.skill_paths, resolved_skills) |value, *dst| {
+                dst.* = try resolveSettingPath(allocator, base, env, value);
+            }
+            settings.skill_paths = resolved_skills;
         }
     }
     return settings;
@@ -293,6 +314,35 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
             list[i] = item.string;
         }
         out.plugins = list;
+    }
+    if (obj.get("skillPaths")) |v| {
+        if (v != .array or v.array.items.len > 32) return error.InvalidSettings;
+        var list = try allocator.alloc([]const u8, v.array.items.len);
+        for (v.array.items, 0..) |item, i| {
+            if (item != .string or item.string.len == 0 or std.mem.indexOfScalar(u8, item.string, 0) != null or !std.unicode.utf8ValidateSlice(item.string)) return error.InvalidSettings;
+            list[i] = item.string;
+        }
+        out.skill_paths = list;
+    }
+    if (obj.get("routing")) |v| {
+        if (v != .object) return error.InvalidSettings;
+        if (v.object.get("compaction")) |c| {
+            if (c != .null) out.routing.compaction = try parseRouteSpec(c);
+        }
+        if (v.object.get("subagent")) |s| {
+            if (s != .null) out.routing.subagent = try parseRouteSpec(s);
+        }
+        if (v.object.get("subagentReadOnly")) |s| {
+            if (s != .null) out.routing.subagent_read_only = try parseRouteSpec(s);
+        }
+        if (v.object.get("fallbacks")) |fb| {
+            if (fb != .array or fb.array.items.len > 8) return error.InvalidSettings;
+            var list = try allocator.alloc([]const u8, fb.array.items.len);
+            for (fb.array.items, 0..) |item, i| {
+                list[i] = try parseRouteSpec(item);
+            }
+            out.routing.fallbacks = list;
+        }
     }
     if (obj.get("hooks")) |v| {
         if (v != .object) return error.InvalidSettings;
@@ -504,6 +554,15 @@ fn parseHookRules(allocator: std.mem.Allocator, value: std.json.Value) ![]const 
     return list;
 }
 
+fn parseRouteSpec(v: std.json.Value) ![]const u8 {
+    if (v != .string) return error.InvalidSettings;
+    const s = std.mem.trim(u8, v.string, " \t\r\n");
+    if (s.len == 0 or s.len > 160 or std.mem.indexOfScalar(u8, s, 0) != null or !std.unicode.utf8ValidateSlice(s)) {
+        return error.InvalidSettings;
+    }
+    return s;
+}
+
 fn parseNonNegativeInt(v: std.json.Value) !u64 {
     return switch (v) {
         .integer => |n| if (n < 0) error.InvalidSettings else @intCast(n),
@@ -686,4 +745,46 @@ test "load parses observationMasking.keepRecentImages" {
     try std.testing.expect(s.observation_masking.enabled);
     try std.testing.expectEqual(@as(usize, 4), s.observation_masking.keep_recent_tool_results);
     try std.testing.expectEqual(@as(usize, 2), s.observation_masking.keep_recent_images);
+}
+
+test "settings parses skillPaths and tiered routing without leaking into project settings" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "settings.json",
+        .data =
+        \\{
+        \\  "skillPaths": ["~/shared-skills", "./local-skills"],
+        \\  "routing": {
+        \\    "compaction": "deepseek/deepseek-flash",
+        \\    "subagent": "anthropic/claude-haiku-4-5",
+        \\    "subagentReadOnly": "ollama/qwen3-coder:low",
+        \\    "fallbacks": ["openrouter/anthropic/claude-sonnet-4-5", "openai/gpt-5-mini"]
+        \\  }
+        \\}
+        ,
+    });
+    const dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(dir);
+    const fake_home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(fake_home);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", dir);
+    try env.put("HOME", fake_home);
+    try env.put("USERPROFILE", fake_home);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try load(arena.allocator(), std.testing.io, ".", &env);
+    try std.testing.expectEqual(@as(usize, 2), s.skill_paths.len);
+    const expected_shared = try std.fs.path.resolveAlloc(arena.allocator(), &.{ fake_home, "shared-skills" });
+    const expected_local = try std.fs.path.resolveAlloc(arena.allocator(), &.{ dir, "local-skills" });
+    try std.testing.expectEqualStrings(expected_shared, s.skill_paths[0]);
+    try std.testing.expectEqualStrings(expected_local, s.skill_paths[1]);
+    try std.testing.expect(!s.routing.isEmpty());
+    try std.testing.expectEqualStrings("deepseek/deepseek-flash", s.routing.compaction.?);
+    try std.testing.expectEqualStrings("anthropic/claude-haiku-4-5", s.routing.subagent.?);
+    try std.testing.expectEqualStrings("ollama/qwen3-coder:low", s.routing.subagent_read_only.?);
+    try std.testing.expectEqual(@as(usize, 2), s.routing.fallbacks.len);
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", s.routing.fallbacks[1]);
 }

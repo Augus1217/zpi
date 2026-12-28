@@ -60,6 +60,7 @@ pub const Request = struct {
     include_skills: bool = true,
     persist_session: bool = false,
     session_id: ?[]const u8 = null,
+    launched_generation: ?u64 = null,
 
     pub fn toolFilter(self: *const Request) ?[]const []const u8 {
         if (!self.has_tools_filter) return null;
@@ -347,6 +348,7 @@ pub const AsyncManager = struct {
         if (req_in.system_prompt) |s| owned_req.system_prompt = try aa.dupe(u8, s);
         if (req_in.context) |c| owned_req.context = try aa.dupe(u8, c);
         owned_req.persist_session = true;
+        owned_req.launched_generation = if (context.session_generation_fn) |gen_fn| gen_fn(context.parent) else req_in.launched_generation;
         const sid = if (req_in.session_id) |s| try aa.dupe(u8, s) else try aa.dupe(u8, id_str);
         owned_req.session_id = sid;
         for (0..req_in.tools_len) |i| owned_req.tools_buf[i] = try aa.dupe(u8, req_in.tools_buf[i]);
@@ -551,6 +553,7 @@ pub const Context = struct {
     parent: *anyopaque,
     run_child: *const fn (*anyopaque, agent.ToolContext, Request, agent.Sink) anyerror!ChildOutput,
     record_usage: ?*const fn (*anyopaque, Usage, usize) void = null,
+    session_generation_fn: ?*const fn (*anyopaque) u64 = null,
     async_manager: ?*AsyncManager = null,
     gpa: std.mem.Allocator = std.heap.page_allocator,
     fail_stop: bool = false,

@@ -80,7 +80,7 @@ const help =
     \\  -s, --skills PATH      Load an additional skill directory or SKILL.md (repeatable)
     \\  --no-skills            Disable automatic discovery and explicit skill loading
     \\  --trust-project        Trust project skills, prompts, context settings, and MCP config
-    \\  --trust-project-skills Load project skills from .agents/skills and .zpi/agent/skills
+    \\  --trust-project-skills Load project skills from .agents/skills, .zpi/agent/skills, .claude/skills, .codex/skills, .opencode/skills
     \\  --prompt-template PATH Load a Markdown /command template (repeatable)
     \\  -np, --no-prompt-templates Disable default template discovery
     \\  --trust-project-prompts Load templates from .zpi/prompts in the project
@@ -648,6 +648,7 @@ fn run(init: std.process.Init) !void {
                 .set_theme = CliAdapter.setThemeErased,
                 .rename_session = CliAdapter.renameSessionErased,
                 .plugins_info = CliAdapter.pluginsInfoErased,
+                .skills_info = CliAdapter.skillsInfoErased,
                 .mcp_info = CliAdapter.mcpInfoErased,
                 .sandbox_cmd = CliAdapter.sandboxCmdErased,
                 .full_access_cmd = CliAdapter.fullAccessErased,
@@ -852,8 +853,8 @@ test "request usage does not replace footer context occupancy with per-request t
     });
 
     try std.testing.expectEqual(@as(u64, 12_345), adapter.cached_tokens);
-    try std.testing.expectEqual(@as(u64, 300), adapter.req_in_tokens);
-    try std.testing.expectEqual(@as(u64, 200), adapter.req_out_tokens);
+    try std.testing.expectEqual(@as(u64, 300), adapter.usage_tracker.req_usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 200), adapter.usage_tracker.req_usage.output_tokens);
 }
 
 test "copy text follows the active branch and preserves raw Markdown" {

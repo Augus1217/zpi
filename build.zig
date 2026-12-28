@@ -94,11 +94,20 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "model", .module = model }, .{ .name = "security", .module = security }, .{ .name = "schema", .module = schema_mod }, .{ .name = "observation_mask", .module = observation_mask_mod } },
     });
+    const structure_index = b.addModule("structure_index", .{
+        .root_source_file = b.path("src/core/structure_index.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const context_store = b.addModule("context_store", .{
         .root_source_file = b.path("src/core/context_store.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "agent", .module = agent }, .{ .name = "context_budget", .module = context_budget } },
+        .imports = &.{
+            .{ .name = "agent", .module = agent },
+            .{ .name = "context_budget", .module = context_budget },
+            .{ .name = "structure_index", .module = structure_index },
+        },
     });
     const code_mode = b.addModule("code_mode", .{
         .root_source_file = b.path("src/tools/code_mode.zig"),
@@ -536,6 +545,7 @@ pub fn build(b: *std.Build) void {
     });
     const model_tests = b.addTest(.{ .name = "model-tests", .root_module = model });
     const context_budget_tests = b.addTest(.{ .name = "context-budget-tests", .root_module = context_budget });
+    const structure_index_tests = b.addTest(.{ .name = "structure-index-tests", .root_module = structure_index });
     const context_store_tests = b.addTest(.{ .name = "context-store-tests", .root_module = context_store });
     const code_mode_tests = b.addTest(.{ .name = "code-mode-tests", .root_module = code_mode });
     const compaction_tests = b.addTest(.{ .name = "compaction-tests", .root_module = compaction });
@@ -798,6 +808,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(http_transport_tests).step);
     test_step.dependOn(&b.addRunArtifact(model_tests).step);
     test_step.dependOn(&b.addRunArtifact(context_budget_tests).step);
+    test_step.dependOn(&b.addRunArtifact(structure_index_tests).step);
     test_step.dependOn(&b.addRunArtifact(context_store_tests).step);
     test_step.dependOn(&b.addRunArtifact(code_mode_tests).step);
     test_step.dependOn(&b.addRunArtifact(compaction_tests).step);
@@ -908,6 +919,11 @@ pub fn build(b: *std.Build) void {
         .target = wasm_target,
         .optimize = wasm_optimize,
     });
+    const wasm_structure_index = b.createModule(.{
+        .root_source_file = b.path("src/core/structure_index.zig"),
+        .target = wasm_target,
+        .optimize = wasm_optimize,
+    });
     const wasm_context_store = b.createModule(.{
         .root_source_file = b.path("src/core/context_store.zig"),
         .target = wasm_target,
@@ -915,6 +931,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "context_budget", .module = wasm_context_budget },
             .{ .name = "sort", .module = wasm_sort },
+            .{ .name = "structure_index", .module = wasm_structure_index },
         },
     });
     const wasm_openai = b.createModule(.{
@@ -1018,6 +1035,7 @@ pub fn build(b: *std.Build) void {
     test_binaries.dependOn(&b.addInstallArtifact(http_transport_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(model_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(context_budget_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(structure_index_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(context_store_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(code_mode_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(compaction_tests, .{}).step);

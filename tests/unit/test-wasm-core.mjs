@@ -584,4 +584,234 @@ console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
   console.log('[ok] v0.5.8 abort, updateConfig, rewind, schema guard, output_schema retry, parallelTools, retry transport & ZpiMcpServer passed');
 }
 
+// 9. Context Mode 2.0 WASM parity: strict filter validation + >120-byte path content_kind export/import preservation.
+{
+  const session = rt.createSession({
+    provider: 'openai',
+    endpoint: 'https://api.example.test/v1/chat/completions',
+    model: 'gpt-4.1-mini',
+    api_key: 'sk-demo',
+    context_mode: { mode: 'on', threshold_bytes: 512, on_threshold_bytes: 512 },
+    tools: [{ name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: {} } }],
+  });
+
+  const longPyPath =
+    'very/deeply/nested/workspace/directory/structure/exceeding/one/hundred/and/twenty/bytes/to/test/hint/clipping/module_service.py';
+  assert.ok(longPyPath.length > 120);
+  const pyLines = ['class Service:', '    def compute_magic_token(self):', '        return "MAGIC_LONG_PATH_OK"'];
+  for (let i = 0; i < 90; i++) pyLines.push(`    # padding comment line ${i} for realistic indexing threshold bytes`);
+  const pyContent = pyLines.join('\n');
+
+  let step = 0;
+  await session.runTurn('inspect python service', {
+    transport: async (req, onChunk) => {
+      step++;
+      const body = JSON.parse(req.body);
+      if (step === 1) {
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c_read","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}\n\n' +
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n' +
+            'data: [DONE]\n\n',
+        );
+      } else if (step === 2) {
+        // Test invalid kind and non-bool outline inside built-in WASM context tools -> must return error tool_result!
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[' +
+            '{"index":0,"id":"c_bad_kind","type":"function","function":{"name":"context_search","arguments":"{\\"query\\":\\"MAGIC\\",\\"kind\\":\\"garbage\\"}"}},' +
+            '{"index":1,"id":"c_bad_outline","type":"function","function":{"name":"context_read","arguments":"{\\"id\\":\\"ctx_1\\",\\"outline\\":\\"yes\\"}"}}' +
+            ']}}]}\n\n' +
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n' +
+            'data: [DONE]\n\n',
+        );
+      } else if (step === 3) {
+        const badKindMsg = body.messages.find((m) => m.tool_call_id === 'c_bad_kind');
+        const badOutlineMsg = body.messages.find((m) => m.tool_call_id === 'c_bad_outline');
+        assert.ok(badKindMsg.content.includes('InvalidArgument'), `Expected InvalidArgument for kind=garbage, got: ${badKindMsg.content}`);
+        assert.ok(badOutlineMsg.content.includes('InvalidArgument'), `Expected InvalidArgument for outline="yes", got: ${badOutlineMsg.content}`);
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"done"}}]}\n\n' +
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+            'data: [DONE]\n\n',
+        );
+      }
+    },
+    executeTool: async () => ({ output: pyContent, hint: longPyPath }),
+  });
+
+  // Direct searchContext with invalid kind, alias kind ("fn"), null kind, limit 0, or unknown keys must throw!
+  assert.throws(() => session.searchContext('MAGIC', { kind: 'garbage' }), /InvalidArgument/);
+  assert.throws(() => session.searchContext('MAGIC', { kind: 'fn' }), /InvalidArgument/);
+  assert.throws(() => session.searchContext('MAGIC', { kind: null }), /ExpectedString/);
+  assert.throws(() => session.searchContext('MAGIC', { limit: 0 }), /InvalidArgument/);
+  assert.throws(() => session.searchContext('MAGIC', { bogus: 1 }), /InvalidArgument/);
+
+  // Export & import preserves content_kind="python" even for >120-byte path hints.
+  const snap = session.exportState();
+  assert.equal(snap.context_entries[0].content_kind, 'python');
+  session.destroy();
+
+  const restored = rt.createSession({
+    provider: 'openai',
+    endpoint: 'https://api.example.test/v1/chat/completions',
+    model: 'gpt-4.1-mini',
+    api_key: 'sk-demo',
+    context_mode: { mode: 'on', threshold_bytes: 512, on_threshold_bytes: 512 },
+  });
+  restored.importState(snap);
+  const hitAfterImport = restored.searchContext('MAGIC_LONG_PATH_OK', { kind: 'function' });
+  assert.ok(hitAfterImport.includes('fn Service.compute_magic_token'), `Expected python fn hit after import, got: ${hitAfterImport}`);
+  restored.destroy();
+
+  // Minified JSON sibling isolation in WASM: symbol="first" must NOT match value in sibling key "second".
+  const jsonSess = rt.createSession({
+    provider: 'openai',
+    endpoint: 'https://api.example.test/v1/chat/completions',
+    model: 'gpt-4.1-mini',
+    api_key: 'sk-demo',
+    context_mode: { mode: 'on', threshold_bytes: 1024, on_threshold_bytes: 1024 },
+  });
+  const bigMinJson = JSON.stringify({ first: 'no', second: 'uniquephrase', pad: 'x'.repeat(20000) });
+  jsonSess.importState({
+    schema_version: 1,
+    turns: 1,
+    compactions: 0,
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+    messages: [],
+    context_entries: [{ id: 'ctx_1', tool_name: 'read', hint: 'blob.json', content: bigMinJson, content_kind: 'json', digest_bytes: 200, is_error: false }],
+  });
+  const firstSearch = jsonSess.searchContext('uniquephrase', { kind: 'json', symbol: 'first' });
+  assert.ok(firstSearch.includes('No matches'), `Expected no match for sibling key, got: ${firstSearch}`);
+  const secondSearch = jsonSess.searchContext('uniquephrase', { kind: 'json', symbol: 'second' });
+  assert.ok(secondSearch.includes('in key second'), `Expected match in key second, got: ${secondSearch}`);
+
+  // R3-5 + R3-6 + R3-9 WASM checks:
+  // (a) Multiline JSON key boundary isolation on search, full symbol read, and limit=1 read.
+  const multiJson = '{"first":[\n  1, 2],"second":"uniquephrase"}';
+  const pyClass = [
+    'class Worker:',
+    '    needle = 1',
+    ...Array.from({ length: 17 }, (_, i) => `    pad_${i} = ${i}`),
+    '    def run(self):',
+    '        return needle',
+  ].join('\n');
+  const keys550 = `{${Array.from({ length: 550 }, (_, i) => `"k${i}":${i === 530 ? '"BEYOND_512_WASM"' : `"v${i}"`}`).join(',')}}`;
+  jsonSess.importState({
+    schema_version: 1,
+    turns: 1,
+    compactions: 0,
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+    messages: [],
+    context_entries: [
+      { id: 'ctx_ml', tool_name: 'read', hint: 'ml.json', content: multiJson, content_kind: 'json', digest_bytes: 20, is_error: false },
+      { id: 'ctx_py', tool_name: 'read', hint: 'worker.py', content: pyClass, content_kind: 'python', digest_bytes: 20, is_error: false },
+      { id: 'ctx_550', tool_name: 'read', hint: 'many.json', content: keys550, content_kind: 'json', digest_bytes: 20, is_error: false },
+    ],
+  });
+  const mlWrong = jsonSess.searchContext('uniquephrase', { id: 'ctx_ml', symbol: 'first' });
+  assert.ok(mlWrong.includes('No matches'), `Multiline JSON symbol="first" leaked sibling: ${mlWrong}`);
+  let mlReadRes = '';
+  let mlReadLim1Res = '';
+  let mlStep = 0;
+  await jsonSess.runTurn('read multiline first', {
+    transport: async (req, onChunk) => {
+      mlStep += 1;
+      const body = JSON.parse(req.body);
+      if (mlStep === 1) {
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[' +
+            '{"index":0,"id":"c_ml_full","type":"function","function":{"name":"context_read","arguments":"{\\"id\\":\\"ctx_ml\\",\\"symbol\\":\\"first\\"}"}},' +
+            '{"index":1,"id":"c_ml_lim1","type":"function","function":{"name":"context_read","arguments":"{\\"id\\":\\"ctx_ml\\",\\"symbol\\":\\"first\\",\\"limit\\":1}"}}' +
+            ']}}]}\n\n' +
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n' +
+            'data: [DONE]\n\n',
+        );
+      } else {
+        mlReadRes = body.messages.find((m) => m.tool_call_id === 'c_ml_full')?.content || '';
+        mlReadLim1Res = body.messages.find((m) => m.tool_call_id === 'c_ml_lim1')?.content || '';
+        onChunk(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}\n\n' +
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+            'data: [DONE]\n\n',
+        );
+      }
+    },
+  });
+  assert.ok(!mlReadRes.includes('uniquephrase') && mlReadRes.includes('1, 2]'), `Multiline JSON read(first) leaked sibling: ${mlReadRes}`);
+  assert.ok(mlReadLim1Res.includes('1: "first":[') && !mlReadLim1Res.includes('2: '), `Multiline JSON limit=1 returned >1 line: ${mlReadLim1Res}`);
+
+  // (b) Nested Python class + method distinct matches with contextLines=0 return BOTH.
+  const nestedBoth = jsonSess.searchContext('needle', { id: 'ctx_py', contextLines: 0, limit: 5 });
+  assert.ok(nestedBoth.includes('Found 2 matching snippet(s)'), `Expected both class & method matches, got: ${nestedBoth}`);
+  assert.ok(nestedBoth.includes('2:     needle = 1') && nestedBoth.includes('21:         return needle'), `Missing match line: ${nestedBoth}`);
+
+  // (c) >512 minified JSON keys remain searchable (including term straddling 4096B fallback boundary).
+  const beyond512 = jsonSess.searchContext('BEYOND_512_WASM', { id: 'ctx_550' });
+  assert.ok(beyond512.includes('Found 1 matching snippet(s)') && !beyond512.includes('No matches') && beyond512.includes('BEYOND_512_WASM'), `Key beyond #512 missed in WASM search: ${beyond512}`);
+
+  const splitKeys = `{${Array.from({ length: 512 }, (_, i) => `"k${i}":"v${i}"`).join(',')},"tail":"${'a'.repeat(4080)}WASM_SPLIT_4K_TOKEN${'b'.repeat(600)}"}`;
+  jsonSess.importState({
+    schema_version: 1,
+    turns: 1,
+    compactions: 0,
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+    messages: [],
+    context_entries: [{ id: 'ctx_split', tool_name: 'read', hint: 'split.json', content: splitKeys, content_kind: 'json', digest_bytes: 20, is_error: false }],
+  });
+  const splitHit = jsonSess.searchContext('WASM_SPLIT_4K_TOKEN', { id: 'ctx_split' });
+  assert.ok(splitHit.includes('Found 1 matching snippet(s)') && !splitHit.includes('No matches') && splitHit.includes('WASM_SPLIT_4K_TOKEN'), `4K boundary token missed in WASM search: ${splitHit}`);
+
+  // (d) Importing 129 context entries must be rejected against the 128-entry default store budget.
+  assert.throws(() => {
+    jsonSess.importState({
+      schema_version: 1,
+      turns: 1,
+      compactions: 0,
+      usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+      messages: [],
+      context_entries: Array.from({ length: 129 }, (_, i) => ({
+        id: `ctx_${i + 1}`,
+        tool_name: 'read',
+        hint: 'a.txt',
+        content: `entry ${i}`,
+        digest_bytes: 8,
+        is_error: false,
+      })),
+    });
+  }, /ContextBudgetExceeded/);
+
+  // (e) R4-2: Incomplete manual compaction in WASM clears pending compaction so next normal turn preserves history.
+  const compSess = rt.createSession({
+    provider: 'openai',
+    endpoint: 'https://api.example.test/v1/chat/completions',
+    model: 'gpt-4.1-mini',
+    api_key: 'sk-demo',
+    compaction: { enabled: false, keep_recent_tokens: 1 },
+    context_mode: 'off',
+  });
+  compSess.pushUser('first message '.repeat(40));
+  compSess.pushUser('second message '.repeat(40));
+  compSess.pushUser('third message');
+  compSess.requestCompaction({ force: true });
+  const compAct = compSess.step();
+  assert.equal(compAct.action, 'http_request');
+  compSess.feedSse('data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n');
+  assert.throws(() => compSess.finishStream(), /IncompleteStream/);
+  assert.equal(compSess.step().action, 'idle');
+  const nextTurn = await compSess.runTurn('normal follow-up', {
+    transport: async (_req, onChunk) => {
+      onChunk(
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"normal answer"}}]}\n\n' +
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+          'data: [DONE]\n\n',
+      );
+    },
+  });
+  assert.equal(nextTurn.text, 'normal answer');
+  assert.equal(nextTurn.stats.compactions, 0);
+  compSess.destroy();
+
+  jsonSess.destroy();
+  console.log('[ok] Context Mode 2.0 WASM strict schema parity, nested matches, multiline/>512/4K-boundary JSON, compaction recovery & import budget cap passed');
+}
+
 console.log('\nAll zpi-core.wasm V8 end-to-end checks passed!');

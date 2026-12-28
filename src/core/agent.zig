@@ -67,6 +67,22 @@ pub const SteeringHook = struct {
     pop_steering: *const fn (*anyopaque, std.mem.Allocator) anyerror!?[]u8,
 };
 
+pub const FallbackRequest = struct {
+    attempt_index: usize,
+    error_code: []const u8,
+};
+
+pub const FallbackTarget = struct {
+    provider: model.Provider,
+    label: []const u8,
+};
+
+pub const FallbackHook = struct {
+    context: *anyopaque,
+    next: *const fn (*anyopaque, FallbackRequest) anyerror!?FallbackTarget,
+    release: *const fn (*anyopaque) void,
+};
+
 pub const Event = union(enum) {
     provider: model.Event,
     tool_start: model.ToolCall,
@@ -102,6 +118,7 @@ pub const Agent = struct {
     last_masked_bytes_saved: usize = 0,
     compaction_hook: ?CompactionHook = null,
     steering_hook: ?SteeringHook = null,
+    fallback_hook: ?FallbackHook = null,
     security_context: ?*anyopaque = null,
     authorize_tool: ?*const fn (?*anyopaque, Tool, ToolContext, std.json.Value, *?security.Authorization) anyerror!void = null,
     authorize_url: ?*const fn (?*anyopaque, []const u8, *?security.Authorization) anyerror!void = null,
@@ -237,13 +254,15 @@ pub const Agent = struct {
             const definitions = definition_buffer[0..definition_count];
             var collected = Collector{ .allocator = turn_alloc, .sink = sink };
             var continue_midstream = false;
-            self.callProviderWithRetry(turn_alloc, definitions, &collected, sink) catch |err| {
-                const hint = self.provider.retryHint(err);
+            var last_retry_hint: ?model.RetryHint = null;
+            self.callProviderWithRetry(turn_alloc, definitions, &collected, sink, &last_retry_hint) catch |err| {
+                const hint = last_retry_hint orelse self.provider.retryHint(err);
                 if (!overflow_recovered and hint != null and hint.?.context_overflow and self.compaction_hook != null and self.compaction_hook.?.recover_overflow != null) {
                     if (try self.compaction_hook.?.recover_overflow.?(self.compaction_hook.?.context)) {
                         overflow_recovered = true;
                         collected = .{ .allocator = turn_alloc, .sink = sink };
-                        try self.callProviderWithRetry(turn_alloc, definitions, &collected, sink);
+                        last_retry_hint = null;
+                        try self.callProviderWithRetry(turn_alloc, definitions, &collected, sink, &last_retry_hint);
                     } else return err;
                 } else if (self.retry.enabled and !midstream_recovered and collected.text.items.len > 0 and collected.calls.items.len == 0 and isMidStreamTruncatedError(err)) {
                     midstream_recovered = true;
@@ -284,7 +303,8 @@ pub const Agent = struct {
                         if (try recover(hook.context)) {
                             overflow_recovered = true;
                             collected = .{ .allocator = turn_alloc, .sink = sink };
-                            try self.callProviderWithRetry(turn_alloc, definitions, &collected, sink);
+                            last_retry_hint = null;
+                            try self.callProviderWithRetry(turn_alloc, definitions, &collected, sink, &last_retry_hint);
                             reason = collected.reason orelse return error.MissingProviderCompletion;
                         }
                     }
@@ -428,11 +448,51 @@ pub const Agent = struct {
         };
     }
 
-    fn callProviderWithRetry(self: *Agent, turn_alloc: std.mem.Allocator, definitions: []const model.ToolDefinition, collected: *Collector, sink: Sink) !void {
+    fn isFallbackEligibleError(err: anyerror) bool {
+        return switch (err) {
+            error.ProviderRateLimited,
+            error.ProviderOverloaded,
+            error.ProviderUnavailable,
+            error.ProviderServerError,
+            error.HttpStatusError,
+            error.ConnectionResetByPeer,
+            error.ConnectionRefused,
+            error.ConnectionTimedOut,
+            error.BrokenPipe,
+            error.HttpConnectionClosing,
+            error.HttpChunkInvalid,
+            error.ReadFailed,
+            error.Timeout,
+            error.RequestTimeout,
+            error.EndOfStream,
+            => true,
+            else => false,
+        };
+    }
+
+    fn reportedRetryAttempt(attempt: u8, fallback_idx: usize) u8 {
+        if (attempt > 0) return attempt;
+        return @intCast(@max(@as(usize, 1), @min(fallback_idx, 255)));
+    }
+
+    fn callProviderWithRetry(
+        self: *Agent,
+        turn_alloc: std.mem.Allocator,
+        definitions: []const model.ToolDefinition,
+        collected: *Collector,
+        sink: Sink,
+        last_retry_hint: *?model.RetryHint,
+    ) !void {
         var attempt: u8 = 0;
+        var active_provider = self.provider;
+        var fallback_idx: usize = 0;
+        var used_fallback = false;
+        last_retry_hint.* = null;
+        defer if (self.fallback_hook) |fb| fb.release(fb.context);
+
         while (true) {
             if (self.cancel) |cancel| if (cancel.isCanceled()) {
-                if (attempt > 0) sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = attempt, .error_code = "Canceled" } }) catch {};
+                if (attempt > 0 or used_fallback) sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = reportedRetryAttempt(attempt, fallback_idx), .error_code = "Canceled" } }) catch {};
                 return error.Canceled;
             };
             const provider_started = model.Timing.start(self.timing, self.io);
@@ -440,49 +500,81 @@ pub const Agent = struct {
             self.last_masked_tool_results = masked.masked_count;
             self.last_masked_images = masked.images_pruned;
             self.last_masked_bytes_saved = masked.bytes_saved;
-            self.provider.run(self.allocator, masked.messages, definitions, .{ .context = collected, .emit = Collector.emit }) catch |err| {
+            active_provider.run(self.allocator, masked.messages, definitions, .{ .context = collected, .emit = Collector.emit }) catch |err| {
                 model.Timing.finish(self.timing, self.io, provider_started, "provider_call_including_decode_and_delivery");
                 if (err == error.Canceled or err == error.OutOfMemory) {
-                    if (attempt > 0) sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = attempt, .error_code = @errorName(err) } }) catch {};
+                    if (attempt > 0 or used_fallback) sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = reportedRetryAttempt(attempt, fallback_idx), .error_code = @errorName(err) } }) catch {};
                     return err;
                 }
-                const hint = self.provider.retryHint(err);
+                const hint = active_provider.retryHint(err);
+                last_retry_hint.* = hint;
+                const no_output_yet = !collected.output_started;
                 const can_retry = self.retry.enabled and
                     attempt < self.retry.max_retries and
-                    collected.text.items.len == 0 and
-                    collected.calls.items.len == 0 and
+                    no_output_yet and
                     (hint != null and hint.?.retryable);
-                if (!can_retry) {
-                    if (attempt > 0) sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = attempt, .error_code = @errorName(err) } }) catch {};
-                    return err;
+                if (can_retry) {
+                    const shift: u6 = @intCast(@min(attempt, 30));
+                    const exp_delay = std.math.mul(u64, self.retry.base_delay_ms, @as(u64, 1) << shift) catch self.retry.max_delay_ms;
+                    const jittered_exp = if (hint.?.retry_after_ms == null and exp_delay >= 100) blk: {
+                        var rand_byte: [1]u8 = undefined;
+                        self.io.random(&rand_byte);
+                        // Add 0..25% positive jitter to avoid synchronized retry storms.
+                        const extra = (exp_delay / 4) * @as(u64, rand_byte[0]) / 255;
+                        break :blk exp_delay +| extra;
+                    } else exp_delay;
+                    const delay_ms = @min(self.retry.max_delay_ms, @max(hint.?.retry_after_ms orelse 0, jittered_exp));
+                    attempt += 1;
+                    try sink.emit(sink.context, .{ .retry_scheduled = .{
+                        .attempt = attempt,
+                        .max_attempts = self.retry.max_retries,
+                        .delay_ms = delay_ms,
+                        .error_code = @errorName(err),
+                    } });
+                    sleepCancellable(self.io, delay_ms, self.cancel) catch |sleep_err| {
+                        sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = reportedRetryAttempt(attempt, fallback_idx), .error_code = @errorName(sleep_err) } }) catch {};
+                        return sleep_err;
+                    };
+                    collected.* = .{ .allocator = turn_alloc, .sink = sink };
+                    continue;
                 }
-                const shift: u6 = @intCast(@min(attempt, 30));
-                const exp_delay = std.math.mul(u64, self.retry.base_delay_ms, @as(u64, 1) << shift) catch self.retry.max_delay_ms;
-                const jittered_exp = if (hint.?.retry_after_ms == null and exp_delay >= 100) blk: {
-                    var rand_byte: [1]u8 = undefined;
-                    self.io.random(&rand_byte);
-                    // Add 0..25% positive jitter to avoid synchronized retry storms.
-                    const extra = (exp_delay / 4) * @as(u64, rand_byte[0]) / 255;
-                    break :blk exp_delay +| extra;
-                } else exp_delay;
-                const delay_ms = @min(self.retry.max_delay_ms, @max(hint.?.retry_after_ms orelse 0, jittered_exp));
-                attempt += 1;
-                try sink.emit(sink.context, .{ .retry_scheduled = .{
-                    .attempt = attempt,
-                    .max_attempts = self.retry.max_retries,
-                    .delay_ms = delay_ms,
-                    .error_code = @errorName(err),
-                } });
-                sleepCancellable(self.io, delay_ms, self.cancel) catch |sleep_err| {
-                    sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = attempt, .error_code = @errorName(sleep_err) } }) catch {};
-                    return sleep_err;
-                };
-                collected.* = .{ .allocator = turn_alloc, .sink = sink };
-                continue;
+
+                // Retries exhausted on active provider: try tiered fallback chain if configured and no output was emitted yet.
+                const fallback_eligible = no_output_yet and
+                    err != error.ContextLengthExceeded and
+                    ((hint != null and hint.?.retryable) or isFallbackEligibleError(err));
+                if (fallback_eligible) {
+                    if (self.fallback_hook) |fb| {
+                        const maybe_target = fb.next(fb.context, .{ .attempt_index = fallback_idx, .error_code = @errorName(err) }) catch |fb_err| blk: {
+                            if (fb_err == error.Canceled or fb_err == error.OutOfMemory) {
+                                if (attempt > 0 or used_fallback) sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = reportedRetryAttempt(attempt, fallback_idx), .error_code = @errorName(fb_err) } }) catch {};
+                                return fb_err;
+                            }
+                            break :blk null;
+                        };
+                        if (maybe_target) |target| {
+                            fallback_idx += 1;
+                            used_fallback = true;
+                            attempt = 0;
+                            active_provider = target.provider;
+                            collected.* = .{ .allocator = turn_alloc, .sink = sink };
+                            try sink.emit(sink.context, .{ .retry_scheduled = .{
+                                .attempt = @intCast(@min(fallback_idx, 255)),
+                                .max_attempts = @intCast(@min(fallback_idx, 255)),
+                                .delay_ms = 0,
+                                .error_code = target.label,
+                            } });
+                            continue;
+                        }
+                    }
+                }
+
+                if (attempt > 0 or used_fallback) sink.emit(sink.context, .{ .retry_finished = .{ .success = false, .attempt = reportedRetryAttempt(attempt, fallback_idx), .error_code = @errorName(err) } }) catch {};
+                return err;
             };
             model.Timing.finish(self.timing, self.io, provider_started, "provider_call_including_decode_and_delivery");
-            if (attempt > 0) {
-                try sink.emit(sink.context, .{ .retry_finished = .{ .success = true, .attempt = attempt } });
+            if (attempt > 0 or used_fallback) {
+                try sink.emit(sink.context, .{ .retry_finished = .{ .success = true, .attempt = reportedRetryAttempt(attempt, fallback_idx) } });
             }
             return;
         }
@@ -827,19 +919,33 @@ const Collector = struct {
     thinking_blocks: std.ArrayList(CollectedThinking) = .empty,
     calls: std.ArrayList(model.ToolCall) = .empty,
     reason: ?model.StopReason = null,
+    output_started: bool = false,
     fn emit(context: *anyopaque, event: model.Event) anyerror!void {
         const self: *Collector = @ptrCast(@alignCast(context));
         if (self.reason != null) return error.EventAfterCompletion;
         switch (event) {
-            .text_delta => |text| try self.text.appendSlice(self.allocator, text),
-            .thinking_block => |tb| try self.thinking_blocks.append(self.allocator, .{
-                .text = try self.allocator.dupe(u8, tb.text),
-                .signature = if (tb.signature) |s| try self.allocator.dupe(u8, s) else null,
-                .redacted_data = if (tb.redacted_data) |d| try self.allocator.dupe(u8, d) else null,
-                .item_id = if (tb.item_id) |id| try self.allocator.dupe(u8, id) else null,
-                .encrypted_content = if (tb.encrypted_content) |enc| try self.allocator.dupe(u8, enc) else null,
-            }),
+            .text_delta => |text| {
+                if (text.len > 0) self.output_started = true;
+                try self.text.appendSlice(self.allocator, text);
+            },
+            .thinking_delta => |text| {
+                if (text.len > 0) self.output_started = true;
+            },
+            .thinking_block => |tb| {
+                self.output_started = true;
+                try self.thinking_blocks.append(self.allocator, .{
+                    .text = try self.allocator.dupe(u8, tb.text),
+                    .signature = if (tb.signature) |s| try self.allocator.dupe(u8, s) else null,
+                    .redacted_data = if (tb.redacted_data) |d| try self.allocator.dupe(u8, d) else null,
+                    .item_id = if (tb.item_id) |id| try self.allocator.dupe(u8, id) else null,
+                    .encrypted_content = if (tb.encrypted_content) |enc| try self.allocator.dupe(u8, enc) else null,
+                });
+            },
+            .tool_call_start, .tool_call_delta => {
+                self.output_started = true;
+            },
             .tool_call_end => |completed| {
+                self.output_started = true;
                 for (self.calls.items) |call| if (std.mem.eql(u8, call.id, completed.call.id)) return error.DuplicateToolCall;
                 try self.calls.append(self.allocator, .{
                     .id = try self.allocator.dupe(u8, completed.call.id),

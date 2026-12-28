@@ -216,6 +216,8 @@ export interface ZpiToolResultMeta {
 
 export interface ZpiSearchContextOptions {
   id?: string;
+  kind?: 'any' | 'function' | 'type' | 'test' | 'heading' | 'diff' | 'json' | 'diagnostic';
+  symbol?: string;
   limit?: number;
   contextLines?: number;
 }
@@ -269,6 +271,7 @@ export interface ZpiSerializedContextEntry {
   tool_name: string;
   hint: string;
   content: string;
+  content_kind?: string;
   digest_bytes: number;
   is_error: boolean;
 }

@@ -746,6 +746,10 @@ pub const CoreSession = struct {
             s.deinit();
             self.stream = null;
         }
+        if (self.pending_compaction) |*pc| {
+            pc.deinit(a);
+            self.pending_compaction = null;
+        }
         self.clearPendingCalls();
         self.output_schema_retries = 0;
         self.last_output_schema_valid = null;
@@ -754,6 +758,7 @@ pub const CoreSession = struct {
             self.last_output_schema_error = &.{};
         }
 
+        try self.messages.ensureUnusedCapacity(a, 1);
         var msg: OwnedMessage = .{ .role = .user };
         errdefer msg.deinit(a);
 
@@ -765,7 +770,8 @@ pub const CoreSession = struct {
                 defer parsed.deinit();
                 if (parsed.value == .object) {
                     if (getString(parsed.value.object, "text")) |t| {
-                        try msg.texts.append(a, try a.dupe(u8, t));
+                        try msg.texts.ensureUnusedCapacity(a, 1);
+                        msg.texts.appendAssumeCapacity(try a.dupe(u8, t));
                         parsed_ok = true;
                     }
                     if (parsed.value.object.get("images")) |iv| if (iv == .array) {
@@ -774,14 +780,14 @@ pub const CoreSession = struct {
                             const mime = getString(img_val.object, "mime_type") orelse continue;
                             const b64 = getString(img_val.object, "data") orelse continue;
                             const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidImageBase64;
+                            try msg.images.ensureUnusedCapacity(a, 1);
                             const bytes = try a.alloc(u8, size);
                             errdefer a.free(bytes);
                             std.base64.standard.Decoder.decode(bytes, b64) catch return error.InvalidImageBase64;
                             const img: model.Image = .{ .bytes = bytes, .mime_type = mime };
                             try img.validate();
                             const dup_mime = try a.dupe(u8, mime);
-                            errdefer a.free(dup_mime);
-                            try msg.images.append(a, .{ .bytes = bytes, .mime_type = dup_mime });
+                            msg.images.appendAssumeCapacity(.{ .bytes = bytes, .mime_type = dup_mime });
                             parsed_ok = true;
                         }
                     };
@@ -789,10 +795,11 @@ pub const CoreSession = struct {
             } else |_| {}
         }
         if (!parsed_ok) {
-            try msg.texts.append(a, try a.dupe(u8, input));
+            try msg.texts.ensureUnusedCapacity(a, 1);
+            msg.texts.appendAssumeCapacity(try a.dupe(u8, input));
         }
 
-        try self.messages.append(a, msg);
+        self.messages.appendAssumeCapacity(msg);
         self.phase = .needs_request;
     }
 
@@ -1113,9 +1120,19 @@ pub const CoreSession = struct {
     pub fn finishStreamAlloc(self: *CoreSession) ![]u8 {
         const a = self.allocator;
         const stream = self.stream orelse return error.NoActiveStream;
+        var finished_ok = false;
         defer {
             stream.deinit();
             self.stream = null;
+            if (!finished_ok) {
+                if (self.pending_compaction) |*pc| {
+                    pc.deinit(a);
+                    self.pending_compaction = null;
+                }
+                if (self.phase == .streaming) {
+                    self.phase = .idle;
+                }
+            }
         }
 
         try stream.sse_decoder.finish();
@@ -1127,60 +1144,69 @@ pub const CoreSession = struct {
         self.total_usage.cache_read_tokens += stream.turn_usage.cache_read_tokens;
         self.total_usage.cache_write_tokens += stream.turn_usage.cache_write_tokens;
 
-        // If this stream was a compaction summarization pass, rewrite history in place.
+        // If this stream was a compaction summarization pass, stage all allocations
+        // before committing history and session fields so OOM leaves zero dangling state.
         if (self.pending_compaction) |*pc| {
             const cut_index = pc.cut_index;
             const manual = pc.manual;
-            pc.deinit(a);
-            self.pending_compaction = null;
-
             const summary_raw = std.mem.trim(u8, stream.text_buf.items, " \t\r\n");
             const before_msgs = self.messages.items.len;
-            try self.applyCompactionSummary(cut_index, summary_raw);
-            self.compactions += 1;
+            const next_phase: Phase = if (manual) .done else .needs_request;
 
+            var new_messages = try self.buildCompactedMessages(cut_index, summary_raw);
+            var comp_committed = false;
+            defer if (!comp_committed) {
+                for (new_messages.items) |*m| m.deinit(a);
+                new_messages.deinit(a);
+            };
+            const next_last_text = try a.dupe(u8, summary_raw);
+            defer if (!comp_committed and next_last_text.len > 0) a.free(next_last_text);
+            const resp = try a.print(
+                "{{\"phase\":\"{s}\",\"compacted\":true,\"before_messages\":{d},\"after_messages\":{d},\"compactions\":{d}}}",
+                .{ @tagName(next_phase), before_msgs, new_messages.items.len, self.compactions + 1 },
+            );
+
+            // Commit compaction atomically with zero fallible calls remaining.
+            pc.deinit(a);
+            self.pending_compaction = null;
+            for (self.messages.items) |*m| m.deinit(a);
+            self.messages.deinit(a);
+            self.messages = new_messages;
+            self.compactions += 1;
             if (self.last_assistant_text.len > 0) a.free(self.last_assistant_text);
-            self.last_assistant_text = try a.dupe(u8, summary_raw);
+            self.last_assistant_text = next_last_text;
             if (self.last_assistant_thinking.len > 0) a.free(self.last_assistant_thinking);
             self.last_assistant_thinking = &.{};
             self.last_stop_reason = .stop;
-            self.phase = if (manual) .done else .needs_request;
-
-            return a.print(
-                "{{\"phase\":\"{s}\",\"compacted\":true,\"before_messages\":{d},\"after_messages\":{d},\"compactions\":{d}}}",
-                .{ @tagName(self.phase), before_msgs, self.messages.items.len, self.compactions },
-            );
+            self.phase = next_phase;
+            comp_committed = true;
+            finished_ok = true;
+            return resp;
         }
 
-        self.turns += 1;
-        self.last_stop_reason = stream.stop_reason orelse .stop;
+        // Stage all turn outputs, tool calls, auto-executed context results,
+        // schema checks, and response JSON BEFORE mutating `self` so any OOM
+        // rolls back cleanly with zero leaks and zero double-frees.
+        var committed = false;
+        const next_last_text = try a.dupe(u8, stream.text_buf.items);
+        defer if (!committed and next_last_text.len > 0) a.free(next_last_text);
+        const next_last_thinking = try a.dupe(u8, stream.thinking_buf.items);
+        defer if (!committed and next_last_thinking.len > 0) a.free(next_last_thinking);
 
-        if (self.last_assistant_text.len > 0) a.free(self.last_assistant_text);
-        self.last_assistant_text = try a.dupe(u8, stream.text_buf.items);
-        if (self.last_assistant_thinking.len > 0) a.free(self.last_assistant_thinking);
-        self.last_assistant_thinking = try a.dupe(u8, stream.thinking_buf.items);
-
-        // Commit assistant message to history.
         var msg: OwnedMessage = .{ .role = .assistant };
-        errdefer msg.deinit(a);
+        defer if (!committed) msg.deinit(a);
         if (stream.thinking_blocks.items.len > 0) {
             for (stream.thinking_blocks.items) |th| {
-                try msg.thinkings.append(a, .{
-                    .text = try a.dupe(u8, th.text),
-                    .signature = if (th.signature) |s| try a.dupe(u8, s) else null,
-                    .redacted_data = if (th.redacted_data) |s| try a.dupe(u8, s) else null,
-                    .item_id = if (th.item_id) |s| try a.dupe(u8, s) else null,
-                    .encrypted_content = if (th.encrypted_content) |s| try a.dupe(u8, s) else null,
-                });
+                try types.appendOwnedThinking(a, &msg.thinkings, th.text, th.signature, th.redacted_data, th.item_id, th.encrypted_content);
             }
         } else if (stream.thinking_buf.items.len > 0) {
-            try msg.thinkings.append(a, .{ .text = try a.dupe(u8, stream.thinking_buf.items) });
+            try types.appendOwnedThinking(a, &msg.thinkings, stream.thinking_buf.items, null, null, null, null);
         }
         if (stream.text_buf.items.len > 0) {
-            try msg.texts.append(a, try a.dupe(u8, stream.text_buf.items));
+            try msg.texts.ensureUnusedCapacity(a, 1);
+            msg.texts.appendAssumeCapacity(try a.dupe(u8, stream.text_buf.items));
         }
 
-        self.clearPendingCalls();
         var auto_executed: usize = 0;
         var schema_rejected: usize = 0;
         var deferred_results: std.ArrayList(OwnedMessage) = .empty;
@@ -1188,44 +1214,33 @@ pub const CoreSession = struct {
             for (deferred_results.items) |*m| m.deinit(a);
             deferred_results.deinit(a);
         }
+        var next_pending: std.ArrayList(PendingHostCall) = .empty;
+        defer if (!committed) {
+            for (next_pending.items) |*c| c.deinit(a);
+            next_pending.deinit(a);
+        };
 
         for (stream.tool_calls.items) |*tc| {
-            // Move into assistant message.
-            const args_json = try a.dupe(u8, tc.arguments_json);
-            errdefer a.free(args_json);
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{ .parse_numbers = false });
-            errdefer parsed.deinit();
-            try msg.tool_calls.append(a, .{
-                .id = try a.dupe(u8, tc.id),
-                .name = try a.dupe(u8, tc.name),
-                .arguments_json = args_json,
-                .arguments_parsed = parsed,
-                .thought_signature = if (tc.thought_signature) |s| try a.dupe(u8, s) else null,
-            });
+            try types.appendOwnedToolCall(a, &msg.tool_calls, tc.id, tc.name, tc.arguments_json, tc.thought_signature);
 
             // Built-in pure-Zig BM25 Context Mode tools run directly inside WASM!
             if (std.mem.eql(u8, tc.name, "context_search") or std.mem.eql(u8, tc.name, "context_read")) {
                 var is_err = false;
                 const result_text = self.executeBuiltinContextTool(tc.name, tc.arguments_parsed.value) catch |err| blk: {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
                     is_err = true;
                     break :blk try a.print("context tool error: {s}", .{@errorName(err)});
                 };
-                var tr: OwnedMessage = .{
-                    .role = .tool_result,
-                    .tool_call_id = try a.dupe(u8, tc.id),
-                    .tool_name = try a.dupe(u8, tc.name),
-                    .is_error = is_err,
-                };
-                errdefer tr.deinit(a);
-                try tr.texts.append(a, result_text);
-                try deferred_results.append(a, tr);
+                try types.appendToolResultMessage(a, &deferred_results, tc.id, tc.name, result_text, is_err);
                 auto_executed += 1;
             } else {
                 // Validate model-generated tool arguments against the tool's JSON Schema before dispatching to host.
                 var rejected_reason: ?[]u8 = null;
+                errdefer if (rejected_reason) |r| a.free(r);
                 for (self.tools.items) |*def| {
                     if (std.mem.eql(u8, def.name, tc.name)) {
                         const outcome = schema.validate(a, def.parameters_parsed.value, tc.arguments_parsed.value) catch |err| blk: {
+                            if (err == error.OutOfMemory) return error.OutOfMemory;
                             rejected_reason = try a.print("Tool argument schema error for '{s}': {s}", .{ tc.name, @errorName(err) });
                             break :blk schema.Outcome.valid;
                         };
@@ -1240,120 +1255,133 @@ pub const CoreSession = struct {
                     }
                 }
                 if (rejected_reason) |reason_text| {
-                    var tr: OwnedMessage = .{
-                        .role = .tool_result,
-                        .tool_call_id = try a.dupe(u8, tc.id),
-                        .tool_name = try a.dupe(u8, tc.name),
-                        .is_error = true,
-                    };
-                    errdefer {
-                        a.free(reason_text);
-                        tr.deinit(a);
-                    }
-                    try tr.texts.append(a, reason_text);
-                    try deferred_results.append(a, tr);
+                    rejected_reason = null;
+                    try types.appendToolResultMessage(a, &deferred_results, tc.id, tc.name, reason_text, true);
                     schema_rejected += 1;
                 } else {
-                    try self.pending_calls.append(a, .{
-                        .id = try a.dupe(u8, tc.id),
-                        .name = try a.dupe(u8, tc.name),
-                        .arguments_json = try a.dupe(u8, tc.arguments_json),
-                    });
+                    try types.appendPendingToolCall(a, &next_pending, tc.id, tc.name, tc.arguments_json);
                 }
             }
         }
 
-        try self.messages.append(a, msg);
-        // Append auto-executed built-in context / schema-rejected tool results right after assistant turn.
-        while (deferred_results.items.len > 0) {
-            const tr = deferred_results.orderedRemove(0);
-            try self.messages.append(a, tr);
-        }
-
+        const next_stop_reason = stream.stop_reason orelse .stop;
+        var next_phase: Phase = .done;
+        var next_schema_valid: ?bool = self.last_output_schema_valid;
+        var next_schema_err: ?[]u8 = null;
+        var replace_schema_err = false;
+        defer if (!committed) if (next_schema_err) |e| a.free(e);
+        var next_schema_retries: u8 = self.output_schema_retries;
+        var fix_msg_opt: ?OwnedMessage = null;
+        defer if (!committed) if (fix_msg_opt) |*fm| fm.deinit(a);
         var output_schema_retry_scheduled = false;
-        if (self.pending_calls.items.len > 0) {
-            self.phase = .needs_tool_results;
+
+        if (next_pending.items.len > 0) {
+            next_phase = .needs_tool_results;
         } else if (auto_executed > 0 or schema_rejected > 0) {
-            self.phase = .needs_request;
+            next_phase = .needs_request;
         } else if (self.output_schema) |os| {
-            const check = validateAssistantOutputSchemaAlloc(a, os.value, self.last_assistant_text);
+            const check = validateAssistantOutputSchemaAlloc(a, os.value, next_last_text);
             if (check.valid) {
-                self.last_output_schema_valid = true;
-                if (self.last_output_schema_error.len > 0) {
-                    a.free(self.last_output_schema_error);
-                    self.last_output_schema_error = &.{};
-                }
-                self.phase = .done;
+                next_schema_valid = true;
+                replace_schema_err = true;
+                next_schema_err = null;
+                next_phase = .done;
             } else {
                 const err_reason = check.err_msg orelse try a.dupe(u8, "Output did not match output_schema");
-                if (self.last_output_schema_error.len > 0) a.free(self.last_output_schema_error);
-                self.last_output_schema_error = err_reason;
-                self.last_output_schema_valid = false;
+                next_schema_err = err_reason;
+                replace_schema_err = true;
+                next_schema_valid = false;
 
-                if (self.output_schema_retries < self.output_schema_max_retries) {
-                    self.output_schema_retries += 1;
+                if (next_schema_retries < self.output_schema_max_retries) {
+                    next_schema_retries += 1;
                     var fix_msg: OwnedMessage = .{ .role = .user };
                     errdefer fix_msg.deinit(a);
+                    try fix_msg.texts.ensureUnusedCapacity(a, 1);
                     const prompt = try a.print(
                         "Your previous response did not conform to the required JSON output_schema ({s}). Return ONLY a valid JSON value matching the schema with no surrounding prose.",
                         .{err_reason},
                     );
-                    try fix_msg.texts.append(a, prompt);
-                    try self.messages.append(a, fix_msg);
-                    self.phase = .needs_request;
+                    fix_msg.texts.appendAssumeCapacity(prompt);
+                    fix_msg_opt = fix_msg;
+                    next_phase = .needs_request;
                     output_schema_retry_scheduled = true;
                 } else {
-                    self.phase = .done;
+                    next_phase = .done;
                 }
             }
         } else {
-            self.phase = .done;
+            next_phase = .done;
         }
+
+        // Reserve capacity in `self.messages` and pre-format JSON response BEFORE committing.
+        try self.messages.ensureUnusedCapacity(a, 1 + deferred_results.items.len + @intFromBool(fix_msg_opt != null));
 
         var out = std.Io.Writer.Allocating.init(a);
         defer out.deinit();
         var json: std.json.Stringify = .{ .writer = &out.writer };
         try json.beginObject();
         try json.objectField("phase");
-        try json.write(@tagName(self.phase));
+        try json.write(@tagName(next_phase));
         try json.objectField("stop_reason");
-        try json.write(@tagName(self.last_stop_reason));
+        try json.write(@tagName(next_stop_reason));
         try json.objectField("pending_host_calls");
-        try json.write(self.pending_calls.items.len);
+        try json.write(next_pending.items.len);
         try json.objectField("auto_executed_context_calls");
         try json.write(auto_executed);
         try json.objectField("schema_rejected_calls");
         try json.write(schema_rejected);
-        if (self.last_output_schema_valid) |v| {
+        if (next_schema_valid) |v| {
             try json.objectField("output_schema_valid");
             try json.write(v);
-            if (!v and self.last_output_schema_error.len > 0) {
+            const eff_err: []const u8 = if (replace_schema_err) (next_schema_err orelse "") else self.last_output_schema_error;
+            if (!v and eff_err.len > 0) {
                 try json.objectField("output_schema_error");
-                try json.write(self.last_output_schema_error);
+                try json.write(eff_err);
             }
             if (output_schema_retry_scheduled) {
                 try json.objectField("output_schema_retry");
-                try json.write(self.output_schema_retries);
+                try json.write(next_schema_retries);
             }
         }
         try json.endObject();
-        return a.dupe(u8, out.written());
+        const resp = try a.dupe(u8, out.written());
+
+        // Commit state cleanly with zero fallible operations remaining.
+        self.turns += 1;
+        self.last_stop_reason = next_stop_reason;
+        if (self.last_assistant_text.len > 0) a.free(self.last_assistant_text);
+        self.last_assistant_text = next_last_text;
+        if (self.last_assistant_thinking.len > 0) a.free(self.last_assistant_thinking);
+        self.last_assistant_thinking = next_last_thinking;
+        self.clearPendingCalls();
+        self.pending_calls.deinit(a);
+        self.pending_calls = next_pending;
+        self.messages.appendAssumeCapacity(msg);
+        for (deferred_results.items) |tr| {
+            self.messages.appendAssumeCapacity(tr);
+        }
+        deferred_results.clearRetainingCapacity();
+        if (fix_msg_opt) |fm| self.messages.appendAssumeCapacity(fm);
+        self.last_output_schema_valid = next_schema_valid;
+        if (replace_schema_err) {
+            if (self.last_output_schema_error.len > 0) a.free(self.last_output_schema_error);
+            self.last_output_schema_error = next_schema_err orelse &.{};
+        }
+        self.output_schema_retries = next_schema_retries;
+        self.phase = next_phase;
+        committed = true;
+        finished_ok = true;
+        return resp;
     }
 
     fn executeBuiltinContextTool(self: *CoreSession, name: []const u8, args: std.json.Value) ![]u8 {
         const a = self.allocator;
-        if (args != .object) return error.ExpectedObject;
         if (std.mem.eql(u8, name, "context_search")) {
-            const q = getString(args.object, "query") orelse return error.MissingQuery;
-            const id = getString(args.object, "id");
-            const limit = getUsize(args.object, "limit") orelse 5;
-            const ctx_lines = getUsize(args.object, "contextLines") orelse 2;
-            return self.store.searchAlloc(a, q, id, limit, ctx_lines);
+            const parsed = try context_store.parseSearchArgs(args);
+            return self.store.searchWithOptionsAlloc(a, parsed.query, parsed.opts);
         }
-        const id = getString(args.object, "id");
-        const start_line = getUsize(args.object, "startLine") orelse 1;
-        const limit = getUsize(args.object, "limit") orelse 100;
-        return self.store.readAlloc(a, id, start_line, limit);
+        const opts = try context_store.parseReadArgs(args);
+        return self.store.readWithOptionsAlloc(a, opts);
     }
 
     fn buildToolCallsActionAlloc(self: *CoreSession) ![]u8 {
@@ -1419,6 +1447,9 @@ pub const CoreSession = struct {
 
     /// Submits a host tool result JSON (`{"tool_call_id","tool_name","output","is_error","hint"}`).
     /// Runs Zpi's pure-Zig BM25 Context Mode automatically on bulky outputs.
+    /// Validates images and stages message + response allocations BEFORE mutating
+    /// session history, pending calls, or phase so OOM / invalid image never leaks
+    /// or double-frees.
     pub fn submitToolResultAlloc(self: *CoreSession, payload_json: []const u8) ![]u8 {
         const a = self.allocator;
         const parsed = try std.json.parseFromSlice(std.json.Value, a, payload_json, .{ .parse_numbers = false });
@@ -1432,6 +1463,29 @@ pub const CoreSession = struct {
         const hint = getString(obj, "hint") orelse "";
         const is_error = getBool(obj, "is_error") orelse false;
 
+        // Decode & validate optional image attachments BEFORE mutating ContextStore.
+        var staged_images: std.ArrayList(OwnedImage) = .empty;
+        defer {
+            for (staged_images.items) |*img| img.deinit(a);
+            staged_images.deinit(a);
+        }
+        if (obj.get("images")) |iv| if (iv == .array) {
+            for (iv.array.items) |img_val| {
+                if (img_val != .object) continue;
+                const mime = getString(img_val.object, "mime_type") orelse continue;
+                const b64 = getString(img_val.object, "data") orelse continue;
+                const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidImageBase64;
+                try staged_images.ensureUnusedCapacity(a, 1);
+                const bytes = try a.alloc(u8, size);
+                errdefer a.free(bytes);
+                std.base64.standard.Decoder.decode(bytes, b64) catch return error.InvalidImageBase64;
+                const img: model.Image = .{ .bytes = bytes, .mime_type = mime };
+                try img.validate();
+                const dup_mime = try a.dupe(u8, mime);
+                staged_images.appendAssumeCapacity(.{ .bytes = bytes, .mime_type = dup_mime });
+            }
+        };
+
         // Sanitize invalid UTF-8 / NUL bytes and enforce a bounded output cap.
         const output = try sanitizeAndBoundToolOutputAlloc(a, raw_output, self.max_tool_output_bytes);
         defer a.free(output);
@@ -1440,48 +1494,35 @@ pub const CoreSession = struct {
         const maybe_digest = try self.store.maybeIndexAlloc(a, tool_name, hint, output, is_error);
         const indexed = maybe_digest != null;
         const stored_text = maybe_digest orelse try a.dupe(u8, output);
-        errdefer a.free(stored_text);
+        var stored_moved = false;
+        defer if (!stored_moved) a.free(stored_text);
+        const stored_len = stored_text.len;
 
         var msg: OwnedMessage = .{
             .role = .tool_result,
-            .tool_call_id = try a.dupe(u8, call_id),
-            .tool_name = try a.dupe(u8, tool_name),
             .is_error = is_error,
         };
-        errdefer msg.deinit(a);
-        try msg.texts.append(a, stored_text);
+        var committed = false;
+        defer if (!committed) msg.deinit(a);
+        msg.tool_call_id = try a.dupe(u8, call_id);
+        msg.tool_name = try a.dupe(u8, tool_name);
+        try msg.texts.ensureUnusedCapacity(a, 1);
+        msg.texts.appendAssumeCapacity(stored_text);
+        stored_moved = true;
+        msg.images = staged_images;
+        staged_images = .empty;
 
-        // Optional base64 image attachments from tool (e.g. browser screenshot).
-        if (obj.get("images")) |iv| if (iv == .array) {
-            for (iv.array.items) |img_val| {
-                if (img_val != .object) continue;
-                const mime = getString(img_val.object, "mime_type") orelse continue;
-                const b64 = getString(img_val.object, "data") orelse continue;
-                const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidImageBase64;
-                const bytes = try a.alloc(u8, size);
-                errdefer a.free(bytes);
-                std.base64.standard.Decoder.decode(bytes, b64) catch return error.InvalidImageBase64;
-                const img: model.Image = .{ .bytes = bytes, .mime_type = mime };
-                try img.validate();
-                const dup_mime = try a.dupe(u8, mime);
-                errdefer a.free(dup_mime);
-                try msg.images.append(a, .{ .bytes = bytes, .mime_type = dup_mime });
-            }
-        };
-
-        try self.messages.append(a, msg);
-
+        // Compute post-commit remaining calls and phase read-only before mutating `self`.
         var remaining: usize = 0;
-        for (self.pending_calls.items) |*c| {
-            if (std.mem.eql(u8, c.id, call_id)) c.fulfilled = true;
-            if (!c.fulfilled) remaining += 1;
+        for (self.pending_calls.items) |c| {
+            const fulfilled = c.fulfilled or std.mem.eql(u8, c.id, call_id);
+            if (!fulfilled) remaining += 1;
         }
-        if (remaining == 0 and self.phase == .needs_tool_results) {
-            self.clearPendingCalls();
-            self.phase = .needs_request;
-        }
+        const next_phase: Phase = if (remaining == 0 and self.phase == .needs_tool_results) .needs_request else self.phase;
 
-        const bytes_saved = output.len -| stored_text.len;
+        // Reserve history slot and pre-format JSON response BEFORE committing state.
+        try self.messages.ensureUnusedCapacity(a, 1);
+        const bytes_saved = output.len -| stored_len;
         var out = std.Io.Writer.Allocating.init(a);
         defer out.deinit();
         var json: std.json.Stringify = .{ .writer = &out.writer };
@@ -1491,27 +1532,35 @@ pub const CoreSession = struct {
         try json.objectField("raw_bytes");
         try json.write(output.len);
         try json.objectField("stored_bytes");
-        try json.write(stored_text.len);
+        try json.write(stored_len);
         try json.objectField("bytes_saved");
         try json.write(bytes_saved);
         try json.objectField("remaining_calls");
         try json.write(remaining);
         try json.objectField("phase");
-        try json.write(@tagName(self.phase));
+        try json.write(@tagName(next_phase));
         try json.endObject();
-        return a.dupe(u8, out.written());
+        const resp = try a.dupe(u8, out.written());
+
+        // Commit cleanly with zero remaining fallible operations.
+        self.messages.appendAssumeCapacity(msg);
+        for (self.pending_calls.items) |*c| {
+            if (std.mem.eql(u8, c.id, call_id)) c.fulfilled = true;
+        }
+        if (remaining == 0 and self.phase == .needs_tool_results) {
+            self.clearPendingCalls();
+        }
+        self.phase = next_phase;
+        committed = true;
+        return resp;
     }
 
     pub fn searchContextAlloc(self: *CoreSession, query_json: []const u8) ![]u8 {
         const a = self.allocator;
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, query_json, .{ .parse_numbers = false });
-        defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidQuery;
-        const q = getString(parsed.value.object, "query") orelse return error.MissingQuery;
-        const id = getString(parsed.value.object, "id");
-        const limit = getUsize(parsed.value.object, "limit") orelse 5;
-        const ctx_lines = getUsize(parsed.value.object, "contextLines") orelse 2;
-        return self.store.searchAlloc(a, q, id, limit, ctx_lines);
+        const parsed_json = try std.json.parseFromSlice(std.json.Value, a, query_json, .{ .parse_numbers = false });
+        defer parsed_json.deinit();
+        const parsed = try context_store.parseSearchArgs(parsed_json.value);
+        return self.store.searchWithOptionsAlloc(a, parsed.query, parsed.opts);
     }
 
     pub fn statsAlloc(self: *CoreSession) ![]u8 {
@@ -1610,7 +1659,7 @@ pub const CoreSession = struct {
         return a.dupe(u8, out.written());
     }
 
-    fn applyCompactionSummary(self: *CoreSession, cut_index: usize, summary_text: []const u8) !void {
+    fn buildCompactedMessages(self: *CoreSession, cut_index: usize, summary_text: []const u8) !std.ArrayList(OwnedMessage) {
         const a = self.allocator;
         const clamped_cut = @min(cut_index, self.messages.items.len);
 
@@ -1623,26 +1672,32 @@ pub const CoreSession = struct {
         // Preserve leading system messages verbatim.
         var sys_end: usize = 0;
         while (sys_end < self.messages.items.len and self.messages.items[sys_end].role == .system) : (sys_end += 1) {
-            try new_messages.append(a, try cloneOwnedMessage(a, &self.messages.items[sys_end]));
+            try new_messages.ensureUnusedCapacity(a, 1);
+            new_messages.appendAssumeCapacity(try cloneOwnedMessage(a, &self.messages.items[sys_end]));
         }
 
-        // Insert formatted compaction summary user message.
-        const formatted = try compaction.formatSummaryUserText(a, summary_text);
-        errdefer a.free(formatted);
-        var sum_msg: OwnedMessage = .{ .role = .user };
-        errdefer sum_msg.deinit(a);
-        try sum_msg.texts.append(a, formatted);
-        try new_messages.append(a, sum_msg);
+        // Insert formatted compaction summary user message cleanly without overlapping errdefers.
+        {
+            try new_messages.ensureUnusedCapacity(a, 1);
+            const formatted = try compaction.formatSummaryUserText(a, summary_text);
+            var formatted_moved = false;
+            defer if (!formatted_moved) a.free(formatted);
+            var sum_msg: OwnedMessage = .{ .role = .user };
+            errdefer sum_msg.deinit(a);
+            try sum_msg.texts.ensureUnusedCapacity(a, 1);
+            sum_msg.texts.appendAssumeCapacity(formatted);
+            formatted_moved = true;
+            new_messages.appendAssumeCapacity(sum_msg);
+        }
 
         // Preserve trailing messages from cut_index onwards.
         const keep_start = @max(sys_end, clamped_cut);
         for (self.messages.items[keep_start..]) |*m| {
-            try new_messages.append(a, try cloneOwnedMessage(a, m));
+            try new_messages.ensureUnusedCapacity(a, 1);
+            new_messages.appendAssumeCapacity(try cloneOwnedMessage(a, m));
         }
 
-        for (self.messages.items) |*m| m.deinit(a);
-        self.messages.deinit(a);
-        self.messages = new_messages;
+        return new_messages;
     }
 
     /// Exports the complete session state (conversation history, thinking blocks,
@@ -1781,6 +1836,8 @@ pub const CoreSession = struct {
             try json.write(entry.hint);
             try json.objectField("content");
             try json.write(entry.content);
+            try json.objectField("content_kind");
+            try json.write(entry.content_kind.label());
             try json.objectField("digest_bytes");
             try json.write(entry.digest_bytes);
             try json.objectField("is_error");
@@ -1804,10 +1861,13 @@ pub const CoreSession = struct {
         if (schema_ver != 1) return error.UnsupportedStateVersion;
 
         var restored_msgs: std.ArrayList(OwnedMessage) = .empty;
-        errdefer {
+        var restored_store = context_store.ContextStore.init(a, self.store.io, self.store.policy);
+        var committed = false;
+        defer if (!committed) {
+            restored_store.deinit();
             for (restored_msgs.items) |*m| m.deinit(a);
             restored_msgs.deinit(a);
-        }
+        };
 
         if (obj.get("messages")) |mv| if (mv == .array) {
             for (mv.array.items) |item| {
@@ -1816,30 +1876,34 @@ pub const CoreSession = struct {
                 const role_str = getString(mobj, "role") orelse return error.InvalidState;
                 const role = parseRole(role_str) orelse return error.InvalidState;
 
+                try restored_msgs.ensureUnusedCapacity(a, 1);
                 var msg: OwnedMessage = .{
                     .role = role,
-                    .tool_call_id = if (getString(mobj, "tool_call_id")) |s| try a.dupe(u8, s) else null,
-                    .tool_name = if (getString(mobj, "tool_name")) |s| try a.dupe(u8, s) else null,
                     .is_error = getBool(mobj, "is_error") orelse false,
                 };
                 errdefer msg.deinit(a);
+                if (getString(mobj, "tool_call_id")) |s| msg.tool_call_id = try a.dupe(u8, s);
+                if (getString(mobj, "tool_name")) |s| msg.tool_name = try a.dupe(u8, s);
 
                 if (mobj.get("texts")) |tv| if (tv == .array) {
                     for (tv.array.items) |t| if (t == .string) {
-                        try msg.texts.append(a, try a.dupe(u8, t.string));
+                        try msg.texts.ensureUnusedCapacity(a, 1);
+                        msg.texts.appendAssumeCapacity(try a.dupe(u8, t.string));
                     };
                 };
                 if (mobj.get("thinkings")) |thv| if (thv == .array) {
                     for (thv.array.items) |th_item| if (th_item == .object) {
                         const to = th_item.object;
                         const text = getString(to, "text") orelse "";
-                        try msg.thinkings.append(a, .{
-                            .text = try a.dupe(u8, text),
-                            .signature = if (getString(to, "signature")) |s| try a.dupe(u8, s) else null,
-                            .redacted_data = if (getString(to, "redacted_data")) |s| try a.dupe(u8, s) else null,
-                            .item_id = if (getString(to, "item_id")) |s| try a.dupe(u8, s) else null,
-                            .encrypted_content = if (getString(to, "encrypted_content")) |s| try a.dupe(u8, s) else null,
-                        });
+                        try types.appendOwnedThinking(
+                            a,
+                            &msg.thinkings,
+                            text,
+                            getString(to, "signature"),
+                            getString(to, "redacted_data"),
+                            getString(to, "item_id"),
+                            getString(to, "encrypted_content"),
+                        );
                     };
                 };
                 if (mobj.get("images")) |iv| if (iv == .array) {
@@ -1847,14 +1911,14 @@ pub const CoreSession = struct {
                         const mime = getString(img_val.object, "mime_type") orelse continue;
                         const b64 = getString(img_val.object, "data") orelse continue;
                         const size = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidImageBase64;
+                        try msg.images.ensureUnusedCapacity(a, 1);
                         const bytes = try a.alloc(u8, size);
                         errdefer a.free(bytes);
                         std.base64.standard.Decoder.decode(bytes, b64) catch return error.InvalidImageBase64;
                         const img: model.Image = .{ .bytes = bytes, .mime_type = mime };
                         try img.validate();
                         const dup_mime = try a.dupe(u8, mime);
-                        errdefer a.free(dup_mime);
-                        try msg.images.append(a, .{ .bytes = bytes, .mime_type = dup_mime });
+                        msg.images.appendAssumeCapacity(.{ .bytes = bytes, .mime_type = dup_mime });
                     };
                 };
                 if (mobj.get("tool_calls")) |tcv| if (tcv == .array) {
@@ -1867,24 +1931,70 @@ pub const CoreSession = struct {
                         defer args_out.deinit();
                         var json_w: std.json.Stringify = .{ .writer = &args_out.writer };
                         try json_w.write(args_val);
-                        const args_json = try a.dupe(u8, args_out.written());
-                        errdefer a.free(args_json);
-                        const args_parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{ .parse_numbers = false });
-                        errdefer args_parsed.deinit();
-                        try msg.tool_calls.append(a, .{
-                            .id = try a.dupe(u8, id),
-                            .name = try a.dupe(u8, name),
-                            .arguments_json = args_json,
-                            .arguments_parsed = args_parsed,
-                            .thought_signature = if (getString(tco, "thought_signature")) |s| try a.dupe(u8, s) else null,
-                        });
+                        try types.appendOwnedToolCall(
+                            a,
+                            &msg.tool_calls,
+                            id,
+                            name,
+                            args_out.written(),
+                            getString(tco, "thought_signature"),
+                        );
                     };
                 };
-                try restored_msgs.append(a, msg);
+                restored_msgs.appendAssumeCapacity(msg);
             }
         };
 
-        // Commit state cleanly.
+        const next_turns = getU64(obj, "turns") orelse 0;
+        const next_compactions = getU64(obj, "compactions") orelse 0;
+        var next_usage: model.Usage = .{};
+        if (obj.get("usage")) |uv| if (uv == .object) {
+            next_usage.input_tokens = getU64(uv.object, "input_tokens") orelse 0;
+            next_usage.output_tokens = getU64(uv.object, "output_tokens") orelse 0;
+            next_usage.total_tokens = getU64(uv.object, "total_tokens") orelse 0;
+            next_usage.cache_read_tokens = getU64(uv.object, "cache_read_tokens") orelse 0;
+            next_usage.cache_write_tokens = getU64(uv.object, "cache_write_tokens") orelse 0;
+        };
+
+        var restored_entries: usize = 0;
+        if (obj.get("context_entries")) |cev| if (cev == .array) {
+            // Validate aggregate store budgets BEFORE staging any entries.
+            var planned_count: usize = 0;
+            var planned_bytes: usize = 0;
+            for (cev.array.items) |ce| if (ce == .object) {
+                const eo = ce.object;
+                if (getString(eo, "id") == null) continue;
+                const content = getString(eo, "content") orelse "";
+                planned_count += 1;
+                planned_bytes +|= content.len;
+                if (planned_count > restored_store.policy.max_entries or planned_bytes > restored_store.policy.max_total_bytes) {
+                    return error.ContextBudgetExceeded;
+                }
+            };
+            for (cev.array.items) |ce| if (ce == .object) {
+                const eo = ce.object;
+                const id = getString(eo, "id") orelse continue;
+                const tn = getString(eo, "tool_name") orelse "tool";
+                const hint = getString(eo, "hint") orelse "";
+                const content = getString(eo, "content") orelse "";
+                const digest_bytes = getUsize(eo, "digest_bytes") orelse @min(content.len, 1024);
+                const is_err = getBool(eo, "is_error") orelse false;
+                const content_kind = if (getString(eo, "content_kind")) |ck|
+                    context_store.structure_index.ContentKind.parse(ck)
+                else
+                    null;
+                try restored_store.restoreEntryWithKind(id, tn, hint, content, digest_bytes, is_err, content_kind);
+                restored_entries += 1;
+            };
+        };
+
+        // Pre-format response BEFORE committing state so no fallible call can run post-commit.
+        const resp = try a.print(
+            "{{\"ok\":true,\"messages\":{d},\"context_entries\":{d},\"turns\":{d},\"compactions\":{d}}}",
+            .{ restored_msgs.items.len, restored_entries, next_turns, next_compactions },
+        );
+
+        // Commit state cleanly with zero remaining fallible operations.
         if (self.stream) |s| {
             s.deinit();
             self.stream = null;
@@ -1897,39 +2007,14 @@ pub const CoreSession = struct {
         for (self.messages.items) |*m| m.deinit(a);
         self.messages.deinit(a);
         self.messages = restored_msgs;
-
-        self.turns = getU64(obj, "turns") orelse 0;
-        self.compactions = getU64(obj, "compactions") orelse 0;
-        self.total_usage = .{};
-        if (obj.get("usage")) |uv| if (uv == .object) {
-            self.total_usage.input_tokens = getU64(uv.object, "input_tokens") orelse 0;
-            self.total_usage.output_tokens = getU64(uv.object, "output_tokens") orelse 0;
-            self.total_usage.total_tokens = getU64(uv.object, "total_tokens") orelse 0;
-            self.total_usage.cache_read_tokens = getU64(uv.object, "cache_read_tokens") orelse 0;
-            self.total_usage.cache_write_tokens = getU64(uv.object, "cache_write_tokens") orelse 0;
-        };
-
-        self.store.clear();
-        var restored_entries: usize = 0;
-        if (obj.get("context_entries")) |cev| if (cev == .array) {
-            for (cev.array.items) |ce| if (ce == .object) {
-                const eo = ce.object;
-                const id = getString(eo, "id") orelse continue;
-                const tn = getString(eo, "tool_name") orelse "tool";
-                const hint = getString(eo, "hint") orelse "";
-                const content = getString(eo, "content") orelse "";
-                const digest_bytes = getUsize(eo, "digest_bytes") orelse @min(content.len, 1024);
-                const is_err = getBool(eo, "is_error") orelse false;
-                try self.store.restoreEntry(id, tn, hint, content, digest_bytes, is_err);
-                restored_entries += 1;
-            };
-        };
-
+        self.store.deinit();
+        self.store = restored_store;
+        self.turns = next_turns;
+        self.compactions = next_compactions;
+        self.total_usage = next_usage;
         self.phase = .idle;
-        return a.print(
-            "{{\"ok\":true,\"messages\":{d},\"context_entries\":{d},\"turns\":{d},\"compactions\":{d}}}",
-            .{ self.messages.items.len, restored_entries, self.turns, self.compactions },
-        );
+        committed = true;
+        return resp;
     }
 
     fn clearPendingCalls(self: *CoreSession) void {

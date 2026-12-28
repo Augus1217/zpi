@@ -727,10 +727,10 @@ const Server = struct {
         });
         try commands.append(a, .{
             .name = "rewind",
-            .description = "List or undo recent file edit checkpoints (/rewind [list|last|#id] [--branch])",
+            .description = "List, diff, or undo persisted file edit checkpoints (/rewind [list|diff|last|#id] [--branch [--summary]])",
         });
         for (self.h.discovered_skills) |skill| {
-            if (skill.disable_model_invocation) continue;
+            if (!skill.user_invocable) continue;
             try commands.append(a, .{
                 .name = try a.print("skill:{s}", .{skill.name}),
                 .description = if (skill.description.len > 0) skill.description else "Skill",

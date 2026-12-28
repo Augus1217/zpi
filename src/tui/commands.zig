@@ -5,7 +5,7 @@ pub fn clearsLocalCommandOutput(text: []const u8) bool {
     if (text.len == 0 or text[0] != '/') return false;
     const command = text[0 .. std.mem.indexOfAny(u8, text, " \t\r\n") orelse text.len];
     inline for (.{
-        "/auth",    "/security", "/full-access", "/sandbox", "/settings", "/plugins", "/mcp", "/jobs", "/session", "/cost", "/stats",
+        "/auth",    "/security", "/full-access", "/sandbox", "/settings", "/plugins", "/skills", "/mcp", "/jobs", "/session", "/cost", "/stats",
         "/context", "/todo",     "/plan",
     }) |transient| {
         if (std.mem.eql(u8, command, transient)) return true;
@@ -45,10 +45,11 @@ pub const plain_hotkeys_text =
     "/todo     Show current session task list\n" ++
     "/context  Context overview and mode menu (/context mode <auto|on|off>)\n" ++
     "/settings Open a drawer for general, authentication, plugin, and security status\n" ++
+    "/skills   Show discovered SKILL.md skills across user and trusted project roots\n" ++
     "/diff     Show workspace git diff (/diff [--staged|--stat])\n" ++
     "/export   Export full uncompacted session to Markdown (/export [path.md])\n" ++
     "/history  Show full uncompacted session history (/history [N|full|compact])\n" ++
-    "/rewind   Undo file edits from recent turns (/rewind [last|N|list] [--branch])\n" ++
+    "/rewind   Undo file edits & branch rollback (/rewind [list|diff|last|N] [--branch [--summary]])\n" ++
     "/exit     Exit (/quit)\n" ++
     "/help     Show help\n" ++
     "/search   Search the fullscreen transcript (Ctrl-F)\n" ++
@@ -70,12 +71,12 @@ pub fn isBuiltinLocalSlashCommand(text: []const u8) bool {
     if (text.len == 0 or text[0] != '/') return false;
     const command = text[0 .. std.mem.indexOfAny(u8, text, " \t\r\n") orelse text.len];
     inline for (.{
-        "/help",      "/hotkeys",  "/exit",        "/quit",    "/new",      "/resume",   "/compact",
-        "/tree",      "/rewind",   "/search",      "/copy",    "/model",    "/login",    "/logout",
-        "/auth",      "/security", "/full-access", "/sandbox", "/settings", "/plugins",  "/mcp",
-        "/jobs",      "/session",  "/cost",        "/stats",   "/context",  "/todo",     "/plan",
-        "/diff",      "/export",   "/history",     "/rename",  "/theme",    "/thinking", "/goal",
-        "/changelog", "/whatsnew", "/clear",
+        "/help", "/hotkeys",   "/exit",        "/quit",    "/new",      "/resume",  "/compact",
+        "/tree", "/rewind",    "/search",      "/copy",    "/model",    "/login",   "/logout",
+        "/auth", "/security",  "/full-access", "/sandbox", "/settings", "/plugins", "/skills",
+        "/mcp",  "/jobs",      "/session",     "/cost",    "/stats",    "/context", "/todo",
+        "/plan", "/diff",      "/export",      "/history", "/rename",   "/theme",   "/thinking",
+        "/goal", "/changelog", "/whatsnew",    "/clear",
     }) |builtin_cmd| {
         if (std.mem.eql(u8, command, builtin_cmd)) return true;
     }

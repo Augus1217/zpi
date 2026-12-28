@@ -153,7 +153,7 @@ pub fn loadAll(allocator: std.mem.Allocator, io: std.Io, env: *const std.process
     var it = root.iterator();
     while (it.next()) |kv| {
         if (kv.value_ptr.* != .object) continue;
-        const cred = parseStoredCredential(allocator, kv.value_ptr.*) orelse continue;
+        const cred = (try parseStoredCredential(allocator, kv.value_ptr.*)) orelse continue;
         try out.append(allocator, .{
             .provider = try allocator.dupe(u8, kv.key_ptr.*),
             .cred = cred,
@@ -167,12 +167,12 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.En
     const root = try readAuthRootOrEmpty(allocator, io, path);
     const key = normalizeAuthKey(provider);
     if (root.get(key)) |val| {
-        return parseStoredCredential(allocator, val);
+        return try parseStoredCredential(allocator, val);
     }
     // Fallback to raw key if caller passed an alias stored under original name.
     if (!std.mem.eql(u8, key, provider)) {
         if (root.get(provider)) |val| {
-            return parseStoredCredential(allocator, val);
+            return try parseStoredCredential(allocator, val);
         }
     }
     return null;
@@ -258,9 +258,12 @@ pub fn resolveValidCredentialWithOptions(
             if (refreshCredentialWithOptions(allocator, io, env, key, cred, opts.allow_loopback)) |updated| {
                 cred = updated;
                 refreshed = true;
-                _ = save(allocator, io, env, key, cred) catch {};
+                _ = save(allocator, io, env, key, cred) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => {},
+                };
             } else |err| {
-                if (err == error.McpSsrfBlocked) return err;
+                if (err == error.McpSsrfBlocked or err == error.Canceled or err == error.OutOfMemory) return err;
                 // Keep existing credential if refresh fails transiently; upstream request will surface 401.
             }
         }
@@ -368,7 +371,7 @@ pub fn refreshCredentialWithOptions(
     const resp_body = try httpPostWithSsrf(allocator, io, env, token_url, "application/x-www-form-urlencoded", form.items, &.{}, ssrf_policy);
     var updated = try parseTokenResponse(allocator, io, resp_body, cred, token_url, client_id, cred.client_secret);
     if (std.mem.eql(u8, canonical_provider, "openai-codex")) {
-        if (extractJwtChatgptAccountId(allocator, updated.access)) |new_acc| {
+        if (try extractJwtChatgptAccountIdFallible(allocator, updated.access)) |new_acc| {
             updated.account_id = new_acc;
         }
     }
@@ -467,11 +470,11 @@ fn loginOpenAiCodex(
 
     // Extract ChatGPT account ID from access_token or id_token JWT payload.
     if (cred.account_id == null) {
-        cred.account_id = extractJwtChatgptAccountId(allocator, cred.access);
+        cred.account_id = try extractJwtChatgptAccountIdFallible(allocator, cred.access);
     }
     if (cred.account_id == null) {
-        if (extractJsonString(allocator, resp_body, "id_token")) |id_tok| {
-            cred.account_id = extractJwtChatgptAccountId(allocator, id_tok);
+        if (try extractJsonString(allocator, resp_body, "id_token")) |id_tok| {
+            cred.account_id = try extractJwtChatgptAccountIdFallible(allocator, id_tok);
         }
     }
 
@@ -504,7 +507,10 @@ fn loginGitHubCopilot(
     const device_resp = try httpPost(allocator, io, env, device_url, "application/x-www-form-urlencoded", form.items, &.{
         .{ .name = "accept", .value = "application/json" },
     });
-    const parsed_dev = std.json.parseFromSlice(std.json.Value, allocator, device_resp, .{ .parse_numbers = false }) catch return error.InvalidOAuthResponse;
+    const parsed_dev = std.json.parseFromSlice(std.json.Value, allocator, device_resp, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidOAuthResponse,
+    };
     if (parsed_dev.value != .object) return error.InvalidOAuthResponse;
     const device_code = jsonStr(parsed_dev.value, "device_code") orelse return error.InvalidOAuthResponse;
     const user_code = jsonStr(parsed_dev.value, "user_code") orelse return error.InvalidOAuthResponse;
@@ -532,7 +538,10 @@ fn loginGitHubCopilot(
         const poll_resp = try httpPost(allocator, io, env, token_url, "application/x-www-form-urlencoded", poll_form.items, &.{
             .{ .name = "accept", .value = "application/json" },
         });
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, poll_resp, .{ .parse_numbers = false }) catch return error.InvalidOAuthResponse;
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, poll_resp, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidOAuthResponse,
+        };
         if (parsed.value != .object) return error.InvalidOAuthResponse;
         if (jsonStr(parsed.value, "access_token")) |tok| {
             if (tok.len > 0) {
@@ -577,7 +586,10 @@ pub fn exchangeCopilotSessionToken(
         .{ .name = "editor-version", .value = "vscode/1.99.0" },
         .{ .name = "editor-plugin-version", .value = "copilot-chat/0.26.0" },
     });
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{ .parse_numbers = false }) catch return error.InvalidOAuthResponse;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidOAuthResponse,
+    };
     if (parsed.value != .object) return error.InvalidOAuthResponse;
     const token = jsonStr(parsed.value, "token") orelse return error.InvalidOAuthResponse;
     if (token.len == 0) return error.InvalidOAuthResponse;
@@ -763,7 +775,7 @@ fn loginOpenRouter(
     const payload = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = body_obj }, .{});
 
     const resp_body = try httpPost(allocator, io, env, keys_url, "application/json", payload, &.{});
-    const key = extractJsonString(allocator, resp_body, "key") orelse return error.InvalidOAuthResponse;
+    const key = (try extractJsonString(allocator, resp_body, "key")) orelse return error.InvalidOAuthResponse;
     if (key.len == 0) return error.InvalidOAuthResponse;
 
     const cred: StoredCredential = .{
@@ -876,7 +888,10 @@ pub fn loginMcpOAuth21(
         const oidc_url = try std.fmt.allocPrint(allocator, "{s}/.well-known/openid-configuration", .{auth_server_url});
         break :blk try httpGetWithSsrf(allocator, io, env, oidc_url, &.{.{ .name = "accept", .value = "application/json" }}, ssrf);
     };
-    const as_parsed = std.json.parseFromSlice(std.json.Value, allocator, as_body, .{ .parse_numbers = false }) catch return error.InvalidOAuthMetadata;
+    const as_parsed = std.json.parseFromSlice(std.json.Value, allocator, as_body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidOAuthMetadata,
+    };
     if (as_parsed.value != .object) return error.InvalidOAuthMetadata;
 
     const auth_endpoint = jsonStr(as_parsed.value, "authorization_endpoint") orelse return error.InvalidOAuthMetadata;
@@ -919,7 +934,10 @@ pub fn loginMcpOAuth21(
         try reg_obj.put(allocator, "token_endpoint_auth_method", .{ .string = "none" });
         const dcr_payload = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = reg_obj }, .{});
         const dcr_resp = try httpPostWithSsrf(allocator, io, env, dcr_url, "application/json", dcr_payload, &.{}, ssrf);
-        const dcr_parsed = std.json.parseFromSlice(std.json.Value, allocator, dcr_resp, .{ .parse_numbers = false }) catch return error.InvalidOAuthResponse;
+        const dcr_parsed = std.json.parseFromSlice(std.json.Value, allocator, dcr_resp, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidOAuthResponse,
+        };
         if (dcr_parsed.value != .object) return error.InvalidOAuthResponse;
         client_id = jsonStr(dcr_parsed.value, "client_id") orelse return error.InvalidOAuthResponse;
         if (client_secret == null) client_secret = jsonStr(dcr_parsed.value, "client_secret");
@@ -999,6 +1017,10 @@ pub fn generatePkce(allocator: std.mem.Allocator, io: std.Io) !PkcePair {
 }
 
 pub fn extractJwtChatgptAccountId(allocator: std.mem.Allocator, jwt: []const u8) ?[]const u8 {
+    return extractJwtChatgptAccountIdFallible(allocator, jwt) catch null;
+}
+
+fn extractJwtChatgptAccountIdFallible(allocator: std.mem.Allocator, jwt: []const u8) !?[]const u8 {
     const first_dot = std.mem.indexOfScalar(u8, jwt, '.') orelse return null;
     const rest = jwt[first_dot + 1 ..];
     const second_dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
@@ -1007,20 +1029,23 @@ pub fn extractJwtChatgptAccountId(allocator: std.mem.Allocator, jwt: []const u8)
 
     const dec = std.base64.url_safe_no_pad.Decoder;
     const decoded_len = dec.calcSizeForSlice(payload_b64) catch return null;
-    const decoded = allocator.alloc(u8, decoded_len) catch return null;
+    const decoded = try allocator.alloc(u8, decoded_len);
     dec.decode(decoded, payload_b64) catch return null;
 
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, decoded, .{ .parse_numbers = false }) catch return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, decoded, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     if (parsed.value != .object) return null;
     if (parsed.value.object.get("https://api.openai.com/auth")) |auth_claim| {
         if (auth_claim == .object) {
             if (jsonStr(auth_claim, "chatgpt_account_id")) |id| {
-                if (id.len > 0) return allocator.dupe(u8, id) catch null;
+                if (id.len > 0) return try allocator.dupe(u8, id);
             }
         }
     }
     if (jsonStr(parsed.value, "chatgpt_account_id")) |id| {
-        if (id.len > 0) return allocator.dupe(u8, id) catch null;
+        if (id.len > 0) return try allocator.dupe(u8, id);
     }
     return null;
 }
@@ -1180,7 +1205,10 @@ fn parseTokenResponse(
     client_id: ?[]const u8,
     client_secret: ?[]const u8,
 ) !StoredCredential {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false }) catch return error.InvalidOAuthResponse;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidOAuthResponse,
+    };
     if (parsed.value != .object) return error.InvalidOAuthResponse;
     const access = jsonStr(parsed.value, "access_token") orelse return error.InvalidOAuthResponse;
     if (access.len == 0) return error.InvalidOAuthResponse;
@@ -1204,24 +1232,43 @@ fn parseTokenResponse(
     };
 }
 
-fn parseStoredCredential(allocator: std.mem.Allocator, val: std.json.Value) ?StoredCredential {
+fn parseStoredCredential(allocator: std.mem.Allocator, val: std.json.Value) std.mem.Allocator.Error!?StoredCredential {
     if (val != .object) return null;
     const type_str = jsonStr(val, "type") orelse "oauth";
     const kind: CredentialKind = if (std.mem.eql(u8, type_str, "api_key")) .api_key else .oauth;
-    const access = (if (kind == .api_key) (jsonStr(val, "key") orelse jsonStr(val, "access")) else jsonStr(val, "access")) orelse return null;
-    if (access.len == 0) return null;
+    const access_raw = (if (kind == .api_key) (jsonStr(val, "key") orelse jsonStr(val, "access")) else jsonStr(val, "access")) orelse return null;
+    if (access_raw.len == 0) return null;
+
+    const access = try allocator.dupe(u8, access_raw);
+    errdefer allocator.free(access);
+    const refresh = if (jsonStr(val, "refresh")) |r| try allocator.dupe(u8, r) else null;
+    errdefer if (refresh) |v| allocator.free(v);
+    const account_id = if (jsonStr(val, "accountId")) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (account_id) |v| allocator.free(v);
+    const endpoint = if (jsonStr(val, "endpoint")) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (endpoint) |v| allocator.free(v);
+    const token_endpoint = if (jsonStr(val, "tokenEndpoint")) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (token_endpoint) |v| allocator.free(v);
+    const client_id = if (jsonStr(val, "clientId")) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (client_id) |v| allocator.free(v);
+    const client_secret = if (jsonStr(val, "clientSecret")) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (client_secret) |v| allocator.free(v);
+    const resource = if (jsonStr(val, "resource")) |v| try allocator.dupe(u8, v) else null;
+    errdefer if (resource) |v| allocator.free(v);
+    const scope = if (jsonStr(val, "scope")) |v| try allocator.dupe(u8, v) else null;
+
     return .{
         .kind = kind,
-        .access = allocator.dupe(u8, access) catch return null,
-        .refresh = if (jsonStr(val, "refresh")) |r| (allocator.dupe(u8, r) catch null) else null,
+        .access = access,
+        .refresh = refresh,
         .expires = jsonInt(val, "expires") orelse 0,
-        .account_id = if (jsonStr(val, "accountId")) |v| (allocator.dupe(u8, v) catch null) else null,
-        .endpoint = if (jsonStr(val, "endpoint")) |v| (allocator.dupe(u8, v) catch null) else null,
-        .token_endpoint = if (jsonStr(val, "tokenEndpoint")) |v| (allocator.dupe(u8, v) catch null) else null,
-        .client_id = if (jsonStr(val, "clientId")) |v| (allocator.dupe(u8, v) catch null) else null,
-        .client_secret = if (jsonStr(val, "clientSecret")) |v| (allocator.dupe(u8, v) catch null) else null,
-        .resource = if (jsonStr(val, "resource")) |v| (allocator.dupe(u8, v) catch null) else null,
-        .scope = if (jsonStr(val, "scope")) |v| (allocator.dupe(u8, v) catch null) else null,
+        .account_id = account_id,
+        .endpoint = endpoint,
+        .token_endpoint = token_endpoint,
+        .client_id = client_id,
+        .client_secret = client_secret,
+        .resource = resource,
+        .scope = scope,
     };
 }
 
@@ -1233,7 +1280,10 @@ fn readAuthRootOrEmpty(allocator: std.mem.Allocator, io: std.Io, path: []const u
     };
     if (text.len == 0) return .empty;
     if (text.len > max_auth_bytes or !std.unicode.utf8ValidateSlice(text)) return error.InvalidAuthFile;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{ .parse_numbers = false }) catch return error.InvalidAuthFile;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAuthFile,
+    };
     if (parsed.value != .object) return error.InvalidAuthFile;
     return parsed.value.object;
 }
@@ -1313,7 +1363,10 @@ fn httpGetWithSsrf(
         defer client.deinit();
         var proxy_arena = std.heap.ArenaAllocator.init(allocator);
         defer proxy_arena.deinit();
-        client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
+        client.initDefaultProxies(proxy_arena.allocator(), env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
 
         var req = try client.request(.GET, uri, .{
             .extra_headers = headers,
@@ -1327,10 +1380,10 @@ fn httpGetWithSsrf(
                 }
             }
         }
-        try req.sendBodiless();
+        req.sendBodiless() catch |err| return mapHttpTransportError(&req, null, err);
 
         var redirect_buf: [8192]u8 = undefined;
-        var response = try req.receiveHead(&redirect_buf);
+        var response = req.receiveHead(&redirect_buf) catch |err| return mapHttpTransportError(&req, null, err);
         const status_code: u16 = @backingInt(response.head.status);
         if (ssrf != null and isRedirectStatus(status_code)) {
             if (hop >= 3) return error.HttpRequestFailed;
@@ -1350,11 +1403,33 @@ fn httpGetWithSsrf(
         var decompress: std.http.Decompress = undefined;
         var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
         const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
-        return reader.allocRemaining(allocator, .limited(max_http_bytes)) catch |err| switch (err) {
+        return reader.allocRemaining(allocator, .limited(max_http_bytes)) catch |err| return switch (err) {
             error.StreamTooLong => error.ResponseTooLarge,
-            else => err,
+            else => mapHttpTransportError(&req, &response, err),
         };
     }
+}
+
+fn mapHttpTransportError(
+    req: *const std.http.Client.Request,
+    resp_opt: ?*const std.http.Client.Response,
+    err: anyerror,
+) anyerror {
+    if (err == error.ReadFailed) {
+        if (resp_opt) |resp| {
+            if (resp.bodyErr()) |berr| {
+                if (berr != error.ReadFailed) return berr;
+            }
+        }
+        if (req.connection) |conn| {
+            if (conn.stream_reader.err) |serr| return serr;
+        }
+    } else if (err == error.WriteFailed) {
+        if (req.connection) |conn| {
+            if (conn.stream_writer.err) |werr| return werr;
+        }
+    }
+    return err;
 }
 
 fn httpPost(
@@ -1402,7 +1477,10 @@ fn httpPostWithSsrf(
     defer client.deinit();
     var proxy_arena = std.heap.ArenaAllocator.init(allocator);
     defer proxy_arena.deinit();
-    client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
+    client.initDefaultProxies(proxy_arena.allocator(), env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    };
 
     var req = try client.request(.POST, uri, .{ .extra_headers = all_headers.items, .redirect_behavior = .unhandled });
     defer req.deinit();
@@ -1414,13 +1492,13 @@ fn httpPostWithSsrf(
         }
     }
     req.transfer_encoding = .{ .content_length = payload.len };
-    var body_writer = try req.sendBodyUnflushed(&.{});
-    try body_writer.writer.writeAll(payload);
-    try body_writer.end();
-    try req.connection.?.flush();
+    var body_writer = req.sendBodyUnflushed(&.{}) catch |err| return mapHttpTransportError(&req, null, err);
+    body_writer.writer.writeAll(payload) catch |err| return mapHttpTransportError(&req, null, err);
+    body_writer.end() catch |err| return mapHttpTransportError(&req, null, err);
+    req.connection.?.flush() catch |err| return mapHttpTransportError(&req, null, err);
 
     var redirect_buf: [4096]u8 = undefined;
-    var response = try req.receiveHead(&redirect_buf);
+    var response = req.receiveHead(&redirect_buf) catch |err| return mapHttpTransportError(&req, null, err);
     const code = @backingInt(response.head.status);
     if (code < 200 or code >= 300) return error.HttpRequestFailed;
 
@@ -1428,9 +1506,9 @@ fn httpPostWithSsrf(
     var decompress: std.http.Decompress = undefined;
     var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
     const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
-    return reader.allocRemaining(allocator, .limited(max_http_bytes)) catch |err| switch (err) {
+    return reader.allocRemaining(allocator, .limited(max_http_bytes)) catch |err| return switch (err) {
         error.StreamTooLong => error.ResponseTooLarge,
-        else => err,
+        else => mapHttpTransportError(&req, &response, err),
     };
 }
 
@@ -1517,10 +1595,13 @@ fn jsonInt(obj: std.json.Value, key: []const u8) ?i64 {
     };
 }
 
-fn extractJsonString(allocator: std.mem.Allocator, body: []const u8, key: []const u8) ?[]const u8 {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false }) catch return null;
+fn extractJsonString(allocator: std.mem.Allocator, body: []const u8, key: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     const v = jsonStr(parsed.value, key) orelse return null;
-    return allocator.dupe(u8, v) catch null;
+    return try allocator.dupe(u8, v);
 }
 
 test "PKCE generation and JWT account id extraction" {
@@ -1848,4 +1929,78 @@ test "MCP OAuth 2.1 blocks SSRF in discovered PRM, AS metadata, redirects, and t
         .expires = 1,
         .token_endpoint = "http://169.254.169.254/token",
     }, true));
+}
+
+test "R3-8 oauth internals propagate OutOfMemory instead of converting to null or InvalidAuthFile" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+    const auth_path = try std.fs.path.join(a, &.{ agent_dir, "auth.json" });
+    defer a.free(auth_path);
+    const auth_json =
+        \\{
+        \\  "openai": {
+        \\    "type": "oauth",
+        \\    "access": "tok-access-12345",
+        \\    "refresh": "tok-refresh-67890",
+        \\    "expires": 9999999999,
+        \\    "accountId": "acct-1",
+        \\    "endpoint": "https://api.openai.com/v1",
+        \\    "tokenEndpoint": "https://auth.openai.com/token",
+        \\    "clientId": "cid-1",
+        \\    "clientSecret": "csec-1",
+        \\    "resource": "https://api.openai.com",
+        \\    "scope": "read write"
+        \\  }
+        \\}
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = auth_path, .data = auth_json });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    // Every OOM point during load() / readAuthRootOrEmpty() / parseStoredCredential() must return OutOfMemory!
+    var fail_idx: usize = 0;
+    var saw_oom = false;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        var arena = std.heap.ArenaAllocator.init(fa.allocator());
+        defer arena.deinit();
+        if (load(arena.allocator(), io, &env, "openai")) |cred_opt| {
+            try std.testing.expect(cred_opt != null);
+            try std.testing.expectEqualStrings("tok-access-12345", cred_opt.?.access);
+            try std.testing.expectEqualStrings("read write", cred_opt.?.scope.?);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+
+    // parseTokenResponse must also propagate OutOfMemory instead of InvalidOAuthResponse.
+    const tok_body = "{\"access_token\":\"new-tok\",\"refresh_token\":\"new-ref\",\"expires_in\":3600}";
+    fail_idx = 0;
+    saw_oom = false;
+    while (fail_idx < 32) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+        var arena = std.heap.ArenaAllocator.init(fa.allocator());
+        defer arena.deinit();
+        if (parseTokenResponse(arena.allocator(), io, tok_body, .{ .access = "old" }, "https://auth.example/token", "cid", "csec")) |cred| {
+            try std.testing.expectEqualStrings("new-tok", cred.access);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

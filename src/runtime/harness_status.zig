@@ -2,6 +2,48 @@
 const std = @import("std");
 const zpi = @import("zpi");
 const subagent = @import("subagent.zig");
+const skills = @import("skills");
+
+pub fn formatSkillsStatusAlloc(self: anytype, a: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+
+    const untrusted_project: usize = if (!self.trust_project_skills)
+        skills.detectUntrustedProjectSkills(a, self.io, self.cwd) catch 0
+    else
+        0;
+
+    if (self.discovered_skills.len == 0) {
+        try out.appendSlice(a, "No skills discovered.\nSearched user roots: ~/.agents/skills, ~/.zpi/agent/skills, ~/.claude/skills, ~/.codex/skills, ~/.opencode/skills");
+        if (self.settings.skill_paths.len > 0) {
+            try out.print(a, " + {d} settings skillPaths", .{self.settings.skill_paths.len});
+        }
+        try out.append(a, '\n');
+        if (untrusted_project > 0) {
+            try out.print(a, "Note: {d} project skill(s) detected in workspace (not loaded; pass `--trust-project-skills` to enable).\n", .{untrusted_project});
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    try out.print(a, "Loaded skills ({d}):\n", .{self.discovered_skills.len});
+    for (self.discovered_skills) |sk| {
+        try out.print(a, "  • {s}  [{s}", .{ sk.name, sk.source_label });
+        if (sk.disable_model_invocation) try out.appendSlice(a, ", manual-only");
+        if (!sk.user_invocable) try out.appendSlice(a, ", model-only");
+        if (sk.allowed_tools.len > 0) try out.print(a, ", {d} allowed-tools", .{sk.allowed_tools.len});
+        try out.appendSlice(a, "]");
+        if (sk.argument_hint) |hint| try out.print(a, "  args: {s}", .{hint});
+        const max_desc = @min(sk.description.len, 96);
+        var cut = max_desc;
+        while (cut > 0 and cut < sk.description.len and (sk.description[cut] & 0xc0) == 0x80) : (cut -= 1) {}
+        try out.print(a, "\n    {s}{s}\n", .{ sk.description[0..cut], if (cut < sk.description.len) "..." else "" });
+    }
+    if (untrusted_project > 0) {
+        try out.print(a, "\nNote: {d} additional project skill(s) detected in workspace (pass `--trust-project-skills` to enable).\n", .{untrusted_project});
+    }
+    try out.appendSlice(a, "Invoke directly with `/skill:<name> [args]`.\n");
+    return out.toOwnedSlice(a);
+}
 
 pub fn formatPluginsStatusAlloc(self: anytype, a: std.mem.Allocator) ![]u8 {
     var out: std.ArrayList(u8) = .empty;

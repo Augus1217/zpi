@@ -452,3 +452,303 @@ test "phase 1: target rules, one-time interactive approvals/denials, and headles
     try std.testing.expect((try h.authorize(.filesystem_read, .builtin_tool, .path, null)).result.allowed());
     try std.testing.expect(!(try h.authorizeClipboard()).result.allowed());
 }
+
+test "harness tiered routing fails over on primary 503 and routes compaction to compaction tier model" {
+    const FakeRouterServer = struct {
+        listener: *std.Io.net.Server,
+        io: std.Io,
+        stop: std.atomic.Value(bool) = .init(false),
+        saw_primary: std.atomic.Value(usize) = .init(0),
+        saw_fallback: std.atomic.Value(usize) = .init(0),
+        saw_compactor: std.atomic.Value(usize) = .init(0),
+
+        fn serve(self: *@This()) void {
+            var handled: usize = 0;
+            while (handled < 3 and !self.stop.load(.acquire)) : (handled += 1) {
+                const stream = self.listener.accept(self.io) catch return;
+                defer stream.close(self.io);
+                if (self.stop.load(.acquire)) return;
+                var read_buf: [8192]u8 = undefined;
+                var reader = stream.reader(self.io, &read_buf);
+                var body_buf: [16384]u8 = undefined;
+                var content_len: usize = 0;
+                while (true) {
+                    const line = reader.interface.takeDelimiter('\n') catch return orelse return;
+                    const trimmed = std.mem.trimEnd(u8, line, "\r");
+                    if (trimmed.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(trimmed, "content-length:")) {
+                        content_len = std.fmt.parseInt(usize, std.mem.trim(u8, trimmed["content-length:".len..], " \t"), 10) catch 0;
+                    }
+                }
+                const read_len = @min(content_len, body_buf.len);
+                if (read_len > 0) {
+                    reader.interface.readSliceAll(body_buf[0..read_len]) catch return;
+                }
+                const req_body = body_buf[0..read_len];
+                var write_buf: [1024]u8 = undefined;
+                var writer = stream.writer(self.io, &write_buf);
+
+                if (std.mem.indexOf(u8, req_body, "\"primary-model\"") != null) {
+                    _ = self.saw_primary.fetchAdd(1, .monotonic);
+                    const err_body = "{\"error\":{\"message\":\"upstream overloaded\"}}";
+                    var hdr_buf: [256]u8 = undefined;
+                    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{err_body.len}) catch return;
+                    writer.interface.writeAll(hdr) catch return;
+                    writer.interface.writeAll(err_body) catch return;
+                    writer.interface.flush() catch {};
+                } else if (std.mem.indexOf(u8, req_body, "\"fallback-model\"") != null) {
+                    _ = self.saw_fallback.fetchAdd(1, .monotonic);
+                    const ok_body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"served by fallback\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    var hdr_buf: [256]u8 = undefined;
+                    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ok_body.len}) catch return;
+                    writer.interface.writeAll(hdr) catch return;
+                    writer.interface.writeAll(ok_body) catch return;
+                    writer.interface.flush() catch {};
+                } else if (std.mem.indexOf(u8, req_body, "\"compactor-mini\"") != null) {
+                    _ = self.saw_compactor.fetchAdd(1, .monotonic);
+                    const comp_body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"## Goal\\nCompacted by mini tier\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    var hdr_buf: [256]u8 = undefined;
+                    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{comp_body.len}) catch return;
+                    writer.interface.writeAll(hdr) catch return;
+                    writer.interface.writeAll(comp_body) catch return;
+                    writer.interface.flush() catch {};
+                } else {
+                    break;
+                }
+            }
+        }
+    };
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var server = FakeRouterServer{ .listener = &listener, .io = io };
+    var thread = try std.Thread.spawn(.{}, FakeRouterServer.serve, .{&server});
+    defer thread.join();
+    defer {
+        server.stop.store(true, .release);
+        if (std.Io.net.IpAddress.parse("127.0.0.1", port)) |wake_addr| {
+            if (wake_addr.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        } else |_| {}
+    }
+
+    const models_path = try std.fs.path.join(a, &.{ root, "models.json" });
+    defer a.free(models_path);
+    const models_json = try a.print(
+        \\{{
+        \\  "providers": {{
+        \\    "mock": {{
+        \\      "api": "openai-completions",
+        \\      "baseUrl": "http://127.0.0.1:{d}/v1",
+        \\      "apiKey": "test-key",
+        \\      "models": [
+        \\        {{ "id": "primary-model", "contextWindow": 32768 }},
+        \\        {{ "id": "fallback-model", "contextWindow": 32768 }},
+        \\        {{ "id": "compactor-mini", "contextWindow": 32768 }}
+        \\      ]
+        \\    }}
+        \\  }}
+        \\}}
+    , .{port});
+    defer a.free(models_json);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = models_path, .data = models_json });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+
+    const fallbacks = [_][]const u8{"mock/fallback-model"};
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .models_file = models_path,
+        .provider = "mock",
+        .model = "primary-model",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .settings = .{
+            .retry = .{ .enabled = false, .max_retries = 0 },
+            .routing = .{
+                .compaction = "mock/compactor-mini",
+                .fallbacks = &fallbacks,
+            },
+        },
+    }, null);
+    defer h.deinit();
+
+    // 1. Primary returns 503 -> falls back to mock/fallback-model cleanly.
+    const res = try h.submit("hello routed");
+    try std.testing.expectEqualStrings("served by fallback", res.final_text);
+    try std.testing.expectEqual(@as(usize, 1), server.saw_primary.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), server.saw_fallback.load(.monotonic));
+
+    // 2. Manual compaction routes summarization to mock/compactor-mini.
+    const compacted = try h.compact("");
+    try std.testing.expect(compacted);
+    try std.testing.expectEqual(@as(usize, 1), server.saw_compactor.load(.monotonic));
+    const comp_stats = h.compactionUsageSummary();
+    try std.testing.expectEqual(@as(usize, 1), comp_stats.requests);
+    try std.testing.expect(comp_stats.mixed_models);
+}
+
+test "harness rewind --branch rejects unknown leaf BEFORE mutating workspace files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const target_file = try std.fs.path.join(a, &.{ root, "keep.txt" });
+    defer a.free(target_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "original\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "test-key",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    // Seed a checkpoint referencing a non-existent conversation leaf.
+    try h.checkpoints.beginTurn(a, "Edit keep", "ffffffffffffffff");
+    try h.checkpoints.recordBeforeWrite(a, io, root, "keep.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "modified\n" });
+    h.checkpoints.commitTurn(a);
+
+    try std.testing.expectError(error.UnknownSessionEntry, h.rewind(a, "1 --branch"));
+    const after = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(1024));
+    defer a.free(after);
+    try std.testing.expectEqualStrings("modified\n", after);
+}
+
+test "R3-7 SessionUsageTracker locks per-request pricing across model switches and Harness tracks session_generation on active resume" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Per-request pricing: Model A (Anthropic, expensive) followed by switch to Model B (OpenAI, cheap)
+    // must NEVER reprice Model A's tokens or recalculate Model A's Anthropic total_tokens.
+    var tracker: harness_mod.SessionUsageTracker = .{};
+    const expensive_anthropic: harness_mod.ModelCost = .{
+        .input = 3.0,
+        .output = 15.0,
+        .cache_read = 0.3,
+        .cache_write = 3.75,
+    };
+    const cheap_openai: harness_mod.ModelCost = .{
+        .input = 0.1,
+        .output = 0.4,
+        .cache_read = 0.025,
+    };
+
+    tracker.beginRequest("anthropic", "claude-sonnet", "anthropic", "claude-sonnet", .anthropic_messages, expensive_anthropic);
+    tracker.updateActiveUsage(.{ .input_tokens = 1_000_000, .output_tokens = 100_000, .cache_read_tokens = 500_000 });
+    tracker.flushActive();
+
+    // Switch primary model to openai/gpt-4.1-mini BEFORE making another request:
+    // Model A cost must stay exact ($3.00 + $1.50 + $0.15 = $4.65) and Anthropic total_tokens = 1,600,000.
+    const snap_switched = tracker.snapshot("openai", "gpt-4.1-mini", .openai_completions);
+    try std.testing.expect(snap_switched.primary_differs_from_current);
+    try std.testing.expectEqual(@as(u64, 1_600_000), snap_switched.primary.total_tokens);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.65), snap_switched.primary.estimated_usd, 1e-6);
+
+    // Second request on Model B adds ONLY Model B's cost ($0.10 + $0.04 = $0.14) and OpenAI total_tokens (1,100,000).
+    tracker.beginRequest("openai", "gpt-4.1-mini", "openai", "gpt-4.1-mini", .openai_completions, cheap_openai);
+    tracker.updateActiveUsage(.{ .input_tokens = 1_000_000, .output_tokens = 100_000 });
+    const snap_both = tracker.snapshot("openai", "gpt-4.1-mini", .openai_completions);
+    try std.testing.expect(snap_both.primary.mixed_models);
+    try std.testing.expectEqual(@as(u64, 2_700_000), snap_both.primary.total_tokens);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.79), snap_both.primary.estimated_usd, 1e-6);
+
+    // 2. Resuming the already-active session does NOT bump session_generation (preserving adapter + harness totals),
+    // whereas creating a new session or resuming a different session DOES bump session_generation.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const s1_path = try std.fs.path.join(a, &.{ root, "s1.jsonl" });
+    defer a.free(s1_path);
+    const s2_path = try std.fs.path.join(a, &.{ root, "s2.jsonl" });
+    defer a.free(s2_path);
+    {
+        var st1 = try zpi.session.Store.create(a, io, s1_path, root);
+        defer st1.deinit();
+        _ = try st1.appendMessage(.{ .role = .user, .content = &.{.{ .text = "hi s1" }} });
+        var st2 = try zpi.session.Store.create(a, io, s2_path, root);
+        defer st2.deinit();
+        _ = try st2.appendMessage(.{ .role = .user, .content = &.{.{ .text = "hi s2" }} });
+    }
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .session = s1_path,
+        .session_dir = root,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "test-key",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    const gen0 = h.session_generation;
+    _ = try h.resumeSession(s1_path);
+    try std.testing.expectEqual(gen0, h.session_generation);
+
+    _ = try h.resumeSession(s2_path);
+    try std.testing.expect(h.session_generation != gen0);
+    const gen1 = h.session_generation;
+    _ = try h.newSession();
+    try std.testing.expect(h.session_generation != gen1);
+
+    // R4-6: Stale background subagent usage from an earlier session generation MUST NOT charge the new session.
+    h.recordSubagentUsageForGeneration(gen0, h.selection, .{ .input_tokens = 999, .output_tokens = 111 }, 1);
+    try std.testing.expectEqual(@as(usize, 0), h.subagentUsageSummary().requests);
+    try std.testing.expectEqual(@as(u64, 0), h.subagentUsageSummary().usage.input_tokens);
+
+    h.recordSubagentUsageForGeneration(h.currentSessionGeneration(), h.selection, .{ .input_tokens = 250, .output_tokens = 50 }, 1);
+    try std.testing.expectEqual(@as(usize, 1), h.subagentUsageSummary().requests);
+    try std.testing.expectEqual(@as(u64, 250), h.subagentUsageSummary().usage.input_tokens);
+
+    // R4-3: If branch commit fails (canceled right before commit), rewind --branch compensates workspace
+    // files back to their pre-rewind state so disk and conversation remain consistent.
+    const r3_file = try std.fs.path.join(a, &.{ root, "sync.txt" });
+    defer a.free(r3_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r3_file, .data = "before-edit\n" });
+    const leaf1 = try h.store.appendMessage(.{ .role = .user, .content = &.{.{ .text = "turn 1" }} });
+    _ = try h.store.appendMessage(.{ .role = .assistant, .content = &.{.{ .text = "reply 1" }} });
+    try h.checkpoints.beginTurn(a, "Edit sync", leaf1);
+    try h.checkpoints.recordBeforeWrite(a, io, root, "sync.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = r3_file, .data = "after-edit\n" });
+    h.checkpoints.commitTurn(a);
+
+    var interrupt = try zpi.model.Interrupt.init();
+    defer interrupt.deinit(io);
+    h.runtime.cancel = interrupt.cancel();
+    interrupt.trigger();
+    try std.testing.expectError(error.Canceled, h.rewind(a, "1 --branch"));
+    const disk_after_cancel = try std.Io.Dir.cwd().readFileAlloc(io, r3_file, a, .limited(1024));
+    defer a.free(disk_after_cancel);
+    try std.testing.expectEqualStrings("after-edit\n", disk_after_cancel);
+}

@@ -1088,3 +1088,268 @@ test "agent propagates fatal callback errors and fails closed on gate errors" {
         try std.testing.expect(t.ran);
     }
 }
+
+test "agent fallback_hook advances through fallback chain, skips after partial output, and ignores Canceled/ContextLengthExceeded" {
+    const FailingProvider = struct {
+        err: anyerror,
+        emit_partial: bool = false,
+        calls: usize = 0,
+
+        fn run(ctx: *anyopaque, _: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.emit_partial) try sink.emit(sink.context, .{ .text_delta = "partial " });
+            return self.err;
+        }
+        fn retryHint(_: *anyopaque, err: anyerror) ?model.RetryHint {
+            if (err == error.ProviderRateLimited) return .{ .retryable = true };
+            return null;
+        }
+    };
+    const OkProvider = struct {
+        reply: []const u8,
+        calls: usize = 0,
+        fn run(ctx: *anyopaque, _: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            try sink.emit(sink.context, .{ .text_delta = self.reply });
+            try sink.emit(sink.context, .{ .done = .stop });
+        }
+    };
+    const FallbackChain = struct {
+        targets: []const agent.FallbackTarget,
+        released: usize = 0,
+        next_calls: usize = 0,
+        fn next(ctx: *anyopaque, req: agent.FallbackRequest) anyerror!?agent.FallbackTarget {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.next_calls += 1;
+            if (req.attempt_index >= self.targets.len) return null;
+            return self.targets[req.attempt_index];
+        }
+        fn release(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.released += 1;
+        }
+    };
+    const NoopSink = struct {
+        fn emit(_: *anyopaque, _: agent.Event) anyerror!void {}
+    };
+    var noop_ctx: u8 = 0;
+
+    // 1. Primary 429 -> fallback #1 fails (503) -> fallback #2 succeeds, release called.
+    {
+        var primary = FailingProvider{ .err = error.ProviderRateLimited };
+        var fb1 = FailingProvider{ .err = error.ProviderUnavailable };
+        var fb2 = OkProvider{ .reply = "ok from fb2" };
+        const targets = [_]agent.FallbackTarget{
+            .{ .provider = .{ .context = &fb1, .run_fn = FailingProvider.run }, .label = "fallback:one" },
+            .{ .provider = .{ .context = &fb2, .run_fn = OkProvider.run }, .label = "fallback:two" },
+        };
+        var chain = FallbackChain{ .targets = &targets };
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{
+            .context = &primary,
+            .run_fn = FailingProvider.run,
+            .retry_info_fn = FailingProvider.retryHint,
+        }, &.{}, "/tmp");
+        defer rt.deinit();
+        rt.retry = .{ .enabled = false, .max_retries = 0 };
+        rt.fallback_hook = .{ .context = &chain, .next = FallbackChain.next, .release = FallbackChain.release };
+        try rt.prompt("hi", .{ .context = &noop_ctx, .emit = NoopSink.emit });
+        try std.testing.expectEqual(@as(usize, 1), primary.calls);
+        try std.testing.expectEqual(@as(usize, 1), fb1.calls);
+        try std.testing.expectEqual(@as(usize, 1), fb2.calls);
+        try std.testing.expectEqual(@as(usize, 1), chain.released);
+        try std.testing.expectEqualStrings("ok from fb2", rt.messages.items[rt.messages.items.len - 1].content[0].text);
+    }
+
+    // 2. Partial output emitted before error must NOT trigger fallback.
+    {
+        var primary = FailingProvider{ .err = error.ProviderRateLimited, .emit_partial = true };
+        var fb = OkProvider{ .reply = "never" };
+        const targets = [_]agent.FallbackTarget{
+            .{ .provider = .{ .context = &fb, .run_fn = OkProvider.run }, .label = "fallback:one" },
+        };
+        var chain = FallbackChain{ .targets = &targets };
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{
+            .context = &primary,
+            .run_fn = FailingProvider.run,
+            .retry_info_fn = FailingProvider.retryHint,
+        }, &.{}, "/tmp");
+        defer rt.deinit();
+        rt.retry = .{ .enabled = false, .max_retries = 0 };
+        rt.fallback_hook = .{ .context = &chain, .next = FallbackChain.next, .release = FallbackChain.release };
+        try std.testing.expectError(error.ProviderRateLimited, rt.prompt("hi", .{ .context = &noop_ctx, .emit = NoopSink.emit }));
+        try std.testing.expectEqual(@as(usize, 0), fb.calls);
+        try std.testing.expectEqual(@as(usize, 0), chain.next_calls);
+        try std.testing.expectEqual(@as(usize, 1), chain.released);
+    }
+
+    // 3. Canceled and ContextLengthExceeded never trigger fallback.
+    for ([_]anyerror{ error.Canceled, error.ContextLengthExceeded }) |stop_err| {
+        var primary = FailingProvider{ .err = stop_err };
+        var fb = OkProvider{ .reply = "never" };
+        const targets = [_]agent.FallbackTarget{
+            .{ .provider = .{ .context = &fb, .run_fn = OkProvider.run }, .label = "fallback:one" },
+        };
+        var chain = FallbackChain{ .targets = &targets };
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{
+            .context = &primary,
+            .run_fn = FailingProvider.run,
+        }, &.{}, "/tmp");
+        defer rt.deinit();
+        rt.retry = .{ .enabled = false, .max_retries = 0 };
+        rt.fallback_hook = .{ .context = &chain, .next = FallbackChain.next, .release = FallbackChain.release };
+        try std.testing.expectError(stop_err, rt.prompt("hi", .{ .context = &noop_ctx, .emit = NoopSink.emit }));
+        try std.testing.expectEqual(@as(usize, 0), fb.calls);
+        try std.testing.expectEqual(@as(usize, 1), chain.released);
+    }
+
+    // 4. Partial thinking_delta, thinking_block, tool_call_start, and tool_call_delta block BOTH retry and fallback.
+    const PartialMode = enum { thinking_delta, thinking_block, tool_call_start, tool_call_delta };
+    const PartialProvider = struct {
+        mode: PartialMode,
+        calls: usize = 0,
+        fn run(ctx: *anyopaque, _: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            switch (self.mode) {
+                .thinking_delta => try sink.emit(sink.context, .{ .thinking_delta = "pondering" }),
+                .thinking_block => try sink.emit(sink.context, .{ .thinking_block = .{ .text = "thought" } }),
+                .tool_call_start => try sink.emit(sink.context, .{ .tool_call_start = .{ .index = 0, .id = "c1", .name = "read" } }),
+                .tool_call_delta => try sink.emit(sink.context, .{ .tool_call_delta = .{ .index = 0, .arguments_fragment = "{\"path\":" } }),
+            }
+            return error.ProviderRateLimited;
+        }
+        fn retryHint(_: *anyopaque, err: anyerror) ?model.RetryHint {
+            if (err == error.ProviderRateLimited) return .{ .retryable = true, .retry_after_ms = 0 };
+            return null;
+        }
+    };
+    inline for (.{ PartialMode.thinking_delta, PartialMode.thinking_block, PartialMode.tool_call_start, PartialMode.tool_call_delta }) |pm| {
+        var primary = PartialProvider{ .mode = pm };
+        var fb = OkProvider{ .reply = "never" };
+        const targets = [_]agent.FallbackTarget{
+            .{ .provider = .{ .context = &fb, .run_fn = OkProvider.run }, .label = "fallback:one" },
+        };
+        var chain = FallbackChain{ .targets = &targets };
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{
+            .context = &primary,
+            .run_fn = PartialProvider.run,
+            .retry_info_fn = PartialProvider.retryHint,
+        }, &.{}, "/tmp");
+        defer rt.deinit();
+        rt.retry = .{ .enabled = true, .max_retries = 2, .base_delay_ms = 1, .max_delay_ms = 1 };
+        rt.fallback_hook = .{ .context = &chain, .next = FallbackChain.next, .release = FallbackChain.release };
+        try std.testing.expectError(error.ProviderRateLimited, rt.prompt("hi", .{ .context = &noop_ctx, .emit = NoopSink.emit }));
+        try std.testing.expectEqual(@as(usize, 1), primary.calls);
+        try std.testing.expectEqual(@as(usize, 0), fb.calls);
+        try std.testing.expectEqual(@as(usize, 0), chain.next_calls);
+    }
+
+    // 5. Failed or canceled fallback always emits retry_finished.attempt >= 1 (RPC schema compliance).
+    const RetryRecorder = struct {
+        saw_finished: bool = false,
+        last_attempt: u8 = 0,
+        last_success: bool = true,
+        fn emit(ctx: *anyopaque, ev: agent.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev == .retry_finished) {
+                self.saw_finished = true;
+                self.last_attempt = ev.retry_finished.attempt;
+                self.last_success = ev.retry_finished.success;
+            }
+        }
+    };
+    for ([_]anyerror{ error.ProviderUnavailable, error.Canceled }) |fb_err| {
+        var primary = FailingProvider{ .err = error.ProviderRateLimited };
+        var fb = FailingProvider{ .err = fb_err };
+        const targets = [_]agent.FallbackTarget{
+            .{ .provider = .{ .context = &fb, .run_fn = FailingProvider.run }, .label = "fallback:one" },
+        };
+        var chain = FallbackChain{ .targets = &targets };
+        var rec = RetryRecorder{};
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{
+            .context = &primary,
+            .run_fn = FailingProvider.run,
+            .retry_info_fn = FailingProvider.retryHint,
+        }, &.{}, "/tmp");
+        defer rt.deinit();
+        rt.retry = .{ .enabled = false, .max_retries = 0 };
+        rt.fallback_hook = .{ .context = &chain, .next = FallbackChain.next, .release = FallbackChain.release };
+        try std.testing.expectError(fb_err, rt.prompt("hi", .{ .context = &rec, .emit = RetryRecorder.emit }));
+        try std.testing.expect(rec.saw_finished);
+        try std.testing.expect(!rec.last_success);
+        try std.testing.expect(rec.last_attempt >= 1);
+    }
+
+    // 6. fallback_hook.next returning Canceled or OutOfMemory propagates instead of falling through.
+    const ErrorHook = struct {
+        err: anyerror,
+        fn next(ctx: *anyopaque, _: agent.FallbackRequest) anyerror!?agent.FallbackTarget {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.err;
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    for ([_]anyerror{ error.Canceled, error.OutOfMemory }) |hook_err| {
+        var primary = FailingProvider{ .err = error.ProviderRateLimited };
+        var hook = ErrorHook{ .err = hook_err };
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{
+            .context = &primary,
+            .run_fn = FailingProvider.run,
+            .retry_info_fn = FailingProvider.retryHint,
+        }, &.{}, "/tmp");
+        defer rt.deinit();
+        rt.retry = .{ .enabled = false, .max_retries = 0 };
+        rt.fallback_hook = .{ .context = &hook, .next = ErrorHook.next, .release = ErrorHook.release };
+        try std.testing.expectError(hook_err, rt.prompt("hi", .{ .context = &noop_ctx, .emit = NoopSink.emit }));
+    }
+
+    // 7. Fallback failing with context_overflow triggers compaction_hook.recover_overflow even when primary returned 503.
+    {
+        const OverflowFallback = struct {
+            calls: usize = 0,
+            fn run(ctx: *anyopaque, _: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.calls += 1;
+                if (self.calls == 1) return error.HttpStatusError;
+                try sink.emit(sink.context, .{ .text_delta = "recovered after fallback overflow" });
+                try sink.emit(sink.context, .{ .done = .stop });
+            }
+            fn retryHint(_: *anyopaque, err: anyerror) ?model.RetryHint {
+                if (err == error.HttpStatusError) return .{ .retryable = false, .context_overflow = true };
+                return null;
+            }
+        };
+        const OverflowCompactor = struct {
+            recovered: usize = 0,
+            fn recover(ctx: *anyopaque) anyerror!bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.recovered += 1;
+                return true;
+            }
+        };
+        var primary = FailingProvider{ .err = error.ProviderUnavailable };
+        var fb = OverflowFallback{};
+        const targets = [_]agent.FallbackTarget{
+            .{ .provider = .{
+                .context = &fb,
+                .run_fn = OverflowFallback.run,
+                .retry_info_fn = OverflowFallback.retryHint,
+            }, .label = "fallback:overflow" },
+        };
+        var chain = FallbackChain{ .targets = &targets };
+        var compactor = OverflowCompactor{};
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{
+            .context = &primary,
+            .run_fn = FailingProvider.run,
+        }, &.{}, "/tmp");
+        defer rt.deinit();
+        rt.retry = .{ .enabled = false, .max_retries = 0 };
+        rt.fallback_hook = .{ .context = &chain, .next = FallbackChain.next, .release = FallbackChain.release };
+        rt.compaction_hook = .{ .context = &compactor, .recover_overflow = OverflowCompactor.recover };
+        try rt.prompt("hi", .{ .context = &noop_ctx, .emit = NoopSink.emit });
+        try std.testing.expectEqual(@as(usize, 1), compactor.recovered);
+        try std.testing.expectEqualStrings("recovered after fallback overflow", rt.messages.items[rt.messages.items.len - 1].content[0].text);
+    }
+}

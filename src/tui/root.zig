@@ -377,6 +377,7 @@ pub const Submit = struct {
     set_theme: ?*const fn (*anyopaque, theme.Preset, bool) anyerror!?[]u8 = null,
     rename_session: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     plugins_info: ?*const fn (*anyopaque) anyerror!void = null,
+    skills_info: ?*const fn (*anyopaque) anyerror!void = null,
     mcp_info: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     sandbox_cmd: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     full_access_cmd: ?*const fn (*anyopaque) anyerror!void = null,
@@ -1343,6 +1344,13 @@ fn handleSlashCommand(st: *SlashState, text: []const u8) !SlashOutcome {
             st.tc.invalidate();
             show_plugins(submit.context) catch |err| try writeNamedError(st.tc, err);
         } else try st.tc.writeStderr("zpi: /plugins unavailable\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, text, "/skills") or std.mem.startsWith(u8, text, "/skills ")) {
+        if (submit.skills_info) |show_skills| {
+            st.tc.invalidate();
+            show_skills(submit.context) catch |err| try writeNamedError(st.tc, err);
+        } else try st.tc.writeStderr("zpi: /skills unavailable\n");
         return .handled;
     }
     if (std.mem.eql(u8, text, "/mcp") or std.mem.startsWith(u8, text, "/mcp ")) {
@@ -3168,6 +3176,10 @@ fn runBusyCommand(submit: Submit, screen: *LiveScreen, text: []const u8) !bool {
     }
     if (commands_util.matchSlashCommand(text, "/plugins")) |_| {
         if (submit.plugins_info) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "zpi: /plugins unavailable");
+        return true;
+    }
+    if (commands_util.matchSlashCommand(text, "/skills")) |_| {
+        if (submit.skills_info) |show| try show(submit.context) else try LiveScreen.writeNoticeErased(screen, "zpi: /skills unavailable");
         return true;
     }
     if (commands_util.matchSlashCommand(text, "/mcp")) |arg| {

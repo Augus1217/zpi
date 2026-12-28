@@ -397,42 +397,135 @@ pub const StreamState = struct {
     }
 };
 
+pub fn appendOwnedThinking(
+    a: std.mem.Allocator,
+    list: *std.ArrayList(OwnedThinking),
+    text: []const u8,
+    signature: ?[]const u8,
+    redacted_data: ?[]const u8,
+    item_id: ?[]const u8,
+    encrypted_content: ?[]const u8,
+) !void {
+    try list.ensureUnusedCapacity(a, 1);
+    const dup_text = try a.dupe(u8, text);
+    errdefer a.free(dup_text);
+    const dup_sig = if (signature) |s| try a.dupe(u8, s) else null;
+    errdefer if (dup_sig) |s| a.free(s);
+    const dup_red = if (redacted_data) |s| try a.dupe(u8, s) else null;
+    errdefer if (dup_red) |s| a.free(s);
+    const dup_id = if (item_id) |s| try a.dupe(u8, s) else null;
+    errdefer if (dup_id) |s| a.free(s);
+    const dup_enc = if (encrypted_content) |s| try a.dupe(u8, s) else null;
+    list.appendAssumeCapacity(.{
+        .text = dup_text,
+        .signature = dup_sig,
+        .redacted_data = dup_red,
+        .item_id = dup_id,
+        .encrypted_content = dup_enc,
+    });
+}
+
+pub fn appendOwnedToolCall(
+    a: std.mem.Allocator,
+    list: *std.ArrayList(OwnedToolCall),
+    id: []const u8,
+    name: []const u8,
+    arguments_json: []const u8,
+    thought_signature: ?[]const u8,
+) !void {
+    try list.ensureUnusedCapacity(a, 1);
+    const dup_id = try a.dupe(u8, id);
+    errdefer a.free(dup_id);
+    const dup_name = try a.dupe(u8, name);
+    errdefer a.free(dup_name);
+    const dup_args = try a.dupe(u8, arguments_json);
+    errdefer a.free(dup_args);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, dup_args, .{ .parse_numbers = false });
+    errdefer parsed.deinit();
+    const dup_sig = if (thought_signature) |s| try a.dupe(u8, s) else null;
+    list.appendAssumeCapacity(.{
+        .id = dup_id,
+        .name = dup_name,
+        .arguments_json = dup_args,
+        .arguments_parsed = parsed,
+        .thought_signature = dup_sig,
+    });
+}
+
+pub fn appendOwnedImage(
+    a: std.mem.Allocator,
+    list: *std.ArrayList(OwnedImage),
+    bytes: []const u8,
+    mime_type: []const u8,
+) !void {
+    try list.ensureUnusedCapacity(a, 1);
+    const dup_bytes = try a.dupe(u8, bytes);
+    errdefer a.free(dup_bytes);
+    const dup_mime = try a.dupe(u8, mime_type);
+    list.appendAssumeCapacity(.{ .bytes = dup_bytes, .mime_type = dup_mime });
+}
+
+pub fn appendToolResultMessage(
+    a: std.mem.Allocator,
+    list: *std.ArrayList(OwnedMessage),
+    tool_call_id: []const u8,
+    tool_name: []const u8,
+    owned_text: []u8,
+    is_error: bool,
+) !void {
+    var text_moved = false;
+    defer if (!text_moved) a.free(owned_text);
+    try list.ensureUnusedCapacity(a, 1);
+    var tr: OwnedMessage = .{ .role = .tool_result, .is_error = is_error };
+    errdefer tr.deinit(a);
+    tr.tool_call_id = try a.dupe(u8, tool_call_id);
+    tr.tool_name = try a.dupe(u8, tool_name);
+    try tr.texts.ensureUnusedCapacity(a, 1);
+    tr.texts.appendAssumeCapacity(owned_text);
+    text_moved = true;
+    list.appendAssumeCapacity(tr);
+}
+
+pub fn appendPendingToolCall(
+    a: std.mem.Allocator,
+    list: *std.ArrayList(PendingHostCall),
+    id: []const u8,
+    name: []const u8,
+    arguments_json: []const u8,
+) !void {
+    try list.ensureUnusedCapacity(a, 1);
+    const dup_id = try a.dupe(u8, id);
+    errdefer a.free(dup_id);
+    const dup_name = try a.dupe(u8, name);
+    errdefer a.free(dup_name);
+    const dup_args = try a.dupe(u8, arguments_json);
+    list.appendAssumeCapacity(.{
+        .id = dup_id,
+        .name = dup_name,
+        .arguments_json = dup_args,
+    });
+}
+
 pub fn cloneOwnedMessage(a: std.mem.Allocator, src: *const OwnedMessage) !OwnedMessage {
     var dst: OwnedMessage = .{
         .role = src.role,
-        .tool_call_id = if (src.tool_call_id) |s| try a.dupe(u8, s) else null,
-        .tool_name = if (src.tool_name) |s| try a.dupe(u8, s) else null,
         .is_error = src.is_error,
     };
     errdefer dst.deinit(a);
-    for (src.texts.items) |t| try dst.texts.append(a, try a.dupe(u8, t));
+    if (src.tool_call_id) |s| dst.tool_call_id = try a.dupe(u8, s);
+    if (src.tool_name) |s| dst.tool_name = try a.dupe(u8, s);
+    for (src.texts.items) |t| {
+        try dst.texts.ensureUnusedCapacity(a, 1);
+        dst.texts.appendAssumeCapacity(try a.dupe(u8, t));
+    }
     for (src.thinkings.items) |th| {
-        try dst.thinkings.append(a, .{
-            .text = try a.dupe(u8, th.text),
-            .signature = if (th.signature) |s| try a.dupe(u8, s) else null,
-            .redacted_data = if (th.redacted_data) |s| try a.dupe(u8, s) else null,
-            .item_id = if (th.item_id) |s| try a.dupe(u8, s) else null,
-            .encrypted_content = if (th.encrypted_content) |s| try a.dupe(u8, s) else null,
-        });
+        try appendOwnedThinking(a, &dst.thinkings, th.text, th.signature, th.redacted_data, th.item_id, th.encrypted_content);
     }
     for (src.images.items) |img| {
-        try dst.images.append(a, .{
-            .bytes = try a.dupe(u8, img.bytes),
-            .mime_type = try a.dupe(u8, img.mime_type),
-        });
+        try appendOwnedImage(a, &dst.images, img.bytes, img.mime_type);
     }
     for (src.tool_calls.items) |*tc| {
-        const args_json = try a.dupe(u8, tc.arguments_json);
-        errdefer a.free(args_json);
-        const args_parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{ .parse_numbers = false });
-        errdefer args_parsed.deinit();
-        try dst.tool_calls.append(a, .{
-            .id = try a.dupe(u8, tc.id),
-            .name = try a.dupe(u8, tc.name),
-            .arguments_json = args_json,
-            .arguments_parsed = args_parsed,
-            .thought_signature = if (tc.thought_signature) |s| try a.dupe(u8, s) else null,
-        });
+        try appendOwnedToolCall(a, &dst.tool_calls, tc.id, tc.name, tc.arguments_json, tc.thought_signature);
     }
     return dst;
 }
@@ -492,7 +585,7 @@ pub fn getUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
         .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return null,
         else => return null,
     };
-    if (n < 0) return null;
+    if (n < 0 or n > std.math.maxInt(usize)) return null;
     return @intCast(n);
 }
 

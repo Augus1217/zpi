@@ -46,6 +46,7 @@ pub const BranchSummaryCapture = struct {
     allocator: std.mem.Allocator,
     text: std.ArrayList(u8) = .empty,
     reason: ?zpi.model.StopReason = null,
+    usage: zpi.model.Usage = .{},
 
     pub fn emit(context: *anyopaque, event: zpi.model.Event) anyerror!void {
         const self: *BranchSummaryCapture = @ptrCast(@alignCast(context));
@@ -54,6 +55,7 @@ pub const BranchSummaryCapture = struct {
                 if (text.len > 64 * 1024 - self.text.items.len) return error.BranchSummaryTooLarge;
                 try self.text.appendSlice(self.allocator, text);
             },
+            .usage => |u| self.usage = u,
             .tool_call_start, .tool_call_delta, .tool_call_end => return error.BranchSummaryFailed,
             .done => |reason| self.reason = reason,
             else => {},
@@ -123,6 +125,92 @@ pub fn page(gpa: std.mem.Allocator, store: *const zpi.session.Store, end_index: 
     };
 }
 
+pub const PreparedBranch = struct {
+    target_id: []const u8 = "",
+    already_active: bool = false,
+    staged: ?agent.Agent = null,
+    summary: ?[]u8 = null,
+
+    pub fn deinit(self: *PreparedBranch, gpa: std.mem.Allocator) void {
+        if (self.summary) |text| gpa.free(text);
+        if (self.staged) |*s| s.deinit();
+        self.* = undefined;
+    }
+
+    pub fn commit(self: *PreparedBranch, harness_ptr: anytype) !TreeCommandResult {
+        if (self.already_active) return .already_active;
+        if (harness_ptr.runtime.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
+        const active_target = if (self.summary) |text|
+            try harness_ptr.store.branchWithSummary(self.target_id, text)
+        else blk: {
+            try harness_ptr.store.branch(self.target_id);
+            break :blk self.target_id;
+        };
+        _ = active_target;
+        const staged = &(self.staged.?);
+        std.mem.swap(@TypeOf(staged.messages), &harness_ptr.runtime.messages, &staged.messages);
+        std.mem.swap(std.heap.ArenaAllocator, &harness_ptr.runtime.arena, &staged.arena);
+        harness_ptr.runtime.unresolved_tools = false;
+        harness_ptr.usage_anchor = null;
+        return .{ .branched = .{
+            .target = harness_ptr.store.entries.items[harness_ptr.store.entryIndex(self.target_id).?].id,
+            .summarized = self.summary != null,
+        } };
+    }
+};
+
+/// Validate branch target, stage projected history, reconcile tool calls, and
+/// generate optional branch summary without mutating `self.store` or `self.runtime`.
+pub fn prepareBranch(self: anytype, target: []const u8, summarize: bool, loadStoredMessagesFn: anytype) !PreparedBranch {
+    const index = self.store.entryIndex(target) orelse return error.UnknownSessionEntry;
+    if (self.store.failed or self.runtime.commit_failed) return error.SessionWriteFailed;
+    const stable_target = self.store.entries.items[index].id;
+    if (self.store.active_leaf) |id| {
+        if (std.mem.eql(u8, id, stable_target)) {
+            return .{ .target_id = stable_target, .already_active = true };
+        }
+    }
+
+    const projected = try self.store.projectedPathFrom(self.gpa, stable_target);
+    defer self.gpa.free(projected);
+    var staged = agent.Agent.init(self.gpa, self.io, self.provider, self.enabled_tools, self.runtime.cwd);
+    staged.timing = self.runtime.timing;
+    if (self.max_turns_override) |limit| staged.max_turns = limit;
+    var staged_moved = false;
+    defer if (!staged_moved) staged.deinit();
+    try loadStoredMessagesFn(&staged, projected);
+    const Guard = struct {
+        fn reject(_: *anyopaque, _: agent.Event) anyerror!void {
+            return error.IncompleteBranchToolBatch;
+        }
+    };
+    try staged.reconcile(.{ .context = self, .emit = Guard.reject });
+
+    const summary = if (summarize) blk: {
+        const departed = try self.store.departedPath(self.gpa, stable_target);
+        defer self.gpa.free(departed);
+        break :blk try self.summarizeBranch(departed);
+    } else null;
+    var summary_moved = false;
+    defer if (!summary_moved) if (summary) |text| self.gpa.free(text);
+    if (summary) |text| {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        try staged.append(try zpi.session.branchSummaryMessage(scratch.allocator(), text));
+    }
+    try self.attachSkills(&staged);
+    if (self.runtime.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
+
+    staged_moved = true;
+    summary_moved = true;
+    return .{
+        .target_id = stable_target,
+        .already_active = false,
+        .staged = staged,
+        .summary = summary,
+    };
+}
+
 pub fn runCommand(self: anytype, args: []const u8, loadStoredMessagesFn: anytype) !TreeCommandResult {
     var words = std.mem.tokenizeAny(u8, args, " \t\r\n");
     const first = words.next() orelse "--list";
@@ -136,51 +224,8 @@ pub fn runCommand(self: anytype, args: []const u8, loadStoredMessagesFn: anytype
     if (words.next() != null) return error.InvalidTreeArguments;
     const index = self.store.entryIndex(target) orelse return error.UnknownSessionEntry;
     if (older) return .{ .list = try self.treePage(index) };
-    if (self.store.failed or self.runtime.commit_failed) return error.SessionWriteFailed;
-    if (self.store.active_leaf) |id| {
-        if (std.mem.eql(u8, id, target)) return .already_active;
-    }
 
-    const projected = try self.store.projectedPathFrom(self.gpa, target);
-    defer self.gpa.free(projected);
-    var staged = agent.Agent.init(self.gpa, self.io, self.provider, self.enabled_tools, self.runtime.cwd);
-    staged.timing = self.runtime.timing;
-    if (self.max_turns_override) |limit| staged.max_turns = limit;
-    defer staged.deinit();
-    try loadStoredMessagesFn(&staged, projected);
-    const Guard = struct {
-        fn reject(_: *anyopaque, _: agent.Event) anyerror!void {
-            return error.IncompleteBranchToolBatch;
-        }
-    };
-    try staged.reconcile(.{ .context = self, .emit = Guard.reject });
-
-    const summary = if (summarize) blk: {
-        const departed = try self.store.departedPath(self.gpa, target);
-        defer self.gpa.free(departed);
-        break :blk try self.summarizeBranch(departed);
-    } else null;
-    defer if (summary) |text| self.gpa.free(text);
-    if (summary) |text| {
-        var scratch = std.heap.ArenaAllocator.init(self.gpa);
-        defer scratch.deinit();
-        try staged.append(try zpi.session.branchSummaryMessage(scratch.allocator(), text));
-    }
-    try self.attachSkills(&staged);
-    if (self.runtime.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
-    const active_target = if (summary) |text|
-        try self.store.branchWithSummary(target, text)
-    else blk: {
-        try self.store.branch(target);
-        break :blk target;
-    };
-    _ = active_target;
-    std.mem.swap(@TypeOf(staged.messages), &self.runtime.messages, &staged.messages);
-    std.mem.swap(std.heap.ArenaAllocator, &self.runtime.arena, &staged.arena);
-    self.runtime.unresolved_tools = false;
-    self.usage_anchor = null;
-    return .{ .branched = .{
-        .target = self.store.entries.items[self.store.entryIndex(target).?].id,
-        .summarized = summary != null,
-    } };
+    var prepared = try prepareBranch(self, target, summarize, loadStoredMessagesFn);
+    defer prepared.deinit(self.gpa);
+    return prepared.commit(self);
 }

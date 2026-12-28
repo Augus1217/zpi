@@ -46,6 +46,7 @@ pub const builtin_commands = [_]BuiltinCommandDesc{
     .{ .name = "/thinking", .description = "Choose a thinking level" },
     .{ .name = "/theme", .description = "Choose a theme and optionally save it as default" },
     .{ .name = "/plugins", .description = "Show loaded plugins, hooks, and commands" },
+    .{ .name = "/skills", .description = "Show discovered SKILL.md skills across ecosystem roots" },
     .{ .name = "/mcp", .description = "Show MCP servers and status (/mcp [ping])" },
     .{ .name = "/compact", .description = "Compact conversation context" },
     .{ .name = "/goal", .description = "Run autonomous goal loop until verified" },

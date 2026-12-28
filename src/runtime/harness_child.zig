@@ -59,6 +59,7 @@ pub fn runChild(
     sink: agent.Sink,
     loadStoredMessagesFn: anytype,
 ) anyerror!subagent.ChildOutput {
+    const launched_generation = request.launched_generation orelse self.currentSessionGeneration();
     var active_wt: ?worktree.Worktree = null;
     var child_cwd = ctx.cwd;
     var extra_reads_storage: [1][]const u8 = undefined;
@@ -153,64 +154,41 @@ pub fn runChild(
         }
     }
 
-    const child_selection: config.Selection = if (request.model) |req_model| blk: {
+    const routed_model: ?[]const u8 = request.model orelse
+        (if (request.read_only) self.settings.routing.subagent_read_only else null) orelse
+        self.settings.routing.subagent;
+    const child_selection: config.Selection = if (routed_model) |req_model| blk: {
         break :blk config.load(ctx.allocator, ctx.io, self.environ, .{
             .model = req_model,
             .endpoint = self.endpoint_override,
             .api_key = self.api_key_override,
+            .override_for_provider = self.selection.provider,
             .models_file = self.models_file,
             .default_provider = self.selection.provider,
-        }) catch return error.InvalidSubagentModel;
+        }) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => return error.InvalidSubagentModel,
+        };
     } else self.selection;
     const child_thinking: zpi.model.ThinkingLevel = request.thinking_level orelse
-        (if (request.model != null) child_selection.thinking_suffix else null) orelse
+        (if (routed_model != null) child_selection.thinking_suffix else null) orelse
+        (if (routed_model != null) (try self.settings.thinkingFor(ctx.allocator, child_selection.provider, child_selection.model)) else null) orelse
         self.thinking_level;
 
-    var chat = self.openai_client;
-    var responses = self.responses_client;
-    var anthropic = self.anthropic_client;
-    var gemini = self.gemini_client;
-    if (request.model != null or request.thinking_level != null) {
-        chat.config.endpoint = child_selection.endpoint;
-        chat.config.model_id = child_selection.model;
-        chat.config.api_key = child_selection.api_key;
-        chat.config.headers = child_selection.headers;
-        chat.config.max_tokens = child_selection.max_tokens;
-        chat.config.context_window = child_selection.context_window;
-        chat.config.thinking_level = child_thinking;
-        chat.config.compat = child_selection.openai_compat;
-
-        responses.config.endpoint = child_selection.endpoint;
-        responses.config.model_id = child_selection.model;
-        responses.config.api_key = child_selection.api_key;
-        responses.config.headers = child_selection.headers;
-        responses.config.max_tokens = child_selection.max_tokens;
-        responses.config.context_window = child_selection.context_window;
-        responses.config.thinking_level = child_thinking;
-        responses.config.codex_backend = std.mem.eql(u8, child_selection.provider, "openai-codex");
-
-        anthropic.config.endpoint = child_selection.endpoint;
-        anthropic.config.model_id = child_selection.model;
-        anthropic.config.api_key = child_selection.api_key;
-        anthropic.config.use_oauth_bearer = child_selection.use_oauth_bearer;
-        anthropic.config.headers = child_selection.headers;
-        anthropic.config.max_tokens = child_selection.max_tokens;
-        anthropic.config.context_window = child_selection.context_window;
-        anthropic.config.thinking_level = child_thinking;
-
-        gemini.config.endpoint = child_selection.endpoint;
-        gemini.config.model_id = child_selection.model;
-        gemini.config.api_key = child_selection.api_key;
-        gemini.config.use_oauth_bearer = child_selection.use_oauth_bearer;
-        gemini.config.headers = child_selection.headers;
-        gemini.config.max_tokens = child_selection.max_tokens;
-        gemini.config.context_window = child_selection.context_window;
-        gemini.config.thinking_level = child_thinking;
-    }
-    chat.cancel = ctx.cancel;
-    responses.cancel = ctx.cancel;
-    anthropic.cancel = ctx.cancel;
-    gemini.cancel = ctx.cancel;
+    var chat: zpi.openai.Client = undefined;
+    var responses: zpi.openai_responses.Client = undefined;
+    var anthropic: zpi.anthropic.Client = undefined;
+    var gemini: zpi.gemini.Client = undefined;
+    self.configureClientBundle(
+        child_selection,
+        child_thinking,
+        ctx.cancel,
+        null,
+        &chat,
+        &responses,
+        &anthropic,
+        &gemini,
+    );
     const provider = switch (child_selection.api) {
         .openai_completions => chat.provider(),
         .openai_responses => responses.provider(),
@@ -294,8 +272,29 @@ pub fn runChild(
     const ChildSinkBridge = struct {
         inner: agent.Sink,
         store: ?*zpi.session.Store,
+        committed_usage: zpi.model.Usage = .{},
+        req_usage: zpi.model.Usage = .{},
+        requests: usize = 0,
+        fn flushReq(bridge: *@This()) void {
+            bridge.committed_usage.input_tokens +|= bridge.req_usage.input_tokens;
+            bridge.committed_usage.output_tokens +|= bridge.req_usage.output_tokens;
+            bridge.committed_usage.cache_read_tokens +|= bridge.req_usage.cache_read_tokens;
+            bridge.committed_usage.cache_write_tokens +|= bridge.req_usage.cache_write_tokens;
+            bridge.committed_usage.total_tokens +|= bridge.req_usage.total_tokens;
+            bridge.req_usage = .{};
+        }
         fn emit(raw: *anyopaque, event: agent.Event) anyerror!void {
             const bridge: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .provider) {
+                switch (event.provider) {
+                    .start => {
+                        bridge.flushReq();
+                        bridge.requests += 1;
+                    },
+                    .usage => |u| bridge.req_usage = u,
+                    else => {},
+                }
+            }
             if (event == .message_appended) {
                 if (bridge.store) |cs| _ = try cs.appendMessage(event.message_appended);
             }
@@ -306,6 +305,10 @@ pub fn runChild(
         .inner = sink,
         .store = if (child_store != null) &child_store.? else null,
     };
+    defer {
+        bridge.flushReq();
+        self.recordSubagentUsageForGeneration(launched_generation, child_selection, bridge.committed_usage, bridge.requests);
+    }
     try child.prompt(child_prompt, .{ .context = &bridge, .emit = ChildSinkBridge.emit });
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(ctx.allocator);
@@ -340,7 +343,7 @@ pub fn runChild(
         }
         wt_cleaned = true;
     }
-    const model_label = if (request.model != null)
+    const model_label = if (routed_model != null)
         try ctx.allocator.print("{s}/{s}", .{ child_selection.provider, child_selection.model })
     else
         null;
