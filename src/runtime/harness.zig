@@ -2033,6 +2033,7 @@ pub const Harness = struct {
         // A deferred plugin session may already have in-memory system entries.
         if (self.store.pending_create and (self.plugin_count > 0 or self.store.entries.items.len == 0)) {
             self.expireSessionGrants();
+            self.todo_store.clear(self.io, self.gpa);
             return self.statusSummary();
         }
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
@@ -2081,6 +2082,7 @@ pub const Harness = struct {
         self.expireSessionGrants();
         self.usage_anchor = null;
         self.context_store.clear();
+        self.todo_store.clear(self.io, self.gpa);
         self.steering_mutex.lockUncancelable(self.io);
         for (self.steering_queue.items) |item| self.gpa.free(item.text);
         self.steering_queue.clearRetainingCapacity();
@@ -2196,6 +2198,7 @@ pub const Harness = struct {
         self.expireSessionGrants();
         self.usage_anchor = null;
         self.context_store.clear();
+        self.todo_store.clear(self.io, self.gpa);
         self.loadPersistedCheckpoints();
         self.subagent_usage_mutex.lockUncancelable(self.io);
         self.subagent_summary = .{};

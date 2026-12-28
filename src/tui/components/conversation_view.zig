@@ -328,6 +328,8 @@ pub const ConversationView = struct {
         self.hit_rows.clearRetainingCapacity();
         self.prompt_frame.clear();
         self.dialog_frame = null;
+        self.tasks.frame = null;
+        self.tasks.drag_bottom = null;
         self.mouse_gesture = null;
         self.copy_notice_until_ms = null;
         self.notice_len = 0;

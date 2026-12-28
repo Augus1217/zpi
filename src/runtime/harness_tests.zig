@@ -752,3 +752,73 @@ test "R3-7 SessionUsageTracker locks per-request pricing across model switches a
     defer a.free(disk_after_cancel);
     try std.testing.expectEqualStrings("after-edit\n", disk_after_cancel);
 }
+
+test "newSession and switching sessions via resumeSession clear todo_store while same-session resume keeps it" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(io, a);
+    defer a.free(cwd);
+    const root = try std.fs.path.resolveAlloc(a, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer a.free(root);
+
+    const s1_path = try std.fs.path.join(a, &.{ root, "todo-s1.jsonl" });
+    defer a.free(s1_path);
+    const s2_path = try std.fs.path.join(a, &.{ root, "todo-s2.jsonl" });
+    defer a.free(s2_path);
+    {
+        var st1 = try zpi.session.Store.create(a, io, s1_path, root);
+        defer st1.deinit();
+        _ = try st1.appendMessage(.{ .role = .user, .content = &.{.{ .text = "session 1" }} });
+        var st2 = try zpi.session.Store.create(a, io, s2_path, root);
+        defer st2.deinit();
+        _ = try st2.appendMessage(.{ .role = .user, .content = &.{.{ .text = "session 2" }} });
+    }
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .session_dir = root,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "test-key",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"content":"finish refactor","status":"in_progress"}]
+    , .{});
+    defer parsed.deinit();
+
+    // 1. Fresh pending_create session: `/new` early-return path still clears todo_store.
+    try h.todo_store.replaceFromValue(io, a, parsed.value);
+    var footer_buf: [96]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), h.todoCount());
+    try std.testing.expect(h.formatTodoFooter(&footer_buf).len > 0);
+    _ = try h.newSession();
+    try std.testing.expectEqual(@as(usize, 0), h.todoCount());
+    try std.testing.expectEqual(@as(usize, 0), h.formatTodoFooter(&footer_buf).len);
+
+    // 2. Non-pending session: `/new` clears todo_store.
+    _ = try h.resumeSession(s1_path);
+    try h.todo_store.replaceFromValue(io, a, parsed.value);
+    try std.testing.expectEqual(@as(usize, 1), h.todoCount());
+    _ = try h.newSession();
+    try std.testing.expectEqual(@as(usize, 0), h.todoCount());
+    try std.testing.expectEqual(@as(usize, 0), h.formatTodoFooter(&footer_buf).len);
+
+    // 3. Resuming the SAME active session keeps todo_store; switching to a DIFFERENT session clears it.
+    _ = try h.resumeSession(s1_path);
+    try h.todo_store.replaceFromValue(io, a, parsed.value);
+    _ = try h.resumeSession(s1_path);
+    try std.testing.expectEqual(@as(usize, 1), h.todoCount());
+    _ = try h.resumeSession(s2_path);
+    try std.testing.expectEqual(@as(usize, 0), h.todoCount());
+    try std.testing.expectEqual(@as(usize, 0), h.formatTodoFooter(&footer_buf).len);
+}

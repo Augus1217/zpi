@@ -2254,6 +2254,7 @@ pub const CliAdapter = struct {
         self.resetLiveUsageAndRefresh();
         if (self.fullscreen_view) |view| {
             view.clear();
+            view.tasks.paintFrame(null, 0);
             _ = try self.renderSessionHistory();
         }
         try self.commandReportText("[new session]\n");
@@ -2301,6 +2302,7 @@ pub const CliAdapter = struct {
             view.thinking_expanded = thinking_expanded;
         }
         if (h.currentSessionGeneration() != prev_gen) {
+            if (self.fullscreen_view) |view| view.tasks.paintFrame(null, 0);
             self.resetLiveUsageAndRefresh();
         } else {
             self.refreshCachedStats();
