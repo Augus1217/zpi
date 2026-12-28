@@ -877,6 +877,7 @@ test "copy text follows the active branch and preserves raw Markdown" {
 }
 
 test "live /thinking and cycleThinking defer while a turn is active and apply after pending model" {
+    if (comptime !build_options.enable_tui) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -908,7 +909,6 @@ test "live /thinking and cycleThinking defer while a turn is active and apply af
         .arena = a,
         .io = io,
         .mode = .interactive,
-        .active_turn = true,
         .harness = h,
     };
     if (comptime build_options.enable_tui) {
@@ -920,8 +920,19 @@ test "live /thinking and cycleThinking defer while a turn is active and apply af
     }
     defer if (adapter.pending_model) |model| a.free(model);
 
+    CliAdapter.setTurnActiveErased(&adapter, true);
+    // Simulate `.settled` arriving before the live worker joins (e.g. during
+    // `--output-schema` repair or the settlement-to-join window): `active_turn`
+    // clears, but `worker_active` must keep deferring model/thinking changes.
+    try CliAdapter.emit(&adapter, .{ .agent = .settled });
+    try std.testing.expect(!adapter.active_turn);
+    try std.testing.expect(adapter.worker_active);
+
+    const initial_model = h.selection.model;
     const initial_level = h.thinking_level;
     const initial_client_level = h.openai_client.config.thinking_level;
+    const target_model = if (std.mem.eql(u8, initial_model, "gpt-4o-mini")) "gpt-4.1-mini" else "gpt-4o-mini";
+    const target_spec = if (std.mem.eql(u8, initial_model, "gpt-4o-mini")) "openai/gpt-4.1-mini:low" else "openai/gpt-4o-mini:low";
 
     try std.testing.expectError(error.InvalidThinkingLevel, CliAdapter.setThinkingErased(&adapter, "bogus"));
     try std.testing.expectEqual(@as(?zpi.model.ThinkingLevel, null), adapter.pending_thinking);
@@ -936,13 +947,19 @@ test "live /thinking and cycleThinking defer while a turn is active and apply af
     try std.testing.expectEqual(initial_level, h.thinking_level);
 
     try CliAdapter.setThinkingErased(&adapter, "high");
-    try CliAdapter.switchModelErased(&adapter, "openai/gpt-4o-mini");
+    try CliAdapter.switchModelErased(&adapter, target_spec);
     try std.testing.expect(adapter.pending_model != null);
     try std.testing.expectEqual(@as(?zpi.model.ThinkingLevel, .high), adapter.pending_thinking);
+    try std.testing.expectEqualStrings(initial_model, h.selection.model);
 
     CliAdapter.applyPendingModelErased(&adapter);
+    CliAdapter.setTurnActiveErased(&adapter, false);
+    try std.testing.expect(!adapter.worker_active);
+    try std.testing.expect(!adapter.active_turn);
     try std.testing.expectEqual(@as(?[]u8, null), adapter.pending_model);
     try std.testing.expectEqual(@as(?zpi.model.ThinkingLevel, null), adapter.pending_thinking);
+    try std.testing.expectEqualStrings("openai", h.selection.provider);
+    try std.testing.expectEqualStrings(target_model, h.selection.model);
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, h.thinking_level);
     try std.testing.expect(h.explicit_thinking);
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, h.openai_client.config.thinking_level);

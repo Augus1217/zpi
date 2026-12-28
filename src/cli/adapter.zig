@@ -66,6 +66,7 @@ pub const CliAdapter = struct {
     expanded_details: bool = false,
     thinking_expanded: ?bool = null,
     active_turn: bool = false,
+    worker_active: bool = false,
     pending_model: ?[]u8 = null,
     pending_thinking: ?zpi.model.ThinkingLevel = null,
     in_goal: bool = false,
@@ -267,6 +268,11 @@ pub const CliAdapter = struct {
 
     pub fn setLiveWriterErased(context: *anyopaque, writer: if (build_options.enable_tui) ?tui.LiveWriter else ?void) void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
+        self.status_mutex.lockUncancelable(self.io);
+        if (comptime build_options.enable_tui) {
+            self.worker_active = writer != null;
+        }
+        self.status_mutex.unlock(self.io);
         self.live_writer = writer;
     }
 
@@ -362,7 +368,7 @@ pub const CliAdapter = struct {
     pub fn cycleThinkingErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.harness) |h| {
-            if (turnActiveErased(context)) {
+            if (self.shouldDeferConfigChange()) {
                 const snapshot = h.snapshotModelConfig();
                 self.status_mutex.lockUncancelable(self.io);
                 const base = self.pending_thinking orelse snapshot.thinking_level;
@@ -413,9 +419,16 @@ pub const CliAdapter = struct {
     pub fn setTurnActiveErased(context: *anyopaque, active: bool) void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         self.status_mutex.lockUncancelable(self.io);
+        self.worker_active = active;
         self.active_turn = active;
         if (!active) self.stream_rate = .{};
         self.status_mutex.unlock(self.io);
+    }
+
+    fn shouldDeferConfigChange(self: *CliAdapter) bool {
+        self.status_mutex.lockUncancelable(self.io);
+        defer self.status_mutex.unlock(self.io);
+        return self.worker_active or self.active_turn;
     }
 
     pub fn steeringPreviewsErased(context: *anyopaque, arena: std.mem.Allocator) anyerror![]const tui.PendingPreview {
@@ -744,7 +757,7 @@ pub const CliAdapter = struct {
 
     pub fn switchModelErased(context: *anyopaque, arg: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
-        if (arg.len > 0 and turnActiveErased(context)) {
+        if (arg.len > 0 and self.shouldDeferConfigChange()) {
             const pending = try self.allocator.dupe(u8, arg);
             self.status_mutex.lockUncancelable(self.io);
             const previous = self.pending_model;
@@ -816,7 +829,7 @@ pub const CliAdapter = struct {
 
     pub fn setThinkingErased(context: *anyopaque, arg: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
-        if (arg.len > 0 and turnActiveErased(context)) {
+        if (arg.len > 0 and self.shouldDeferConfigChange()) {
             const level = zpi.model.ThinkingLevel.parse(arg) orelse return error.InvalidThinkingLevel;
             self.status_mutex.lockUncancelable(self.io);
             self.pending_thinking = level;
