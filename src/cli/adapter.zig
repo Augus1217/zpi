@@ -2249,6 +2249,7 @@ pub const CliAdapter = struct {
     pub fn newSessionErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         _ = try self.harness.?.newSession();
+        self.reportHerdrState("idle") catch {};
         self.resetHistoryPagination();
         self.resetLiveUsageAndRefresh();
         if (self.fullscreen_view) |view| {
@@ -2287,6 +2288,7 @@ pub const CliAdapter = struct {
         }
         const prev_gen = h.currentSessionGeneration();
         _ = try h.resumeSession(arg);
+        self.reportHerdrState("idle") catch {};
         self.resetHistoryPagination();
         self.status_mutex.lockUncancelable(self.io);
         self.expanded_details = h.settings.tool_outputs_expanded;
@@ -2333,7 +2335,13 @@ pub const CliAdapter = struct {
             .turn_error => |err| {
                 self.finishThinking() catch {};
                 self.finishMarkdown() catch {};
-                if (self.mode == .interactive) self.outSegment("\n", "", "") catch {};
+                self.status_mutex.lockUncancelable(self.io);
+                self.active_turn = false;
+                self.status_mutex.unlock(self.io);
+                if (self.mode == .interactive) {
+                    self.reportHerdrState("idle") catch {};
+                    self.outSegment("\n", "", "") catch {};
+                }
                 if (self.mode == .json) try self.json(.{ .type = "error", .error_code = @errorName(err) });
             },
             .compaction_empty => {

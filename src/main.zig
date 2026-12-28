@@ -879,6 +879,7 @@ test "copy text follows the active branch and preserves raw Markdown" {
 test {
     _ = args_module;
     _ = completion;
+    _ = herdr_integration;
     _ = initial_prompt;
     _ = rpc;
     _ = pi_session;
