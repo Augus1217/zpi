@@ -56,8 +56,21 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.6.4 — ~50% Smaller Binaries, Linux Headless Releases &amp; 5x Faster CI</h2>
+          <h2>v0.6.5 — Persistent Checkpoints, Context Mode 2.0, Universal <code>SKILL.md</code> &amp; Tiered Routing</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li><strong>Persistent Checkpoints &amp; Branch Rollback (<code>/rewind</code>)</strong>: session-bound <code>0600</code> sidecar checkpoint persistence across restarts &amp; <code>/resume</code>, workspace preview via <code>/rewind diff [last|&lt;N&gt;]</code>, and non-destructive <code>/rewind &lt;N&gt; --branch [--summary]</code> with pre-rewind safety snapshots.</li>
+          <li><strong>Context Mode 2.0</strong>: freestanding pure-Zig structural extractor (<code>src/core/structure_index.zig</code>) for Zig/Rust/Go/Python/JS/TS/C-like/Markdown/<code>git diff</code>/JSON/logs, structural outlines in digests, <code>camelCase</code>/<code>snake_case</code> BM25 retrieval, and <code>context_search(kind, symbol)</code> / <code>context_read(outline=true | symbol=...)</code> parity across native CLI and <code>zpi-core.wasm</code>.</li>
+          <li><strong>Universal <code>SKILL.md</code> &amp; Tiered Routing</strong>: multi-ecosystem skill discovery (<code>~/.agents</code>, <code>~/.claude</code>, <code>~/.codex</code>, <code>~/.opencode</code>, symlinked <code>npx skills add</code>, extended YAML frontmatter, opt-in <code>--trust-project-skills</code>) plus <code>routing.compaction</code> / <code>subagent</code> / <code>subagentReadOnly</code> and ordered <code>routing.fallbacks</code>.</li>
+          <li><strong>OpenAI / OpenRouter &amp; TUI Polish</strong>: <code>models.json</code> <code>extra_body</code>, sampling controls, <code>reasoning_effort_aliases</code>, OpenRouter empty-chunk SSE fix, rendered multiline slash prompts, compact queued/steer recall hint, todo drawer reset on <code>/new</code> &amp; session switch, deferred active-turn <code>/thinking</code>, Herdr wall-clock sequence anchoring, and expanded <a href="/docs/">zpiagent.com/docs</a>.</li>
+          <li>See the <a href="https://github.com/syuchua/zpi/blob/main/docs/releases/v0.6.5.md">release notes</a>.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.6.4 — ~50% Smaller Binaries, Linux Headless Releases &amp; 5x Faster CI</h2>
         </div>
         <ul>
           <li>Cut release binary sizes by 43–50% via <code>ReleaseSmall</code>, stripped unwind/error-trace tables on Unix, a single shared O(n log n) type-erased sort (<code>src/core/sort.zig</code>), and splitting giant TUI/Harness functions (<code>macos-arm64</code> 2.45 MB / 1.30 MB gz, <code>linux-x64</code> 2.75 MB / 1.29 MB gz, <code>linux-arm64</code> 2.18 MB, <code>windows-x64</code> 3.24 MB, <code>zpi-core.wasm</code> 399.7 KiB).</li>
