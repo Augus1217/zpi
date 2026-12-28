@@ -29,10 +29,21 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
   "sandboxExtraWritePaths": ["~/shared-cache"],
   "subagentIsolation": "auto",
 
-  // Plugins (managed automatically by `zpi plugin install|add|remove`)
+  // Tiered model routing & provider fallbacks
+  "routing": {
+    "compaction": "deepseek/deepseek-flash",
+    "subagent": "anthropic/claude-haiku-4-5",
+    "subagentReadOnly": "ollama/qwen3-coder:low",
+    "fallbacks": ["openrouter/anthropic/claude-sonnet-4-5"]
+  },
+
+  // Plugins & extra skill directories
   "plugins": [
     "~/.zpi/agent/plugins/lsp",
     "~/.zpi/agent/plugins/memory"
+  ],
+  "skillPaths": [
+    "~/shared-skills"
   ],
 
   // Context management
@@ -78,7 +89,19 @@ Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGE
 | `defaultTools` | `string[]` | `null` | Tool selection patterns/deltas applied before CLI `--tools` / `--exclude-tools` (e.g. `["-subagent"]` or `["read", "grep", "find"]`). |
 | `shell` | `string` | `"auto"` | Windows agent shell selection. `"auto"` prefers PowerShell 7 and then Git Bash. `"pwsh"` and `"git-bash"` require that shell. Overridden by `--shell`. Windows PowerShell 5.1 and CMD are excluded as agent shells. |
 | `plugins` | `string[]` | `[]` | Up to 8 local plugin manifest/directory paths (`~/` and paths relative to `settings.json` are supported). Managed by `zpi plugin install\|add\|remove`; skipped per run with `--no-plugins`. |
-| `hooks` | `object` | `{}` | Local shell lifecycle hooks with optional arrays `preToolUse`, `postToolUse`, and `stop` (max 16 rules per event). Each rule accepts `{ "command": "...", "matcher": "*", "timeoutMs": 10000 }` (`timeoutMs`: `100`–`60000`). |
+| `skillPaths` | `string[]` | `[]` | Up to 32 additional `SKILL.md` directories or files (`~/` and paths relative to `settings.json` are supported), loaded alongside `~/.agents/skills`, `~/.zpi/agent/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.opencode/skills`. Skipped with `--no-skills`. |
+| `hooks` | `object` | `{}` | Local shell lifecycle hooks with optional arrays `preToolUse`, `postToolUse`, and `stop` (max 16 rules per event). Each rule accepts `{ "command": "...", "matcher": "*", "timeoutMs": 10000, "validate": false }` (`timeoutMs`: `100`–`60000`). `hooks.maxStopRetries` (`0`–`3`, default `1`) bounds opt-in `stop` validation retries. |
+
+### Tiered Model Routing & Fallbacks (`routing`)
+
+Never read from untrusted project `.zpi/agent/settings.json`. Each model spec uses `"<provider>/<modelId>"` (with optional `:<thinking>` suffix):
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `routing.compaction` | `string \| null` | `null` | Model used for `/compact`, automatic context compaction, and `/tree --summary` (falls back gracefully to the primary model on error). |
+| `routing.subagent` | `string \| null` | `null` | Default model for `subagent` tasks when a task does not specify `model`. |
+| `routing.subagentReadOnly` | `string \| null` | `null` | Optional lighter/cheaper model tier specifically for `readOnly: true` subagent tasks (takes precedence over `routing.subagent`; overridden by explicit `task.model`). |
+| `routing.fallbacks` | `string[]` | `[]` | Up to 8 ordered fallback model specs tried automatically when the primary model exhausts retries on transient rate-limit / 5xx / network errors before emitting any output. |
 
 ### Security, Sandbox & Agent Limits
 

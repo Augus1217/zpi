@@ -4,19 +4,20 @@ Zpi `v0.5.0` introduces three tightly integrated primitives for keeping long cod
 
 ---
 
-## 1. Context Mode (`context_search` / `context_read`)
+## 1. Context Mode 2.0 (`context_search` / `context_read`)
 
 Large tool outputs (`bash` build/test logs, big `grep` results, long files, `web_fetch` pages, `code_exec` dumps, or MCP tool payloads) normally either flood the context window or get blindly truncated so critical middle lines are lost.
 
-With **Context Mode**, Zpi automatically indexes bulky tool outputs in a fast, session-scoped pure-Zig store with an `O(1)` line-offset table and BM25 + substring search engine:
+With **Context Mode 2.0**, Zpi automatically indexes bulky tool outputs in a fast, session-scoped pure-Zig store (shared identically with freestanding `zpi-core.wasm`) combining an `O(1)` line-offset table, a **structure-aware outline extractor**, and a **symbol-boosted BM25 search engine**:
 
-- **Compact Digest**: Instead of injecting 30–50 KiB verbatim, the model receives a ~2 KiB structured digest containing:
-  - Entry handle (`ctx_1`, `ctx_2`, …), raw byte/line/token counts
+- **Structure-Aware Compact Digest**: Instead of injecting 30–50 KiB verbatim, the model receives a ~2 KiB structured digest containing:
+  - Entry handle (`ctx_1`, `ctx_2`, …), detected content kind (`zig`, `rust`, `go`, `python`, `js/ts`, `c/c++`, `markdown`, `diff`, `json`, `log`), and raw byte/line/token counts
+  - **Structure outline**: up to 10 top functions, types, tests, Markdown headings (fence-aware), unified diff files/hunks, JSON top-level keys, or diagnostic blocks with exact line ranges (`Lstart-Lend`)
   - Up to 5 extracted diagnostic/error signal lines (`error:`, `FAIL`, `panic:`, `Traceback`, `Exception:`, etc.) with exact line numbers
   - UTF-8-safe head and tail previews
-- **On-Demand Retrieval**:
-  - `context_search(query, id?, limit?, contextLines?)` — BM25 + exact substring search (supports code identifiers, hex/error codes, and CJK) across one or all indexed outputs in the session.
-  - `context_read(id?, startLine?, limit?)` — Paginate exact numbered lines from any `ctx_N` entry, or omit `id` to list all indexed outputs.
+- **On-Demand Structural & BM25 Retrieval**:
+  - `context_search(query, id?, kind?, symbol?, limit?, contextLines?)` — Structure-aligned BM25 + `camelCase`/`snake_case` identifier splitting + symbol-name score boosting across one or all indexed outputs. Optionally filter by `kind` (`function`, `type`, `test`, `heading`, `diff`, `json`, `diagnostic`) or `symbol`.
+  - `context_read(id?, startLine?, limit?, outline?, symbol?)` — Paginate exact numbered lines, fetch a byte-capped paginated structural outline (`outline=true`, paginated with `startLine`/`limit`), jump directly to a named symbol/heading/diff file (`symbol="..."`), or omit `id` to list all indexed outputs.
 
 ### Modes & Live Controls
 
