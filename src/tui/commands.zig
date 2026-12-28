@@ -25,7 +25,7 @@ pub const plain_hotkeys_text =
     "Type /    Browse slash commands; Enter accepts suggestion, then runs it\n" ++
     "Tab       Complete command or @path (@git:diff, @git:staged)\n" ++
     "Shift+Enter / Alt+Enter  Insert newline (or trailing \\)\n" ++
-    "Alt+Up    Edit queued follow-up messages\n" ++
+    "Alt+Up/Dn Recall queued / steer messages (or click pending item)\n" ++
     "Ctrl-F    Search transcript (/search)\n" ++
     "Ctrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\n" ++
     "Esc       Cancel active turn / dismiss popup (keeps draft intact)\n" ++

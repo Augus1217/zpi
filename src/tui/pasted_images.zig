@@ -9,6 +9,7 @@ const max_queued_followups = root.max_queued_followups;
 pub const PromptInput = struct {
     text: []u8,
     is_bg_wakeup: bool = false,
+    echoed: bool = false,
 };
 
 pub const ImagePrompt = struct {

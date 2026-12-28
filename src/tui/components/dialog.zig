@@ -149,7 +149,7 @@ pub const hotkeys_lines = [_][]const u8{
     "Shift+Tab   Cycle thinking level (off -> minimal -> ... -> max)",
     "Shift+Enter Insert newline (also Alt+Enter or trailing \\)",
     "Alt+V       Attach an image from the clipboard (or Ctrl-V)",
-    "Alt+Up      Edit queued follow-up messages",
+    "Alt+Up/Dn   Recall queued / steer messages (or click pending item)",
     "Esc         Cancel active turn / dismiss popup (keeps draft intact)",
     "/model      Fuzzy model picker (/model [ref] | --list)",
     "/login      OAuth/provider login  ·  /logout  Remove  ·  /auth  Status",

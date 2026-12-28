@@ -54,6 +54,7 @@ pub fn fullscreenChromeLayout(
     rule_rows: usize,
     popup_rows: usize,
     queued_rows: usize,
+    queued_hint_rows: usize,
     input_rows: usize,
     body_rows: usize,
 } {
@@ -72,7 +73,8 @@ pub fn fullscreenChromeLayout(
     const popup_budget = extra_rows - rule_rows;
     const popup_rows = @min(popup_len, popup_budget / 2);
     const queued_rows = @min(@min(queued_len, pending_message.max_visible), popup_budget - popup_rows);
-    const available_body_rows = rows -| (header_rows + input_rows + chrome_rows + loader_rows + popup_rows + queued_rows + rule_rows + reserved_below_body);
+    const queued_hint_rows: usize = @intFromBool(queued_rows > 0 and width > 0 and popup_budget > popup_rows + queued_rows);
+    const available_body_rows = rows -| (header_rows + input_rows + chrome_rows + loader_rows + popup_rows + queued_rows + queued_hint_rows + rule_rows + reserved_below_body);
     const max_task_rows = available_body_rows -| 1;
     const task_rows = @min(requested_task_rows, max_task_rows);
     const body_rows = available_body_rows - task_rows;
@@ -86,6 +88,7 @@ pub fn fullscreenChromeLayout(
         .rule_rows = rule_rows,
         .popup_rows = popup_rows,
         .queued_rows = queued_rows,
+        .queued_hint_rows = queued_hint_rows,
         .input_rows = input_rows,
         .body_rows = body_rows,
     };
@@ -436,6 +439,11 @@ pub fn renderFullscreenConversation(
         try rows_out.append(a, preview.items);
         pending_frame.keys[index] = item.key;
     }
+    if (layout.queued_hint_rows > 0) {
+        var hint_row: std.ArrayList(u8) = .empty;
+        try pending_message.appendRecallHint(&hint_row, a, th, queued, queued_rows, width, true);
+        try rows_out.append(a, hint_row.items);
+    }
     view.popup_row = rows_out.items.len + 1;
     view.popup_rows = popup_rows;
     for (popup[0..popup_rows]) |line| try appendFullscreenRow(&rows_out, a, line, width);
@@ -692,4 +700,25 @@ test "compositeOverlayRowAlloc centers modal over dimmed ASCII and CJK backgroun
 
     const dimmed = try dimRowAlloc(a, theme.Theme.init(.none), "\x1b[31mRed line\x1b[0m", 20);
     try std.testing.expectEqualStrings("Red line", dimmed);
+}
+
+test "fullscreenChromeLayout reserves a single hint row for pending messages when budget allows" {
+    const empty = fullscreenChromeLayout(24, 80, 1, 0, 4, 0, 0, false, false, 1, 0);
+    try std.testing.expectEqual(@as(usize, 0), empty.queued_rows);
+    try std.testing.expectEqual(@as(usize, 0), empty.queued_hint_rows);
+
+    const pending = fullscreenChromeLayout(24, 80, 1, 0, 4, 0, 2, false, false, 1, 0);
+    try std.testing.expectEqual(@as(usize, 2), pending.queued_rows);
+    try std.testing.expectEqual(@as(usize, 1), pending.queued_hint_rows);
+    const total = 1 + pending.body_rows + pending.task_rows + pending.search_rows + pending.jump_latest_rows +
+        pending.chrome_rows + pending.loader_rows + pending.rule_rows + pending.popup_rows +
+        pending.queued_rows + pending.queued_hint_rows + pending.input_rows;
+    try std.testing.expect(total <= 24);
+
+    // Very short screen drops the hint row before overflowing total rows.
+    const tight = fullscreenChromeLayout(8, 80, 1, 0, 2, 0, 2, false, false, 1, 0);
+    const tight_total = 1 + tight.body_rows + tight.task_rows + tight.search_rows + tight.jump_latest_rows +
+        tight.chrome_rows + tight.loader_rows + tight.rule_rows + tight.popup_rows +
+        tight.queued_rows + tight.queued_hint_rows + tight.input_rows;
+    try std.testing.expect(tight_total <= 8);
 }

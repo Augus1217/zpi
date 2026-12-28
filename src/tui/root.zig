@@ -635,6 +635,7 @@ pub fn run(io: std.Io, options: Submit) !void {
             try collectBgNotifications(submit, io, tc.file, &bg_queue, false);
         }
         var is_bg_wakeup = false;
+        var user_message_echoed = false;
         const raw = if (followups.len > 0) blk: {
             pending_dialog = null;
             const entry = followups.get(0);
@@ -656,16 +657,10 @@ pub fn run(io: std.Io, options: Submit) !void {
                     try tc.write(safe);
                     try tc.write("\n");
                 }
+                user_message_echoed = !submit.fullscreen;
             } else if (!pasted_images.containsAttachment(next)) {
-                const echo = try components.message.formatUserEchoAlloc(submit.allocator, th, next, terminalColumns(tc.file));
-                defer submit.allocator.free(echo);
-                if (submit.conversation_view) |view| {
-                    try view.appendUserMessage(next, echo, if (th.mode == .none or terminalColumns(tc.file) < 5) 0 else 1);
-                    try view.appendText("\n");
-                } else {
-                    try tc.write(echo);
-                    try tc.write("\n");
-                }
+                try echoSubmittedUserMessage(submit.allocator, th, tc, submit.conversation_view, next);
+                user_message_echoed = true;
             }
             break :blk next;
         } else if (bg_queue.items.len > 0) blk: {
@@ -696,6 +691,7 @@ pub fn run(io: std.Io, options: Submit) !void {
                 else => return err,
             } orelse return;
             is_bg_wakeup = res.is_bg_wakeup;
+            user_message_echoed = res.echoed;
             break :blk res.text;
         };
         defer submit.allocator.free(raw);
@@ -744,16 +740,8 @@ pub fn run(io: std.Io, options: Submit) !void {
             };
             const display = try image_prompt.displayAlloc(submit.allocator);
             defer submit.allocator.free(display);
-            const cols = terminalColumns(tc.file);
-            const echo = try components.message.formatUserEchoAlloc(submit.allocator, th, display, cols);
-            defer submit.allocator.free(echo);
-            if (submit.conversation_view) |view| {
-                try view.appendUserMessage(display, echo, if (th.mode == .none or cols < 5) 0 else 1);
-                try view.appendText("\n");
-            } else {
-                try tc.write(echo);
-                try tc.write("\n");
-            }
+            try echoSubmittedUserMessage(submit.allocator, th, tc, submit.conversation_view, display);
+            user_message_echoed = true;
         }
         // Bare `!` enters a visibly distinct shell-editing state; execution is
         // only triggered after the user enters a non-empty command.
@@ -851,6 +839,10 @@ pub fn run(io: std.Io, options: Submit) !void {
                 .run_prompt => {},
             }
         }
+        if (!is_bg_wakeup and !user_message_echoed and image_prompt.text.len > 0) {
+            try echoSubmittedUserMessage(submit.allocator, th, tc, submit.conversation_view, image_prompt.text);
+            user_message_echoed = true;
+        }
         if (color and submit.set_live_writer != null) {
             try runTurnWithLiveEditor(io, input.handle, tc.file, &queue, &history, submit, submit.run, image_prompt.text, image_prompt.images(), .streaming, &followups, &bg_queue, &pasted_images, &carried_draft, use_sgr, th, tc.painter);
         } else {
@@ -858,6 +850,25 @@ pub fn run(io: std.Io, options: Submit) !void {
             defer submit.status_transport.report(io, output, .idle);
             runPrompt(submit, submit.run, image_prompt.text, image_prompt.images()) catch |err| try reportTurnError(io, submit.conversation_view, use_sgr, err, submit.hintFor(err));
         }
+    }
+}
+
+fn echoSubmittedUserMessage(
+    allocator: std.mem.Allocator,
+    th: theme.Theme,
+    tc: ScreenIo,
+    conversation_view: ?*ConversationView,
+    text: []const u8,
+) !void {
+    const cols = terminalColumns(tc.file);
+    const echo = try components.message.formatUserEchoAlloc(allocator, th, text, cols);
+    defer allocator.free(echo);
+    if (conversation_view) |view| {
+        try view.appendUserMessage(text, echo, if (th.mode == .none or cols < 5) 0 else 1);
+        try view.appendText("\n");
+    } else {
+        try tc.write(echo);
+        try tc.write("\n");
     }
 }
 
@@ -2143,7 +2154,7 @@ fn readPromptLine(
                 if (bg_queue.items.len > 0 and editor.buf.items.len == 0 and dialog == null and !popup.isOpen()) {
                     if (!submit.fullscreen) try editor.clearAll(io, output, th);
                     try writeConversationText(io, output, submit.conversation_view, "[bg task completed]\n");
-                    return .{ .text = bg_queue.orderedRemove(0), .is_bg_wakeup = true };
+                    return .{ .text = bg_queue.orderedRemove(0), .is_bg_wakeup = true, .echoed = false };
                 }
                 dirty = true;
                 continue;
@@ -2158,7 +2169,7 @@ fn readPromptLine(
                 try output.writeStreamingAll(io, "\n");
                 return null;
             }
-            return .{ .text = try editor.buf.toOwnedSlice(allocator) };
+            return .{ .text = try editor.buf.toOwnedSlice(allocator), .echoed = !submit.fullscreen };
         };
 
         if (b != 0x1b) dirty = cancelTranscriptGesture(submit.conversation_view) or dirty;
@@ -2283,7 +2294,7 @@ fn readPromptLine(
                 };
                 if (pasted_images.containsAttachment(submitted)) {
                     if (!submit.fullscreen) try editor.clearAll(io, output, th);
-                    return .{ .text = try editor.buf.toOwnedSlice(allocator) };
+                    return .{ .text = try editor.buf.toOwnedSlice(allocator), .echoed = false };
                 }
                 if ((use_sgr or submit.fullscreen) and submitted.len > 0 and submitted[0] != '/' and !isBangMode(submitted)) {
                     if (!submit.fullscreen) try editor.clearAll(io, output, th);
@@ -2296,10 +2307,10 @@ fn readPromptLine(
                         try output.writeStreamingAll(io, echo);
                         try output.writeStreamingAll(io, "\n");
                     }
-                    return .{ .text = try editor.buf.toOwnedSlice(allocator) };
+                    return .{ .text = try editor.buf.toOwnedSlice(allocator), .echoed = true };
                 }
                 // The retained renderer owns the fullscreen editor and its footer.
-                if (submit.fullscreen) return .{ .text = try editor.buf.toOwnedSlice(allocator) };
+                if (submit.fullscreen) return .{ .text = try editor.buf.toOwnedSlice(allocator), .echoed = false };
                 const had_hint = editor.completion_hint != null or popup.isOpen();
                 popup.clear();
                 editor.resetCompletionTrack();
@@ -2308,7 +2319,7 @@ fn readPromptLine(
                     try editor.renderWithOverlay(io, output, cols, use_sgr, th, &.{}, &.{}, &.{}, false, isBangMode(editor.buf.items));
                 }
                 try output.writeStreamingAll(io, "\n");
-                return .{ .text = try editor.buf.toOwnedSlice(allocator) };
+                return .{ .text = try editor.buf.toOwnedSlice(allocator), .echoed = true };
             },
             0x7f, 0x08 => {
                 editor.backspace();
@@ -4445,7 +4456,41 @@ test "detectInteractiveTtyShell identifies sudo, editors, and explicit tty prefi
     try std.testing.expectEqualStrings("git status", s4.exec_cmd);
 }
 
+test "echoSubmittedUserMessage renders multiline slash prompts into ConversationView" {
+    const a = std.testing.allocator;
+    const tc = ScreenIo{ .io = std.testing.io, .file = .stdout(), .painter = null };
+
+    for ([_]theme.Theme{ theme.Theme.init(.none), theme.Theme.init(.truecolor) }) |th| {
+        var view = ConversationView.init(a);
+        defer view.deinit();
+
+        const slash_prompt = "/skill:review\nplease inspect auth.zig";
+        try echoSubmittedUserMessage(a, th, tc, &view, slash_prompt);
+        const second_prompt = "/plan\nfollow-up notes";
+        try echoSubmittedUserMessage(a, th, tc, &view, second_prompt);
+
+        var combined: std.ArrayList(u8) = .empty;
+        defer combined.deinit(a);
+        for (view.first_id..view.end()) |id| {
+            if (view.lineAt(id)) |line| {
+                const plain = try terminal.stripAnsi(a, line);
+                defer a.free(plain);
+                try combined.appendSlice(a, plain);
+                try combined.append(a, '\n');
+            }
+        }
+        try std.testing.expect(std.mem.indexOf(u8, combined.items, "/skill:review") != null);
+        try std.testing.expect(std.mem.indexOf(u8, combined.items, "please inspect auth.zig") != null);
+        try std.testing.expect(std.mem.indexOf(u8, combined.items, "/plan") != null);
+        try std.testing.expect(std.mem.indexOf(u8, combined.items, "follow-up notes") != null);
+        const pinned = view.pinnedUserForPage().?;
+        try std.testing.expectEqualStrings("/plan", pinned.text);
+    }
+}
+
 test {
+    _ = pending_message;
+    _ = fullscreen_render;
     _ = components.command_card;
     _ = components.select_list;
     _ = components.dialog;

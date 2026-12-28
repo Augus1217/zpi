@@ -71,16 +71,8 @@ pub fn renderWithChrome(
             rows_above += 1;
         }
         if (editor_state.buf.items.len == 0) {
-            if (color) try out.appendSlice(allocator, "\x1b[2m");
-            var has_steer = false;
-            var has_queued = false;
-            for (followups) |item| switch (item.key.kind) {
-                .steer => has_steer = true,
-                .queued => has_queued = true,
-            };
-            const hint = if (has_steer and has_queued) "  Alt+Up edit queued · Alt+Down edit steer" else if (has_steer) "  Alt+Down edit steer" else "  Alt+Up edit queued";
-            _ = try terminal.appendClippedText(&out, allocator, hint, max_preview_cols);
-            if (color) try out.appendSlice(allocator, "\x1b[0m");
+            const hint_theme = if (color) th else theme.Theme.init(.none);
+            try pending_message.appendRecallHint(&out, allocator, hint_theme, followups, shown, max_preview_cols, false);
             if (!show_editor) return .{ .bytes = try out.toOwnedSlice(allocator), .cursor_row = rows_above };
             try out.appendSlice(allocator, "\r\n");
             rows_above += 1;

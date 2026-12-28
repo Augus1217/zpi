@@ -244,7 +244,7 @@ pub fn freeSkills(a: std.mem.Allocator, found: []Skill) void {
 pub fn expandCommand(a: std.mem.Allocator, io: std.Io, text: []const u8, available: []const Skill) !?[]u8 {
     if (!std.mem.startsWith(u8, text, "/skill:")) return null;
     const rest = text[7..];
-    const split = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    const split = std.mem.indexOfAny(u8, rest, " \t\r\n") orelse rest.len;
     const name = rest[0..split];
     const arguments = if (split < rest.len) std.mem.trim(u8, rest[split + 1 ..], " \t\r\n") else "";
     for (available) |skill| {
@@ -936,6 +936,10 @@ test "skills discover bounded frontmatter and format visible entries" {
     try std.testing.expect(std.mem.indexOf(u8, expanded.?, "Use the read tool.") != null);
     try std.testing.expect(std.mem.indexOf(u8, expanded.?, "---") == null);
     try std.testing.expect(std.mem.endsWith(u8, expanded.?, "extract report.pdf"));
+    const newline_expanded = try expandCommand(a, std.testing.io, "/skill:pdf-tools\nextract report.pdf", found);
+    defer a.free(newline_expanded.?);
+    try std.testing.expect(std.mem.indexOf(u8, newline_expanded.?, "Use the read tool.") != null);
+    try std.testing.expect(std.mem.endsWith(u8, newline_expanded.?, "extract report.pdf"));
     try std.testing.expect((try expandCommand(a, std.testing.io, "/skill:unknown", found)) == null);
 
     const command = "/skill:pdf-tools extract report.pdf";

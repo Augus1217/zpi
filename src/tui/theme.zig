@@ -73,6 +73,7 @@ pub const Theme = struct {
     pub const tool_output = ColorSpec{ .ansi16_fg = 32, .ansi256 = 114, .rgb = .{ .r = 152, .g = 195, .b = 121 }, .bold = true };
     pub const tool_panel = ColorSpec{ .ansi16_fg = 39, .ansi16_bg = 100, .ansi256 = 236, .rgb = .{ .r = 40, .g = 43, .b = 50 }, .background = true };
     pub const tool_hint = ColorSpec{ .ansi16_fg = 37, .ansi256 = 250, .rgb = .{ .r = 180, .g = 185, .b = 194 } };
+    pub const pending_hint = ColorSpec{ .ansi16_fg = 37, .ansi16_bg = 100, .ansi256 = 248, .rgb = .{ .r = 165, .g = 171, .b = 184 }, .bg_ansi256 = 237, .bg_rgb = .{ .r = 46, .g = 50, .b = 60 }, .dim = true };
     pub const tool_header = ColorSpec{ .ansi16_fg = 33, .ansi256 = 180, .rgb = .{ .r = 229, .g = 192, .b = 123 }, .bold = true };
     pub const warn = ColorSpec{ .ansi16_fg = 33, .ansi256 = 214, .rgb = .{ .r = 229, .g = 192, .b = 123 } };
     pub const tool_ok = ColorSpec{ .ansi16_fg = 32, .ansi256 = 114, .rgb = .{ .r = 152, .g = 195, .b = 121 } };
@@ -143,6 +144,11 @@ pub const Theme = struct {
                 } else if (std.meta.eql(spec, tool_panel)) {
                     out.ansi256 = 234;
                     out.rgb = .{ .r = 24, .g = 25, .b = 30 };
+                } else if (std.meta.eql(spec, pending_hint)) {
+                    out.ansi256 = 249;
+                    out.rgb = .{ .r = 186, .g = 176, .b = 160 };
+                    out.bg_ansi256 = 236;
+                    out.bg_rgb = .{ .r = 44, .g = 40, .b = 34 };
                 } else if (std.meta.eql(spec, border)) {
                     out.ansi256 = 239;
                     out.rgb = .{ .r = 86, .g = 82, .b = 76 };
@@ -168,6 +174,11 @@ pub const Theme = struct {
                 } else if (std.meta.eql(spec, tool_panel)) {
                     out.ansi256 = 235;
                     out.rgb = .{ .r = 39, .g = 44, .b = 54 };
+                } else if (std.meta.eql(spec, pending_hint)) {
+                    out.ansi256 = 249;
+                    out.rgb = .{ .r = 176, .g = 186, .b = 202 };
+                    out.bg_ansi256 = 237;
+                    out.bg_rgb = .{ .r = 52, .g = 60, .b = 74 };
                 } else if (std.meta.eql(spec, border)) {
                     out.ansi256 = 60;
                     out.rgb = .{ .r = 76, .g = 86, .b = 106 };
@@ -193,6 +204,11 @@ pub const Theme = struct {
                 } else if (std.meta.eql(spec, tool_panel)) {
                     out.ansi256 = 235;
                     out.rgb = .{ .r = 30, .g = 30, .b = 46 };
+                } else if (std.meta.eql(spec, pending_hint)) {
+                    out.ansi256 = 249;
+                    out.rgb = .{ .r = 166, .g = 173, .b = 200 };
+                    out.bg_ansi256 = 237;
+                    out.bg_rgb = .{ .r = 49, .g = 50, .b = 68 };
                 } else if (std.meta.eql(spec, border)) {
                     out.ansi256 = 60;
                     out.rgb = .{ .r = 88, .g = 91, .b = 112 };
@@ -292,6 +308,10 @@ pub const Theme = struct {
             if (!first) try out.append(a, ';');
             try out.print(a, "48;5;{d}", .{spec.bg_ansi256.?});
             first = false;
+        } else if (self.mode == .ansi16 and spec.ansi16_bg != 49) {
+            if (!first) try out.append(a, ';');
+            try out.print(a, "{d}", .{if (spec.ansi16_bg < 10) spec.ansi16_bg + 40 else spec.ansi16_bg});
+            first = false;
         }
         try out.append(a, 'm');
     }
@@ -350,4 +370,25 @@ test "Theme.paint emits expected SGR across color modes" {
     out.clearRetainingCapacity();
     try Theme.init(.truecolor).paint(&out, a, Theme.accent, "ok");
     try std.testing.expectEqualStrings("\x1b[38;2;103;212;242mok\x1b[0m", out.items);
+}
+
+test "Theme.pending_hint emits dim foreground and subtle background across color modes" {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+
+    try Theme.init(.none).paint(&out, a, Theme.pending_hint, "hint");
+    try std.testing.expectEqualStrings("hint", out.items);
+
+    out.clearRetainingCapacity();
+    try Theme.init(.ansi16).paint(&out, a, Theme.pending_hint, "hint");
+    try std.testing.expectEqualStrings("\x1b[2;37;100mhint\x1b[0m", out.items);
+
+    out.clearRetainingCapacity();
+    try Theme.init(.ansi256).paint(&out, a, Theme.pending_hint, "hint");
+    try std.testing.expectEqualStrings("\x1b[2;38;5;248;48;5;237mhint\x1b[0m", out.items);
+
+    out.clearRetainingCapacity();
+    try Theme.initWithPreset(.truecolor, .amber).paint(&out, a, Theme.pending_hint, "hint");
+    try std.testing.expectEqualStrings("\x1b[2;38;2;186;176;160;48;2;44;40;34mhint\x1b[0m", out.items);
 }
