@@ -2469,17 +2469,20 @@ def check_queued_followup_editing(root, environment, server):
         os.write(master, b'/thi')
         expect(b'Choose a thinking level', start)
         os.write(master, b'\tlow\r')
-        # Local status/setting slash commands execute immediately while busy instead of queuing.
-        expect(b'[thinking: low]', start)
+        # Thinking changes during an active turn defer until the next request (avoiding
+        # concurrent provider config mutation) instead of queuing as a user prompt.
+        expect(b'Thinking level scheduled', start)
         assert server.queue_requests == ['queue-slow'], server.queue_requests
         start = len(transcript)
         os.write(master, b'unsubmitted draft')
         expect(prompt_marker + b'unsubmitted draft', start)
 
-        # 4. Finish active turn: queued items drain in order and unsubmitted draft remains editable.
+        # 4. Finish active turn: deferred thinking applies, queued items drain in order,
+        # and unsubmitted draft remains editable.
         start = len(transcript)
         server.queue_stream_release.set()
         expect(b'done', start)
+        expect(b'[thinking: low]', start)
         expect(b'queued-edited complete', start)
         expect(b'queued-beta complete', start)
         expect(prompt_marker + b'unsubmitted draft', start)
