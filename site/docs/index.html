@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Documentation — Zpi Native Zig Coding Agent</title>
-  <meta name="description" content="Guide to Zpi installation, Context Mode BM25 indexing, OS-sandboxed Code Mode, prompt cache & cost analytics, settings.json, OS sandboxing, MCP, and Zig plugins." />
+  <meta name="description" content="Complete reference for Zpi: installation, provider &amp; proxy auth, interactive TUI &amp; shortcuts, persistent checkpoints &amp; branch rollback, Context Mode 2.0, Code Mode, tiered model routing, OS sandboxing, universal SKILL.md, MCP/ACP/RPC, and Zig plugins." />
   <link rel="canonical" href="https://zpiagent.com/docs/" />
   <meta property="og:site_name" content="Zpi" />
-  <meta property="og:title" content="Zpi Documentation — Context Mode, Code Mode, Sandbox & Settings" />
-  <meta property="og:description" content="Learn how to configure Zpi's Context Mode, OS-sandboxed Code Mode, prompt cache analytics, settings.json, MCP servers, and zero-Node Zig plugins." />
+  <meta property="og:title" content="Zpi Documentation — Complete Architecture, Modes &amp; Reference" />
+  <meta property="og:description" content="Learn how to install, configure, and run Zpi: persistent /rewind checkpoints, Context Mode 2.0, OS-sandboxed Code Mode, tiered routing, universal SKILL.md, MCP, Zed ACP, and zero-Node Zig plugins." />
   <meta property="og:type" content="article" />
   <meta property="og:url" content="https://zpiagent.com/docs/" />
   <meta property="og:image" content="https://zpiagent.com/og-card.png" />
@@ -49,123 +49,593 @@
   <main class="container">
     <div class="doc-hero">
       <div class="section-kicker">Zpi Documentation</div>
-      <h1>Architecture, Modes &amp; Configuration</h1>
-      <p>Everything you need to run Zpi as a fast, sandboxed daily coding agent—covering Context Mode, Code Mode, prompt cache cost tracking, <code>settings.json</code>, and pure-Zig plugins.</p>
+      <h1>Architecture, Workflows &amp; Reference</h1>
+      <p>Comprehensive guide to running Zpi as a fast, OS-sandboxed coding agent across terminals, editors, CI runners, and freestanding WebAssembly.</p>
+      <div class="doc-hero-meta">
+        <span class="doc-badge badge-new">Updated for v0.6.5</span>
+        <span class="doc-badge">Zig 0.17.0 · Native Single Binary</span>
+        <span class="doc-badge badge-safe">OS Sandbox by Default</span>
+        <span class="doc-badge badge-opt">Zero Node.js Core</span>
+      </div>
     </div>
 
+    <button class="doc-toc-toggle" id="docTocToggle" type="button" aria-expanded="false" aria-controls="docSidebar">
+      <span>Documentation Navigation</span>
+      <span data-chevron>▼</span>
+    </button>
+
     <div class="doc-grid">
-      <aside class="doc-toc">
-        <div class="doc-toc-title">On this page</div>
-        <a href="#install">Installation &amp; Setup</a>
-        <a href="#context-mode">Context Mode (BM25)</a>
-        <a href="#code-mode">Code Mode (code_exec)</a>
-        <a href="#analytics">Token &amp; Cache Analytics</a>
-        <a href="#sandbox">OS Sandbox &amp; Security</a>
-        <a href="#settings">settings.json Reference</a>
-        <a href="#plugins">Official Zig Plugins</a>
-        <a href="#pi-extensions">Pi Extensions &amp; SDK</a>
+      <aside class="doc-sidebar" id="docSidebar" aria-label="Documentation navigation">
+        <div class="doc-search-wrap">
+          <input class="doc-search-input" id="docSearch" type="search" placeholder="Filter topics..." aria-label="Filter documentation topics" autocomplete="off" />
+          <span class="doc-search-kbd">/</span>
+        </div>
+        <div class="doc-search-empty" id="docSearchEmpty">No matching documentation topics.</div>
+
+        <div class="doc-nav-group">
+          <div class="doc-nav-group-title">Getting Started</div>
+          <a class="doc-nav-link" href="#overview" data-keywords="architecture invariants zig wasm binary performance">Overview &amp; Guarantees</a>
+          <a class="doc-nav-link" href="#install" data-keywords="curl brew homebrew headless linux windows docker update">Installation &amp; Updates</a>
+          <a class="doc-nav-link" href="#auth-providers" data-keywords="login oauth api key models.json proxy relay no_proxy init sync">Providers, Auth &amp; Proxies</a>
+        </div>
+
+        <div class="doc-nav-group">
+          <div class="doc-nav-group-title">Daily Workflows</div>
+          <a class="doc-nav-link" href="#tui-workflows" data-keywords="slash commands hotkeys shortcuts steer queue recall shell bang mentions">TUI, Commands &amp; Shortcuts</a>
+          <a class="doc-nav-link" href="#checkpoints" data-keywords="rewind undo branch rollback diff sidecar snapshot tree">Checkpoints &amp; Rollback</a>
+          <a class="doc-nav-link" href="#subagents-goals" data-keywords="subagent worktree parallel background jobs goal verify loop">Subagents, Jobs &amp; /goal</a>
+        </div>
+
+        <div class="doc-nav-group">
+          <div class="doc-nav-group-title">Context &amp; Routing</div>
+          <a class="doc-nav-link" href="#context-mode" data-keywords="context mode 2.0 bm25 structure outline symbol search read wasm">Context Mode 2.0</a>
+          <a class="doc-nav-link" href="#code-mode" data-keywords="code_exec python node shell bridge compaction observation masking">Code Mode &amp; Compaction</a>
+          <a class="doc-nav-link" href="#routing-analytics" data-keywords="routing fallbacks compaction subagent cost stats prompt cache">Tiered Routing &amp; Analytics</a>
+        </div>
+
+        <div class="doc-nav-group">
+          <div class="doc-nav-group-title">Security &amp; Configuration</div>
+          <a class="doc-nav-link" href="#sandbox-security" data-keywords="sandbox seatbelt landlock bwrap secure policy audit unattended ssrf trust">OS Sandbox &amp; Security</a>
+          <a class="doc-nav-link" href="#settings-cli" data-keywords="settings.json jsonc config hooks cli flags mode rpc acp json">settings.json &amp; CLI Modes</a>
+        </div>
+
+        <div class="doc-nav-group">
+          <div class="doc-nav-group-title">Extensibility &amp; Protocols</div>
+          <a class="doc-nav-link" href="#skills-templates" data-keywords="skill.md skills frontmatter claude codex opencode agents prompt templates tools.json">Universal SKILL.md &amp; Templates</a>
+          <a class="doc-nav-link" href="#plugins-protocols" data-keywords="plugins lsp memory render browser mcp acp zed rpc sdk pi extensions wasm">Plugins, MCP, ACP &amp; SDKs</a>
+          <a class="doc-nav-link" href="#troubleshooting-roadmap" data-keywords="doctor diagnostics wsl2 roadmap 0.6.6 0.6.7 0.7.0">Diagnostics &amp; Roadmap</a>
+        </div>
       </aside>
 
       <article class="doc-article">
+        <!-- 1. OVERVIEW -->
+        <section id="overview">
+          <h2>Overview &amp; Architectural Guarantees</h2>
+          <p>Zpi is a standalone terminal coding agent written in <strong>Zig 0.17.0</strong>. Instead of wrapping an interpreter or Electron shell, Zpi compiles its interactive TUI, multi-provider wire codecs, OS sandbox enforcement, off-context BM25 + structural indexer, parallel git-worktree subagents, MCP/ACP/RPC protocols, and official plugins into compact native executables.</p>
+
+          <div class="doc-cards">
+            <div class="doc-card">
+              <h4>Zero Runtime Tax <span class="doc-badge badge-safe">Native</span></h4>
+              <p>Core CLI, fullscreen TUI, Linux headless builds (<code>1.73–2.15 MB</code>), and official plugins ship as native Zig binaries with zero Node.js or Python dependency.</p>
+            </div>
+            <div class="doc-card">
+              <h4>Explicit Trust Boundaries <span class="doc-badge">Fail-Closed</span></h4>
+              <p>Untrusted workspace files (<code>AGENTS.md</code>, project skills, project prompt templates, project MCP configs) are never trusted or executed implicitly.</p>
+            </div>
+            <div class="doc-card">
+              <h4>Bounded Resources <span class="doc-badge">Predictable</span></h4>
+              <p>Checkpoints, Context Mode indexes, tool outputs, approval registries, and background tasks enforce strict memory and disk caps (~87 MiB total across 32 sessions).</p>
+            </div>
+            <div class="doc-card">
+              <h4>Freestanding WASM Parity <span class="doc-badge badge-opt">0 Imports</span></h4>
+              <p>Core context budgeting, compaction, provider wire codecs, and Context Mode 2.0 compile to a <code>wasm32-freestanding</code> module (<code>zpi-core.wasm</code>) with zero host imports.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. INSTALLATION -->
         <section id="install">
-          <h2>Installation &amp; First Run</h2>
-          <p>Zpi provides a SHA-256 verified native executable for macOS (arm64/x64), Linux (x64/arm64, glibc &amp; musl), and a Windows x64 preview with zero Node.js runtime dependencies. Code Mode and optional extensions have their own runtime requirements.</p>
-<pre><code># Shell installer (auto-detects OS/arch &amp; verifies SHA-256)
+          <h2>Installation &amp; Updating</h2>
+          <p>Official release archives are SHA-256 verified for macOS (arm64/x64), Linux (x64/arm64, glibc &amp; musl, full and headless no-TUI), and Windows x64 Preview.</p>
+
+          <div class="doc-tabs" data-doc-tabs>
+            <div class="doc-tab-list" role="tablist">
+              <button class="doc-tab-btn active" data-tab="shell" role="tab" aria-selected="true" type="button">Shell (macOS / Linux)</button>
+              <button class="doc-tab-btn" data-tab="headless" role="tab" aria-selected="false" type="button">Linux Headless</button>
+              <button class="doc-tab-btn" data-tab="brew" role="tab" aria-selected="false" type="button">Homebrew</button>
+              <button class="doc-tab-btn" data-tab="windows" role="tab" aria-selected="false" type="button">Windows (Preview)</button>
+              <button class="doc-tab-btn" data-tab="docker" role="tab" aria-selected="false" type="button">Docker</button>
+            </div>
+            <div class="doc-tab-panel active" data-panel="shell">
+<pre><code># Auto-detects OS/arch, verifies SHA-256, and installs into ~/.local/bin/zpi
 curl -fsSL https://zpiagent.com/install.sh | sh
 
-# Smaller no-TUI headless build on Linux (1.73–2.15 MB binary, servers / CI / containers)
-curl -fsSL https://zpiagent.com/install.sh | ZPI_HEADLESS=1 sh
-
-# Homebrew (macOS &amp; Linux)
-brew install syuchua/tap/zpi
-
-# Interactive setup wizard + environment diagnostics
+# First-time setup wizard + environment diagnostics
 zpi init
 zpi doctor &amp;&amp; zpi</code></pre>
-          <p>The Windows x64 preview includes a PowerShell installer. Use PowerShell 7 or Git Bash for agent shell commands.</p>
+            </div>
+            <div class="doc-tab-panel" data-panel="headless">
+<pre><code># Smaller no-TUI Linux binary (1.73–2.15 MB, ~1.01 MB download) for servers, CI &amp; containers
+curl -fsSL https://zpiagent.com/install.sh | ZPI_HEADLESS=1 sh
+# Or pass --headless when running install.sh directly:
+sh install.sh --headless</code></pre>
+            </div>
+            <div class="doc-tab-panel" data-panel="brew">
+<pre><code>brew install syuchua/tap/zpi
+zpi doctor &amp;&amp; zpi</code></pre>
+            </div>
+            <div class="doc-tab-panel" data-panel="windows">
 <pre><code>irm https://zpiagent.com/install.ps1 | iex
 zpi doctor
 zpi --shell pwsh</code></pre>
-          <p>Windows currently runs without OS sandbox confinement and warns in compatibility mode. Required sandbox configurations fail closed. Interactive terminal and clean-profile installation/update checks remain pending. Read the <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/windows-and-web.md">Windows support limits</a> before use.</p>
+            </div>
+            <div class="doc-tab-panel" data-panel="docker">
+<pre><code>docker run --rm -it \
+  -e ANTHROPIC_API_KEY \
+  -v "$PWD:/workspace" \
+  ghcr.io/syuchua/zpi:latest</code></pre>
+            </div>
+          </div>
+
+          <h3>Atomic Self-Updates</h3>
+<pre><code># Update main binary (preserves headless vs full variant, verifies SHA-256, atomic symlink swap)
+zpi update
+
+# Update Zpi and all managed official plugins together
+zpi update --plugins
+
+# Update only installed managed plugins
+zpi update --only-plugins</code></pre>
+
+          <div class="doc-callout callout-warn">
+            <div class="doc-callout-title">Windows x64 Preview Limits</div>
+            <p>Windows requires PowerShell 7 (<code>pwsh</code>) or Git Bash for agent shell commands (PowerShell 5.1 and <code>cmd.exe</code> are excluded). Windows currently runs without OS sandbox confinement and warns in compatibility mode; required or explicit sandbox configurations fail closed. See <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/windows-and-web.md" target="_blank" rel="noopener">docs/spec/windows-and-web.md</a>.</p>
+          </div>
         </section>
 
-        <section id="context-mode">
-          <h2>Context Mode (Off-Context BM25 Indexing)</h2>
-          <p>Bulky tool outputs (test suites, compiler logs, wide <code>grep</code> hits, web fetches, or MCP responses) normally flood the context window or get blindly truncated. Zpi's built-in <strong>Context Mode</strong> indexes large outputs in a pure-Zig session store with an <code>O(1)</code> line-offset index and BM25 + substring search engine.</p>
+        <!-- 3. PROVIDERS & AUTH -->
+        <section id="auth-providers">
+          <h2>Providers, Authentication &amp; Custom Proxies</h2>
+          <p>Zpi speaks native wire protocols for <strong>Anthropic</strong> (Messages + prompt caching + extended thinking), <strong>OpenAI</strong> (Responses &amp; Chat Completions), <strong>Google Gemini</strong> (SSE + thinking), <strong>DeepSeek</strong>, <strong>OpenRouter</strong>, <strong>Ollama</strong>, and any OpenAI- or Anthropic-compatible relay endpoint. All credential files are written atomically with owner-only <code>0600</code> permissions under <code>~/.zpi/agent/</code> (or <code>$PI_CODING_AGENT_DIR</code>).</p>
+
+          <div class="doc-tabs" data-doc-tabs>
+            <div class="doc-tab-list" role="tablist">
+              <button class="doc-tab-btn active" data-tab="oauth" role="tab" aria-selected="true" type="button">Interactive &amp; OAuth</button>
+              <button class="doc-tab-btn" data-tab="apikey" role="tab" aria-selected="false" type="button">API Key / Env Ref</button>
+              <button class="doc-tab-btn" data-tab="relay" role="tab" aria-selected="false" type="button">Custom Relay (models.json)</button>
+            </div>
+            <div class="doc-tab-panel active" data-panel="oauth">
+<pre><code># Guided onboarding (select provider, OAuth/API key, default model, sandbox check)
+zpi init
+
+# OAuth / subscription login (or use /login inside the TUI)
+zpi auth login openai-codex
+zpi auth status
+
+# Refresh the built-in model catalog from upstream metadata
+zpi models sync</code></pre>
+            </div>
+            <div class="doc-tab-panel" data-panel="apikey">
+<pre><code># Store an environment variable reference (never persists plaintext secrets)
+zpi auth set anthropic --api-key-env ANTHROPIC_API_KEY
+zpi auth set openai --api-key-env OPENAI_API_KEY
+
+# Or pipe a key via stdin (avoids shell history exposure)
+printf '%s' "$MY_KEY" | zpi auth set openrouter --stdin</code></pre>
+            </div>
+            <div class="doc-tab-panel" data-panel="relay">
+              <p>If you use an API relay/proxy (or already maintain a pi <code>~/.pi/agent/models.json</code>), copy it into <code>~/.zpi/agent/models.json</code> and create a minimal <code>~/.zpi/agent/settings.json</code> to skip the onboarding wizard:</p>
+<pre><code># ~/.zpi/agent/models.json
+{
+  "providers": {
+    "my-relay": {
+      "baseUrl": "https://relay.example.com/v1",
+      "api": "openai-completions",
+      "apiKey": "RELAY_API_KEY",
+      "models": [
+        { "id": "claude-sonnet-4-6", "contextWindow": 200000, "maxTokens": 16384 }
+      ]
+    }
+  }
+}
+
+# ~/.zpi/agent/settings.json
+{
+  "defaultProvider": "my-relay",
+  "defaultModel": "claude-sonnet-4-6"
+}</code></pre>
+            </div>
+          </div>
+
+          <div class="doc-callout callout-tip">
+            <div class="doc-callout-title">Tip · Filtered /model Picker &amp; Proxy Support</div>
+            <p>By default, <code>/model</code> filters the picker to models with configured credentials or defined in <code>models.json</code>; pass <code>/model --all</code> to inspect every built-in model. HTTP/HTTPS proxies honor standard <code>HTTPS_PROXY</code> / <code>NO_PROXY</code> (including wildcards, CIDRs, and <code>&lt;local&gt;</code>), and <code>--no-proxy</code> connects directly.</p>
+          </div>
+        </section>
+
+        <!-- 4. TUI WORKFLOWS -->
+        <section id="tui-workflows">
+          <h2>Interactive TUI, Slash Commands &amp; Shortcuts</h2>
+          <p>Zpi launches a retained-diff fullscreen TUI (<code>--tui-mode fullscreen</code>, or <code>--tui-mode inline</code> for scrollback-native output) with Markdown syntax highlighting, CJK-aware tables, inline diffs, mouse selection, OSC 52 clipboard fallback, and live mid-turn steering.</p>
+
+          <h3 id="tui-slash-commands">Slash Command Reference</h3>
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Command</th><th>Arguments</th><th>Purpose</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>/model</code></td><td><code>[provider/id] | --list | --all</code></td><td>Open fuzzy model picker or switch model mid-session</td></tr>
+                <tr><td><code>/thinking</code></td><td><code>[off|minimal|low|medium|high|xhigh|max]</code></td><td>Set reasoning effort (also cycle with <span class="doc-kbd">Shift+Tab</span>)</td></tr>
+                <tr><td><code>/theme</code></td><td><code>[amber|default|nord|catppuccin] [--save]</code></td><td>Switch TUI palette live and optionally persist to <code>settings.json</code></td></tr>
+                <tr><td><code>/plan</code></td><td><code>[on|off|toggle|status]</code></td><td>Toggle read-only Plan Mode for design review before edits</td></tr>
+                <tr><td><code>/rewind</code></td><td><code>[list|diff|last|N] [--branch [--summary]]</code></td><td>Preview diffs, undo file edits, or branch-rollback checkpoints</td></tr>
+                <tr><td><code>/tree</code></td><td><code>[entry-id | --summary id]</code></td><td>Interactive session branch picker (<code>/</code> filter, <code>p</code> prefill, <code>s</code> summarize)</td></tr>
+                <tr><td><code>/context</code></td><td><code>[mode &lt;auto|on|off&gt; | list | clear]</code></td><td>Inspect context budget, observation masking, and Context Mode 2.0 store</td></tr>
+                <tr><td><code>/compact</code></td><td><code>[focus instructions]</code></td><td>Summarize older history via <code>routing.compaction</code> (or primary model)</td></tr>
+                <tr><td><code>/cost</code> / <code>/stats</code></td><td>—</td><td>Token usage, prompt cache hit rate &amp; USD savings, Context Mode savings</td></tr>
+                <tr><td><code>/goal</code></td><td><code>[--max-iterations N] [--verify CMD] &lt;obj&gt; | status</code></td><td>Run autonomous goal verification loop until <code>&lt;goal-complete/&gt;</code></td></tr>
+                <tr><td><code>/skills</code> / <code>/plugins</code> / <code>/mcp</code></td><td><code>[/mcp ping]</code></td><td>Inspect discovered <code>SKILL.md</code> roots, native plugins/hooks, and MCP servers</td></tr>
+                <tr><td><code>/sandbox</code> / <code>/security</code></td><td><code>[off|on|mode|allow|remove] [--save]</code></td><td>Inspect confinement, grant extra read/write paths, or open security menu</td></tr>
+                <tr><td><code>/settings</code></td><td><code>[general|auth|plugins|security]</code></td><td>Live drawer for active config, routing tiers, auth, plugins, and sandbox</td></tr>
+                <tr><td><code>/diff</code> / <code>/history</code> / <code>/export</code></td><td><code>[--staged|--stat]</code> / <code>[N|full|compact]</code> / <code>[path.md]</code></td><td>Inspect git diff, browse full uncompacted history, or export Markdown</td></tr>
+                <tr><td><code>/resume</code> / <code>/new</code> / <code>/rename</code></td><td><code>[query|id]</code> / <code>&lt;title&gt;</code></td><td>Switch sessions, start fresh, or name the current session</td></tr>
+                <tr><td><code>/jobs</code> / <code>/todo</code> / <code>/search</code> / <code>/copy</code></td><td><code>[run|logs|kill|clear]</code></td><td>Manage background shell jobs, session tasks, transcript search, or copy reply</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="tui-shortcuts">Keyboard, Mouse &amp; Inline Prefixes</h3>
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Input / Shortcut</th><th>Behavior</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><span class="doc-kbd">Enter</span></td><td>Submit prompt when idle; queue follow-up message while a turn is active</td></tr>
+                <tr><td><span class="doc-kbd">Shift+Enter</span> / <span class="doc-kbd">Alt+Enter</span> / <code>\</code></td><td>Insert a newline in multi-line prompts (supports Kitty CSI-u &amp; xterm enhanced keys)</td></tr>
+                <tr><td><span class="doc-kbd">Ctrl+S</span></td><td>Steer the active turn mid-execution without losing current tool progress</td></tr>
+                <tr><td><span class="doc-kbd">Alt+Up</span> / <span class="doc-kbd">Alt+Down</span> / Click</td><td>Recall queued or steered pending messages back into the editor (or click any pending row)</td></tr>
+                <tr><td><span class="doc-kbd">Ctrl+O</span></td><td>Toggle compact vs expanded tool outputs and reasoning blocks</td></tr>
+                <tr><td><span class="doc-kbd">Ctrl+V</span> / <span class="doc-kbd">Alt+V</span></td><td>Attach an image directly from the clipboard (<code>Alt+V</code> on Windows Terminal)</td></tr>
+                <tr><td><span class="doc-kbd">Ctrl+B</span></td><td>Detach a running foreground <code>bash</code> command into a background job (on empty prompt)</td></tr>
+                <tr><td><span class="doc-kbd">Ctrl+F</span> / <span class="doc-kbd">Ctrl+P</span> / <span class="doc-kbd">Ctrl+N</span></td><td>Search fullscreen transcript / jump between previous and next user messages</td></tr>
+                <tr><td><span class="doc-kbd">Esc</span></td><td>Dismiss popup or cancel active turn while keeping your editor draft intact</td></tr>
+                <tr><td><code>!cmd</code> / <code>!!cmd</code></td><td>Run local shell command (<code>!</code> adds output to context; <code>!!</code> excludes; <code>!sudo</code> / <code>!tty</code> runs on host TTY)</td></tr>
+                <tr><td><code>@path</code> / <code>@git:diff</code> / <code>@git:staged</code></td><td>Fuzzy-complete and attach workspace files or live git diffs inline</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 5. CHECKPOINTS & ROLLBACK -->
+        <section id="checkpoints">
+          <h2>Persistent Checkpoints &amp; Branch Rollback <span class="doc-badge badge-new">v0.6.5</span></h2>
+          <p>Whenever a turn mutates workspace files via <code>write</code> or <code>edit</code>, Zpi captures a bounded pre-edit snapshot and persists it atomically to a session-bound <code>0600</code> sidecar (<code>&lt;session&gt;.checkpoints.json</code>). Checkpoints survive process restarts and <code>/resume</code>, validated against the session's canonical workspace root, path, inode, and active branch leaf.</p>
+
+<pre><code># List available checkpoints with file counts and branch tags
+/rewind list
+
+# Preview exact unified deltas between a checkpoint and current disk state
+/rewind diff
+/rewind diff 3
+
+# Restore workspace files to checkpoint #3 (keeps current conversation)
+/rewind 3
+
+# Non-destructive branch rollback: creates a [safety] snapshot of current disk,
+# restores files to checkpoint #3, and branches the conversation tree at that turn
+/rewind 3 --branch
+/rewind 3 --branch --summary</code></pre>
+
           <ul>
-            <li><strong>Compact Signal-Preserving Digest</strong>: Replaces outputs above the threshold (<code>16 KiB</code> in <code>auto</code>, <code>4 KiB</code> in <code>on</code>) with a ~2 KiB digest containing extracted error/signal lines with exact line numbers, UTF-8-safe head/tail previews, and a <code>ctx_N</code> handle.</li>
-            <li><strong>On-Demand Retrieval</strong>: The model calls <code>context_search(query, id?)</code> for BM25/CJK/hex snippet search or <code>context_read(id?, startLine?, limit?)</code> for exact line pagination.</li>
-            <li><strong>Live TUI Controls</strong>: Run <code>/context</code>, <code>/context mode &lt;auto|on|off&gt;</code>, <code>/context list</code>, or <code>/context clear</code> anytime.</li>
+            <li><strong>Safety-First Rollback</strong>: Before touching disk, Zpi runs a persistence preflight and records a <code>[safety]</code> checkpoint of your current workspace state—enabling bidirectional undo/redo across branches. If branch commit fails after restoring files, Zpi automatically compensates using the safety snapshot.</li>
+            <li><strong>Canonical Path Hardening</strong>: Paths are resolved against the tool's workspace root and verified via OS file handles (<code>F_GETPATH</code> on macOS, <code>/proc/self/fd</code> on Linux, <code>GetFinalPathNameByHandle</code> + per-directory case sensitivity on Windows) to reject symlink escapes and preserve case-sensitive directory accuracy.</li>
           </ul>
         </section>
 
+        <!-- 6. SUBAGENTS, JOBS & GOAL -->
+        <section id="subagents-goals">
+          <h2>Parallel Subagents, Background Jobs &amp; <code>/goal</code> Loops</h2>
+          <p>Zpi includes built-in multi-agent delegation, detached background execution, and verified autonomous iteration—all governed by the same OS sandbox and cost tracker.</p>
+          <ul>
+            <li><strong>Parallel Worktree Subagents (<code>subagent</code>)</strong>: Enabled by default with <code>subagentIsolation: "auto"</code>. Single tasks share the parent workspace; concurrent multi-task batches (up to 8 parallel workers) automatically spawn detached git worktrees with read-only parent <code>.git</code> metadata, returning bounded <code>changedFiles</code> and unified diffs before cleanup. Use <code>readOnly: true</code> for safe exploration/audits (automatically routed to <code>routing.subagentReadOnly</code> when configured).</li>
+            <li><strong>Background Jobs (<code>bg_run</code> &amp; <code>/jobs</code>)</strong>: Run long-lived builds, dev servers, or watchers in the background—or press <span class="doc-kbd">Ctrl+B</span> to detach an active foreground <code>bash</code> command—and inspect logs or stop jobs via <code>/jobs [run|logs|kill|clear]</code>.</li>
+            <li><strong>Autonomous Verification Loop (<code>/goal</code>)</strong>: Iterate automatically until the model emits <code>&lt;goal-complete/&gt;</code> and an optional verification command exits 0:</li>
+          </ul>
+<pre><code>/goal --max-iterations 6 --verify "zig build test" Fix UTF-8 truncation in diff_view.zig
+/goal status</code></pre>
+        </section>
+
+        <!-- 7. CONTEXT MODE 2.0 -->
+        <section id="context-mode">
+          <h2>Context Mode 2.0 (Structure-Aware Indexing) <span class="doc-badge badge-new">v0.6.5</span></h2>
+          <p>Bulky tool outputs (test suites, compiler logs, wide <code>grep</code> hits, large source files, web fetches, or MCP payloads) normally flood the context window or lose critical middle lines when truncated. <strong>Context Mode 2.0</strong> indexes large outputs in a pure-Zig session store combining an <code>O(1)</code> line-offset index, a freestanding structural outline extractor, and a symbol-boosted BM25 search engine—shared identically between the native CLI and <code>zpi-core.wasm</code>.</p>
+
+          <h3>What Gets Extracted</h3>
+          <ul>
+            <li><strong>Supported Formats</strong>: Zig, Rust, Go, Python, JavaScript/TypeScript, C/C++, Markdown (H1–H6, delimiter- and length-aware fenced code blocks), unified <code>git diff</code> files/hunks, JSON top-level keys (pretty-printed and minified, with overlapping 4 KiB fallback windows beyond 512 keys), and diagnostic/error logs.</li>
+            <li><strong>Compact ~2 KiB Digest</strong>: Replaces bulky outputs with a <code>ctx_N</code> handle, detected content kind, byte/line/token totals, top structural outline entries (<code>fn</code>/<code>type</code>/<code>test</code>/<code>heading</code>/<code>diff</code> with exact <code>Lstart-Lend</code> ranges), up to 5 high-signal error lines, and UTF-8-safe head/tail previews.</li>
+            <li><strong>Identifier-Aware BM25</strong>: Splits <code>camelCase</code> and <code>snake_case</code> identifiers, boosts exact symbol names, clusters overlapping nested matches cleanly, and centers snippets around hit offsets.</li>
+          </ul>
+
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Mode</th><th>Threshold</th><th>Behavior</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>auto</code> <span class="doc-badge badge-safe">Default</span></td><td>16 KiB (~4.5k tok)</td><td>Keeps small/medium outputs verbatim; indexes bulky outputs automatically</td></tr>
+                <tr><td><code>on</code></td><td>4 KiB (~1.1k tok)</td><td>Aggressively indexes medium and large tool outputs for maximum token savings</td></tr>
+                <tr><td><code>off</code></td><td>—</td><td>Disables Context Mode indexing</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>On-Demand Retrieval Tools</h3>
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Tool</th><th>Parameters</th><th>Description</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>context_search</code></td><td><code>query, id?, kind?, symbol?, limit?, contextLines?</code></td><td>Structure-aligned BM25 + substring search across one or all <code>ctx_N</code> entries. Filter by <code>kind</code> (<code>function</code>, <code>type</code>, <code>test</code>, <code>heading</code>, <code>diff</code>, <code>json</code>, <code>diagnostic</code>) or <code>symbol</code>.</td></tr>
+                <tr><td><code>context_read</code></td><td><code>id?, startLine?, limit?, outline?, symbol?</code></td><td>Read exact numbered line ranges, paginate structural outlines (<code>outline=true</code>), jump directly to a symbol/heading/diff file (<code>symbol="..."</code>), or omit <code>id</code> to list all indexed entries.</td></tr>
+              </tbody>
+            </table>
+          </div>
+<pre><code># Live TUI controls
+/context
+/context mode on
+/context list
+/context clear</code></pre>
+        </section>
+
+        <!-- 8. CODE MODE & COMPACTION -->
         <section id="code-mode">
-          <h2>Code Mode (OS-Sandboxed <code>code_exec</code>)</h2>
-          <p><strong>Code Mode</strong> lets the agent execute Python 3, JavaScript (Node), or POSIX shell scripts directly inside Zpi's Seatbelt / Landlock / <code>bwrap</code> sandbox to batch, filter, and aggregate data in one turn—returning only the compact final summary to the LLM context.</p>
+          <h2>Code Mode (<code>code_exec</code>), Compaction &amp; Observation Masking</h2>
+          <p><strong>Code Mode</strong> lets the agent execute short Python 3, JavaScript (Node.js), or POSIX shell scripts directly inside Zpi's active OS sandbox to filter, join, and aggregate multiple tool results in a single turn—returning only the compact final summary to the LLM.</p>
+
 <pre><code>import zpi
 
-# Call read-only, Context Mode, and authorized MCP tools programmatically
+# Bridge read-only, Context Mode, and authorized MCP tools in one sandboxed turn
 hits = zpi.call("grep", pattern="TODO", path="src")
-diag = zpi.call("context_search", id="ctx_1", query="timeout")
+diag = zpi.call("context_search", id="ctx_1", kind="diagnostic", query="timeout")
 print(f"TODOs={len(hits.splitlines())}, diag_found={bool(diag)}")</code></pre>
-          <p>The <code>zpi</code> bridge operates over a per-run 64-bit random-nonce stdio framing protocol—requiring <strong>zero sockets or open ports</strong>—so it works seamlessly even when <code>sandboxNetwork: "off"</code>. Every bridged tool call passes through schema validation, security policy checks, shell hooks, and audit logging.</p>
-        </section>
 
-        <section id="analytics">
-          <h2>Token, Prompt Cache &amp; Cost Analytics</h2>
-          <p>Run <code>/cost</code> or <code>/stats</code> (and watch the live TUI footer) for real-time efficiency metrics:</p>
           <ul>
-            <li><strong>Provider-Accurate Costing</strong>: Separates Anthropic's additive cache billing from OpenAI/Gemini inclusive <code>input_tokens</code> so cached reads are never double-counted.</li>
-            <li><strong>Cache Hit Rate &amp; Savings</strong>: Displays session prompt cache hit percentage alongside gross and net USD saved.</li>
-            <li><strong>Context Mode &amp; Tool Breakdown</strong>: Shows indexed outputs, estimated tokens and dollars saved by Context Mode, and the top tool consumers in active context.</li>
+            <li><strong>Zero-Socket Nonce Bridge</strong>: Uses a per-run 64-bit random-nonce stdio framing protocol—requiring zero listening TCP ports or Unix sockets—so it works seamlessly even when <code>sandboxNetwork: "off"</code>.</li>
+            <li><strong>Strict Bridge Allowlist</strong>: Scripts may only call read-only built-ins (<code>read</code>, <code>grep</code>, <code>find</code>, <code>ls</code>, <code>context_search</code>, <code>context_read</code>, <code>get_content</code>) and authorized MCP tools (capped at 64 calls per execution). Recursive <code>code_exec</code>, <code>bash</code>, <code>write</code>, <code>edit</code>, and <code>subagent</code> are blocked on the bridge.</li>
+            <li><strong>Layered Context Hygiene</strong>: Before triggering LLM compaction, <strong>Observation Masking</strong> folds older bulky <code>tool_result</code> bodies (preserving the latest <code>keepRecentToolResults</code> = 6 and <code>keepRecentImages</code> = 3) in outbound requests while leaving persisted JSONL transcripts untouched.</li>
           </ul>
         </section>
 
-        <section id="sandbox">
-          <h2>OS Sandbox &amp; External Path Grants</h2>
-          <p>By default, Zpi confines shell and script execution to <code>workspace-write</code> (plus <code>/tmp</code>) using macOS Seatbelt or Linux Landlock/<code>bwrap</code>. When a file tool accesses a directory outside the workspace in interactive TUI mode, Zpi prompts with a framed approval modal offering a one-time grant or persistent save to <code>sandboxExtraReadPaths</code> / <code>sandboxExtraWritePaths</code> in <code>settings.json</code>.</p>
-          <p>Manage paths live with <code>/sandbox</code>, <code>/sandbox allow &lt;read|write&gt; &lt;path&gt; [--save]</code>, and <code>/sandbox remove &lt;path&gt; [--save]</code>. Use <code>--security secure</code> for strict read/network/env confinement with <code>[y/s/a/N]</code> approval rules.</p>
-        </section>
+        <!-- 9. ROUTING & ANALYTICS -->
+        <section id="routing-analytics">
+          <h2>Tiered Model Routing, Fallbacks &amp; Cost Analytics <span class="doc-badge badge-new">v0.6.5</span></h2>
+          <p>Assign faster or cheaper models to background tasks (compaction, branch summaries, read-only subagents) and define an ordered provider fallback chain for transient outages—all configured under <code>routing</code> in <code>~/.zpi/agent/settings.json</code>.</p>
 
-        <section id="settings">
-          <h2><code>settings.json</code> Quick Reference</h2>
 <pre><code>{
   "defaultProvider": "anthropic",
   "defaultModel": "claude-sonnet-4-6",
+  "routing": {
+    "compaction": "deepseek/deepseek-flash",
+    "subagent": "anthropic/claude-haiku-4-5",
+    "subagentReadOnly": "ollama/qwen3-coder:low",
+    "fallbacks": [
+      "openrouter/anthropic/claude-sonnet-4-6",
+      "openai/gpt-5:medium"
+    ]
+  }
+}</code></pre>
+
+          <ul>
+            <li><strong>Automatic Degradation</strong>: <code>routing.compaction</code> powers <code>/compact</code>, auto-compaction, and <code>/tree --summary</code>, falling back cleanly to the primary model on error. <code>routing.subagentReadOnly</code> overrides <code>routing.subagent</code> for <code>readOnly: true</code> tasks (explicit per-task <code>model</code> always wins).</li>
+            <li><strong>Zero-Partial-Output Fallbacks</strong>: <code>routing.fallbacks</code> (up to 8 specs) triggers only after retry exhaustion on transient 429/5xx/network errors when no partial output has been emitted yet. Inspect active tiers live in <code>/settings</code>.</li>
+            <li><strong>Provider-Accurate Cost &amp; Cache Analytics (<code>/cost</code> · <code>/stats</code>)</strong>: Separates Anthropic's additive cache billing from OpenAI/Gemini inclusive <code>input_tokens</code> so cached reads are never double-counted, tracks per-request model pricing across <code>/model</code> switches, isolates background subagent usage per session generation, and reports gross/net cache USD savings alongside Context Mode savings.</li>
+          </ul>
+        </section>
+
+        <!-- 10. SANDBOX & SECURITY -->
+        <section id="sandbox-security">
+          <h2>OS Sandbox, Security Policy &amp; Trust Boundaries</h2>
+          <p>By default, Zpi runs in <code>compatibility</code> mode with <strong>implicit OS write confinement</strong> (<code>workspace-write</code> + <code>/tmp</code>) using macOS Seatbelt or Linux Landlock + seccomp-bpf / <code>bwrap</code>, keeping <code>$HOME</code> (<code>~/.ssh</code>, <code>~/.aws</code>, other repos) and system directories write-protected.</p>
+
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Control</th><th>Default (<code>compatibility</code>)</th><th>Strict (<code>--security secure</code> / explicit <code>--sandbox</code>)</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Workspace writes</td><td>Allowed (<code>workspace-write</code>)</td><td>Allowed (<code>workspace-write</code>) / Denied (<code>read-only</code>)</td></tr>
+                <tr><td><code>/tmp</code> &amp; <code>$TMPDIR</code></td><td>Allowed</td><td>Denied on host (isolated inside workspace)</td></tr>
+                <tr><td><code>$HOME</code> &amp; system writes</td><td>Denied</td><td>Denied</td></tr>
+                <tr><td>External paths</td><td>Interactive modal grant or <code>sandboxExtra*Paths</code></td><td>Explicit <code>sandboxExtraWritePaths</code> + capability rules</td></tr>
+                <tr><td>Child network</td><td>On (unless <code>sandboxNetwork: "off"</code>)</td><td>Off by default (opt-in <code>--sandbox-network on</code>)</td></tr>
+                <tr><td>Child environment</td><td>Inherited</td><td>Strict minimal allowlist (credentials stripped)</td></tr>
+                <tr><td>Missing OS backend</td><td>Warns visibly &amp; degrades (fail-closed with <code>--require-sandbox</code>)</td><td>Fails closed (<code>SandboxUnavailable</code>)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Strict Secure &amp; Unattended Mode</h3>
+<pre><code># Interactive secure mode with [y/s/a/N] capability approvals &amp; JSONL audit log
+mkdir -p -m 700 "$HOME/.zpi/audit"
+zpi --security secure \
+  --audit-log "$HOME/.zpi/audit/session.jsonl" \
+  --security-policy "$HOME/.zpi/policy.json"
+
+# Unattended fail-stop CI/automation mode (headless, strict sandbox, zero prompts)
+zpi --unattended \
+  --security secure \
+  --security-policy "$HOME/.zpi/policy.json" \
+  --audit-log "$HOME/.zpi/audit/ci.jsonl" \
+  --subagent-isolation worktree \
+  -p "Audit workspace tests and summarize failures"</code></pre>
+
+          <div class="doc-callout callout-security">
+            <div class="doc-callout-title">Security · Explicit Project Resource Opt-Ins</div>
+            <p>Project-level resources are treated as untrusted data unless explicitly opted in: <code>--trust-project</code> (<code>AGENTS.md</code> / <code>CLAUDE.md</code>), <code>--trust-project-skills</code> (project <code>SKILL.md</code> &amp; declarative <code>tools.json</code>), <code>--trust-project-prompts</code>, and <code>--trust-project-mcp</code>. Built-in <code>web_search</code>, <code>web_fetch</code>, and remote MCP OAuth/HTTP endpoints enforce fail-closed SSRF blocking against loopback and private/link-local ranges.</p>
+          </div>
+        </section>
+
+        <!-- 11. SETTINGS & CLI -->
+        <section id="settings-cli">
+          <h2><code>settings.json</code> &amp; CLI Execution Modes</h2>
+          <p>User settings live at <code>~/.zpi/agent/settings.json</code> (bounded JSONC supporting <code>//</code>, <code>/* ... */</code>, and trailing commas; max 4 MiB; fail-closed validation). Explicit CLI flags always override settings.</p>
+
+<pre><code>{
+  "defaultProvider": "anthropic",
+  "defaultModel": "claude-sonnet-4-6",
+  "defaultThinkingLevel": "medium",
   "theme": "amber",
+  "routing": {
+    "compaction": "deepseek/deepseek-flash",
+    "subagentReadOnly": "anthropic/claude-haiku-4-5",
+    "fallbacks": ["openrouter/anthropic/claude-sonnet-4-6"]
+  },
   "contextMode": { "mode": "auto", "thresholdBytes": 16384 },
-  "compaction": { "enabled": true, "reserveTokens": 16384 },
+  "compaction": { "enabled": true, "reserveTokens": 16384, "keepRecentTokens": 20000 },
+  "observationMasking": { "enabled": true, "keepRecentToolResults": 6, "keepRecentImages": 3 },
   "subagentIsolation": "auto",
   "sandboxExtraReadPaths": [],
-  "sandboxExtraWritePaths": []
+  "sandboxExtraWritePaths": [],
+  "skillPaths": ["~/shared-skills"],
+  "plugins": ["~/.zpi/agent/plugins/lsp", "~/.zpi/agent/plugins/memory"],
+  "hooks": {
+    "maxStopRetries": 1,
+    "stop": [{ "command": "zig build test", "validate": true, "timeoutMs": 30000 }]
+  }
 }</code></pre>
-          <p>Inspect active configuration live in the TUI via <code>/settings</code>. Full schema documentation lives in <a href="https://github.com/syuchua/zpi/blob/main/docs/settings.md" target="_blank" rel="noopener">docs/settings.md</a>.</p>
+
+          <h3 id="settings-keys">Key Configuration Sections</h3>
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Section / Key</th><th>Type &amp; Default</th><th>Summary</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>defaultProvider</code>, <code>defaultModel</code>, <code>defaultThinkingLevel</code>, <code>modelThinkingLevels</code></td><td>string / map</td><td>Default provider, model, global reasoning effort, and per-<code>provider/model</code> thinking overrides</td></tr>
+                <tr><td><code>routing.*</code></td><td>object</td><td><code>compaction</code>, <code>subagent</code>, <code>subagentReadOnly</code>, and up to 8 ordered <code>fallbacks</code> (never read from project settings)</td></tr>
+                <tr><td><code>contextMode.*</code></td><td><code>"auto"</code> | object</td><td><code>mode</code> (<code>auto|on|off</code>), <code>thresholdBytes</code> (16384), <code>onThresholdBytes</code> (4096), <code>previewHeadBytes</code>, <code>previewTailBytes</code>, <code>maxEntries</code> (128)</td></tr>
+                <tr><td><code>compaction.*</code></td><td>object</td><td><code>enabled</code> (true), <code>reserveTokens</code> (16384), <code>keepRecentTokens</code> (20000), <code>modelOverrides</code></td></tr>
+                <tr><td><code>observationMasking.*</code></td><td>object</td><td><code>enabled</code> (true), <code>keepRecentToolResults</code> (6), <code>keepRecentImages</code> (3), <code>minTotalToolBytes</code> (24576), <code>minEntryBytes</code> (1536)</td></tr>
+                <tr><td><code>retry.*</code></td><td>object</td><td><code>enabled</code> (true), <code>maxRetries</code> (3), <code>baseDelayMs</code> (1000), <code>maxAgentDelayMs</code> (60000)</td></tr>
+                <tr><td><code>sandbox*</code>, <code>security*</code>, <code>auditLog</code></td><td>string / bool / array</td><td><code>sandboxMode</code>, <code>sandboxNetwork</code>, <code>sandboxRequired</code>, <code>sandboxExtraReadPaths</code>, <code>sandboxExtraWritePaths</code>, <code>securityMode</code>, <code>securityPolicy</code></td></tr>
+                <tr><td><code>hooks.*</code></td><td>object</td><td>User-level <code>preToolUse</code>, <code>postToolUse</code>, and opt-in <code>stop</code> validators (<code>"validate": true</code>, bounded by <code>maxStopRetries</code> 0–3)</td></tr>
+                <tr><td><code>theme</code>, <code>hideThinkingBlock</code>, <code>collapseToolOutput</code>, <code>quietStartup</code>, <code>transcriptMaxLines</code></td><td>UI options</td><td>Palette preset, thinking/tool folding defaults, startup banner behavior, fullscreen scrollback cap (default 32768)</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="cli-modes">CLI Execution Modes</h3>
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Invocation</th><th>Mode</th><th>Typical Use Case</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>zpi</code></td><td>Interactive Fullscreen TUI</td><td>Daily coding sessions (<code>--tui-mode inline</code> for scrollback mode)</td></tr>
+                <tr><td><code>zpi -p "prompt"</code></td><td>Single-Shot Print</td><td>Scripts, shell pipelines, quick queries (<code>--no-session</code> for ephemeral runs)</td></tr>
+                <tr><td><code>zpi --mode json -p "..."</code></td><td>JSON Event Stream</td><td>Structured CI/automation parsing (pair with <code>--output-schema</code>)</td></tr>
+                <tr><td><code>zpi --mode rpc</code></td><td>JSONL RPC v1</td><td>Embedding Zpi from TypeScript/Python SDKs or web backends</td></tr>
+                <tr><td><code>zpi --mode acp</code></td><td>Agent Client Protocol v1</td><td>Native editor integration (Zed, Neovim, JetBrains, VS Code ACP clients)</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>For the complete schema, see <a href="https://github.com/syuchua/zpi/blob/main/docs/settings.md" target="_blank" rel="noopener">docs/settings.md</a>.</p>
         </section>
 
-        <section id="plugins">
-          <h2>Official Pure-Zig Plugins</h2>
-          <table class="doc-table">
-            <thead>
-              <tr><th>Plugin</th><th>Install Command</th><th>Capabilities</th></tr>
-            </thead>
-            <tbody>
-              <tr><td><code>zpi-lsp</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/lsp</code></td><td>Zero-Node LSP client (zls, tsserver, pyright, gopls, rust-analyzer, clangd) with live edit diagnostics</td></tr>
-              <tr><td><code>zpi-memory</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/memory</code></td><td>Dual-scope atomic 0600 JSON memory with EN+CJK BM25 recall</td></tr>
-              <tr><td><code>zpi-render</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/render</code></td><td>2D Unicode LaTeX math, Mermaid diagrams, and 30+ language code cards</td></tr>
-              <tr><td><code>zpi-browser</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/browser</code></td><td>Pure-Zig CDP browser automation: compact <code>[eN]</code> DOM snapshots, click/fill actions, multimodal screenshots, JS eval, and console/network error capture</td></tr>
-            </tbody>
-          </table>
+        <!-- 12. UNIVERSAL SKILLS -->
+        <section id="skills-templates">
+          <h2>Universal <code>SKILL.md</code> Ecosystem &amp; Prompt Templates <span class="doc-badge badge-new">v0.6.5</span></h2>
+          <p>Zpi discovers standard <code>SKILL.md</code> skills across the major agent ecosystems out of the box—including symlinked installations created by tools like <code>npx skills add</code> (with canonical-path cycle protection).</p>
+
+          <h3>Discovery Roots (Priority Order)</h3>
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Scope</th><th>Discovered Directories</th><th>Trust Requirement</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>User Roots</td><td><code>~/.agents/skills</code>, <code>~/.zpi/agent/skills</code>, <code>~/.claude/skills</code>, <code>~/.codex/skills</code>, <code>~/.opencode/skills</code></td><td>Enabled by default (disable with <code>--no-skills</code>)</td></tr>
+                <tr><td>Custom Paths</td><td><code>skillPaths</code> in <code>settings.json</code> (up to 32 directories/files)</td><td>User settings only</td></tr>
+                <tr><td>Project Roots</td><td>Matching 5 workspace roots (<code>.agents/skills</code>, <code>.zpi/agent/skills</code>, <code>.claude/skills</code>, <code>.codex/skills</code>, <code>.opencode/skills</code>)</td><td>Requires explicit <code>--trust-project-skills</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>Supported <code>SKILL.md</code> Frontmatter &amp; Expansion</h3>
+          <ul>
+            <li><strong>YAML Subset</strong>: Supports <code>name</code>, single-line or multiline <code>description: &gt;</code> / <code>|</code>, nested <code>metadata:</code>, <code>user-invocable</code>, <code>disable-model-invocation</code>, <code>argument-hint</code>, <code>allowed-tools</code> (inline or list, surfaced as prompt metadata rather than automatic runtime permission grants), and <code>license</code>.</li>
+            <li><strong>Invocation &amp; Substitution</strong>: Trigger manually with <code>/skill:&lt;name&gt; [args]</code> (works with spaces or newlines after the skill name). Supports bounded <code>$ARGUMENTS</code>, positional <code>$1</code>..<code>$9</code>, <code>${CLAUDE_SKILL_DIR}</code>, and automatic inventory of bundled <code>references/</code>, <code>scripts/</code>, and <code>assets/</code>.</li>
+            <li><strong>Declarative Skill Tools (<code>tools.json</code>)</strong>: Optional manifest beside <code>SKILL.md</code> declaring typed subprocess tools with strict <code>argv</code> substitution (never <code>/bin/sh -c</code>) executed under OS sandboxing and capability checks.</li>
+            <li><strong>Prompt Templates</strong>: Markdown files in <code>~/.zpi/agent/prompts/</code> (or project prompts with <code>--trust-project-prompts</code>) register as <code>/&lt;template&gt; [args]</code> slash commands. Run <code>/skills</code> or <code>zpi doctor</code> to inspect all discovered roots and skipped untrusted project skills.</li>
+          </ul>
         </section>
 
-        <section id="pi-extensions">
-          <h2>Pi TypeScript Extensions &amp; SDK Compatibility (Opt-In)</h2>
-          <p>Zpi's core and official Zig plugins require zero Node.js, while an opt-in Node extension host (<code>share/zpi/ts-host.mjs</code>) supports running compatible <code>@earendil-works/pi-coding-agent</code> TypeScript extensions (verified with pi SDK 1.5.2 / 1.6.0 + <code>pi-ai</code> TypeBox validation) for <code>input</code>, <code>tool_call</code>, <code>tool_result</code>, session lifecycle hooks, and custom extension tools:</p>
+        <!-- 13. PLUGINS, MCP, ACP & SDKS -->
+        <section id="plugins-protocols">
+          <h2>Native Zig Plugins, MCP, Zed ACP, RPC SDK &amp; WASM</h2>
+
+          <h3 id="official-plugins">Official Pure-Zig Plugins (<code>syuchua/zpi-plugins</code>)</h3>
+          <p>Native worker plugins run over NDJSON inside Zpi's OS sandbox with zero Node.js runtime (~460 KB platform binaries verified by SHA-256). Scaffold your own plugin anytime with <code>zpi plugin init my-plugin</code>.</p>
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Plugin</th><th>Install Command</th><th>Capabilities</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>zpi-lsp</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/lsp</code></td><td>Pure-Zig LSP client (<code>zls</code>, <code>tsserver</code>, <code>pyright</code>, <code>ruff</code>, <code>gopls</code>, <code>rust-analyzer</code>, <code>clangd</code>) with live edit diagnostics</td></tr>
+                <tr><td><code>zpi-memory</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/memory</code></td><td>Dual-scope atomic <code>0600</code> JSON memory with bilingual EN + CJK BM25 recall</td></tr>
+                <tr><td><code>zpi-render</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/render</code></td><td>2D Unicode LaTeX math, Mermaid diagrams, and 30+ language themed code cards</td></tr>
+                <tr><td><code>zpi-browser</code></td><td><code>zpi plugin install syuchua/zpi-plugins/plugins/browser</code></td><td>Pure-Zig CDP browser automation: compact <code>[eN]</code> DOM snapshots, click/fill actions, multimodal screenshots, JS eval, and console/network error capture</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="mcp-acp-rpc">MCP, Zed ACP, RPC SDK &amp; Pi Extensions</h3>
+          <ul>
+            <li><strong>MCP Client (<code>stdio</code>, Streamable HTTP, SSE &amp; OAuth 2.1)</strong>: Configure servers in <code>~/.zpi/agent/mcp.json</code> or via <code>--mcp-stdio</code> / <code>--mcp-http</code> / <code>--mcp-sse</code>. Authenticate remote OAuth 2.1 MCP servers with <code>zpi mcp login &lt;name&gt;</code> and inspect status with <code>/mcp ping</code>.</li>
+            <li><strong>Zed ACP v1 (<code>--mode acp</code>)</strong>: Full Agent Client Protocol server with concurrent 32-slot permission requests, session modes (<code>default</code> / <code>plan</code>), live usage updates, and client-supplied session <code>mcpServers</code>.</li>
+            <li><strong>JSONL RPC v1 &amp; Zero-Dep SDKs</strong>: Drive <code>zpi --mode rpc</code> programmatically via the zero-dependency TypeScript and Python SDKs in <code>packages/</code>.</li>
+            <li><strong>Freestanding WASM Core (<code>zpi-core.wasm</code>)</strong>: Embed Zpi's core agent loop, compaction, provider codecs, and Context Mode 2.0 in browsers, Cloudflare Workers, or Node/Bun via <code>packages/zpi-core</code>—try it live in the <a href="/playground/">Browser Playground</a>.</li>
+            <li><strong>Opt-In Pi TypeScript Extensions</strong>: Compatible <code>@earendil-works/pi-coding-agent</code> extensions run via an opt-in Node host (<code>share/zpi/ts-host.mjs</code>), and existing pi v3 sessions can be imported offline:</li>
+          </ul>
 <pre><code>zpi --pi-sdk /path/to/@earendil-works/pi-coding-agent \
     -e /path/to/extension.ts -p "Use my extension tool"
 
-# Import a supported pi v3 JSONL session
 zpi --import-pi-session /path/to/pi-session.jsonl --session ./imported.jsonl</code></pre>
-          <p>Extensions are opt-in trusted code (not OS-sandboxed) and expose print-mode context rather than pi TUI widgets. See <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/typescript-extension-host.md" target="_blank" rel="noopener">docs/spec/typescript-extension-host.md</a> for the exact supported subset.</p>
+        </section>
+
+        <!-- 14. TROUBLESHOOTING & ROADMAP -->
+        <section id="troubleshooting-roadmap">
+          <h2>Diagnostics, Troubleshooting &amp; Roadmap</h2>
+
+          <h3>Environment Diagnostics</h3>
+<pre><code># Checks binary variant, OS sandbox backend, provider auth, models, MCP, plugins &amp; skills
+zpi doctor</code></pre>
+          <ul>
+            <li><strong>WSL2 Clipboard</strong>: When native clipboard helpers are unavailable, Zpi automatically falls back to OSC 52 terminal clipboard sequences and reports status once per session.</li>
+            <li><strong>Headless Linux Servers</strong>: Install with <code>ZPI_HEADLESS=1</code> (no TUI overhead, 1.73 MB binary); <code>zpi update</code> preserves the headless variant automatically.</li>
+            <li><strong>Corporate Proxies / Local Models</strong>: Add local hostnames or CIDRs to <code>NO_PROXY</code> (e.g. <code>localhost,127.0.0.1,10.0.0.0/8,*.internal</code>) or run with <code>--no-proxy</code>.</li>
+          </ul>
+
+          <h3>Roadmap (<code>v0.6.5 → v0.7.0</code>)</h3>
+          <div class="doc-table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr><th>Milestone</th><th>Status</th><th>Focus Areas</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>v0.6.5</code></td><td><span class="doc-badge badge-safe">Implemented</span></td><td>Persistent checkpoints &amp; <code>/rewind --branch</code>, Context Mode 2.0 structural retrieval, universal <code>SKILL.md</code> compatibility, tiered model routing &amp; fallbacks</td></tr>
+                <tr><td><code>v0.6.6</code></td><td><span class="doc-badge badge-opt">Planned</span></td><td>Multi-session headless daemon (<code>zpi serve</code> &amp; <code>zpi attach</code>), official CI suite (<code>zpi-action</code>), structured DAG <code>/goal</code> v2</td></tr>
+                <tr><td><code>v0.6.7</code></td><td><span class="doc-badge badge-opt">Planned</span></td><td>Windows graduation from Preview (native confinement &amp; PTY E2E), flagship ACP v1 editor experience</td></tr>
+                <tr><td><code>v0.7.0</code></td><td><span class="doc-badge">Target</span></td><td>Frozen RPC/Plugin/settings contracts, content-hashed trusted project hooks, reproducible real-repository token/cost/latency benchmarks</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>Read the full milestone specification in <a href="https://github.com/syuchua/zpi/blob/main/docs/roadmap.md" target="_blank" rel="noopener">docs/roadmap.md</a>.</p>
         </section>
       </article>
     </div>
@@ -175,6 +645,7 @@ zpi --import-pi-session /path/to/pi-session.jsonl --session ./imported.jsonl</co
         <div>Zpi · Native terminal coding agent written in Zig 0.17.0</div>
         <div class="footer-links">
           <a href="/">Home</a>
+          <a href="/playground/">Playground</a>
           <a href="/docs/">Docs</a>
           <a href="/benchmarks/">Benchmarks</a>
           <a href="/changelog/">Changelog</a>
@@ -183,5 +654,6 @@ zpi --import-pi-session /path/to/pi-session.jsonl --session ./imported.jsonl</co
       </div>
     </footer>
   </main>
+  <script type="module" src="/src/docs.js"></script>
 </body>
 </html>
