@@ -3282,7 +3282,10 @@ fn runBusyCommand(submit: Submit, screen: *LiveScreen, text: []const u8) !bool {
             defer submit.allocator.free(msg);
             try LiveScreen.writeNoticeErased(screen, msg);
         } else if (submit.set_thinking) |set_t| {
-            try set_t(submit.context, arg);
+            set_t(submit.context, arg) catch |err| switch (err) {
+                error.InvalidThinkingLevel => try LiveScreen.writeNoticeErased(screen, "Invalid thinking level (use off|minimal|low|medium|high|xhigh|max)"),
+                else => return err,
+            };
         } else {
             try LiveScreen.writeNoticeErased(screen, "zpi: /thinking unavailable");
         }

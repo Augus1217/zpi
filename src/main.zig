@@ -876,6 +876,81 @@ test "copy text follows the active branch and preserves raw Markdown" {
     try std.testing.expectEqualStrings("# 标题\n\n**answer**\n", text);
 }
 
+test "live /thinking and cycleThinking defer while a turn is active and apply after pending model" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try harness.Harness.create(a, io, &env, .{
+        .host_cwd = dir,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    const Sink = struct {
+        notices: usize = 0,
+        fn writeSegment(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) anyerror!void {}
+        fn writeNotice(ctx: *anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.notices += 1;
+        }
+    };
+    var sink: Sink = .{};
+    var adapter: CliAdapter = .{
+        .allocator = a,
+        .arena = a,
+        .io = io,
+        .mode = .interactive,
+        .active_turn = true,
+        .harness = h,
+    };
+    if (comptime build_options.enable_tui) {
+        adapter.live_writer = .{
+            .context = &sink,
+            .write_segment = Sink.writeSegment,
+            .write_notice = Sink.writeNotice,
+        };
+    }
+    defer if (adapter.pending_model) |model| a.free(model);
+
+    const initial_level = h.thinking_level;
+    const initial_client_level = h.openai_client.config.thinking_level;
+
+    try std.testing.expectError(error.InvalidThinkingLevel, CliAdapter.setThinkingErased(&adapter, "bogus"));
+    try std.testing.expectEqual(@as(?zpi.model.ThinkingLevel, null), adapter.pending_thinking);
+
+    try CliAdapter.setThinkingErased(&adapter, "high");
+    try std.testing.expectEqual(@as(?zpi.model.ThinkingLevel, .high), adapter.pending_thinking);
+    try std.testing.expectEqual(initial_level, h.thinking_level);
+    try std.testing.expectEqual(initial_client_level, h.openai_client.config.thinking_level);
+
+    try CliAdapter.cycleThinkingErased(&adapter);
+    try std.testing.expectEqual(@as(?zpi.model.ThinkingLevel, .xhigh), adapter.pending_thinking);
+    try std.testing.expectEqual(initial_level, h.thinking_level);
+
+    try CliAdapter.setThinkingErased(&adapter, "high");
+    try CliAdapter.switchModelErased(&adapter, "openai/gpt-4o-mini");
+    try std.testing.expect(adapter.pending_model != null);
+    try std.testing.expectEqual(@as(?zpi.model.ThinkingLevel, .high), adapter.pending_thinking);
+
+    CliAdapter.applyPendingModelErased(&adapter);
+    try std.testing.expectEqual(@as(?[]u8, null), adapter.pending_model);
+    try std.testing.expectEqual(@as(?zpi.model.ThinkingLevel, null), adapter.pending_thinking);
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.high, h.thinking_level);
+    try std.testing.expect(h.explicit_thinking);
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.high, h.openai_client.config.thinking_level);
+    if (comptime build_options.enable_tui) {
+        try std.testing.expectEqual(@as(usize, 4), sink.notices);
+    }
+}
+
 test {
     _ = args_module;
     _ = completion;

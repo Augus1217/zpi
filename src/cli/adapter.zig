@@ -67,6 +67,7 @@ pub const CliAdapter = struct {
     thinking_expanded: ?bool = null,
     active_turn: bool = false,
     pending_model: ?[]u8 = null,
+    pending_thinking: ?zpi.model.ThinkingLevel = null,
     in_goal: bool = false,
     show_full_history: bool = true,
     history_pagination_initialized: bool = false,
@@ -361,7 +362,17 @@ pub const CliAdapter = struct {
     pub fn cycleThinkingErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.harness) |h| {
+            if (turnActiveErased(context)) {
+                const snapshot = h.snapshotModelConfig();
+                self.status_mutex.lockUncancelable(self.io);
+                const base = self.pending_thinking orelse snapshot.thinking_level;
+                self.pending_thinking = base.next();
+                self.status_mutex.unlock(self.io);
+                try writeNoticeErased(context, "Thinking level scheduled for the next request");
+                return;
+            }
             _ = try h.cycleThinking();
+            self.refreshCachedStats();
         }
     }
 
@@ -749,13 +760,20 @@ pub const CliAdapter = struct {
     pub fn applyPendingModelErased(context: *anyopaque) void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         self.status_mutex.lockUncancelable(self.io);
-        const pending = self.pending_model;
+        const pending_model = self.pending_model;
         self.pending_model = null;
+        const pending_thinking = self.pending_thinking;
+        self.pending_thinking = null;
         self.status_mutex.unlock(self.io);
-        if (pending) |model| {
+        if (pending_model) |model| {
             defer self.allocator.free(model);
             self.switchModelNow(model) catch |err| {
                 self.outSegment("zpi: model switch failed: ", @errorName(err), "\n") catch {};
+            };
+        }
+        if (pending_thinking) |level| {
+            self.setThinkingNow(@tagName(level)) catch |err| {
+                self.outSegment("zpi: thinking switch failed: ", @errorName(err), "\n") catch {};
             };
         }
     }
@@ -798,6 +816,18 @@ pub const CliAdapter = struct {
 
     pub fn setThinkingErased(context: *anyopaque, arg: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
+        if (arg.len > 0 and turnActiveErased(context)) {
+            const level = zpi.model.ThinkingLevel.parse(arg) orelse return error.InvalidThinkingLevel;
+            self.status_mutex.lockUncancelable(self.io);
+            self.pending_thinking = level;
+            self.status_mutex.unlock(self.io);
+            try writeNoticeErased(context, "Thinking level scheduled for the next request");
+            return;
+        }
+        try self.setThinkingNow(arg);
+    }
+
+    pub fn setThinkingNow(self: *CliAdapter, arg: []const u8) !void {
         const level = try self.harness.?.setThinking(arg);
         self.refreshCachedStats();
         const msg = if (arg.len == 0)
@@ -805,7 +835,7 @@ pub const CliAdapter = struct {
         else
             try self.allocator.print("[thinking: {s}]\n", .{@tagName(level)});
         defer self.allocator.free(msg);
-        try self.commandReportText(msg);
+        try self.commandReportOrLive(msg);
     }
 
     pub fn compactErased(context: *anyopaque, focus: []const u8) anyerror!void {

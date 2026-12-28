@@ -2041,7 +2041,8 @@ pub const Harness = struct {
     }
 
     pub fn cycleThinking(self: *Harness) !zpi.model.ThinkingLevel {
-        return self.setThinking(@tagName(self.thinking_level.next()));
+        const next = self.snapshotModelConfig().thinking_level.next();
+        return self.setThinking(@tagName(next));
     }
 
     pub fn sessionDirectory(self: *const Harness, allocator: std.mem.Allocator) ![]u8 {
