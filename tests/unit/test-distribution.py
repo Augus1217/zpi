@@ -53,6 +53,30 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(result["is_release"], "false")
                 return result
 
+            hosted = ["macos-26"]
+            local = ["self-hosted", "macOS", "ARM64"]
+            opt_in = {"ZPI_MACOS_ARM64_RUNNER": "self-hosted"}
+            for event, changes, expected in [
+                ("push", {}, hosted),
+                ("schedule", {}, hosted),
+                ("workflow_dispatch", dict(NIGHTLY="true"), hosted),
+                ("push", opt_in, local),
+                ("schedule", opt_in, local),
+                ("workflow_dispatch", dict(NIGHTLY="true", **opt_in), local),
+                ("workflow_dispatch", dict(MACOS_OVERRIDE="macos-15", **opt_in), ["macos-15"]),
+                ("workflow_dispatch", dict(MACOS_OVERRIDE="self-hosted", REPO_FULL="fork/zpi"), local),
+                ("push", dict(REPO_FULL="fork/zpi", DEFAULT_BRANCH="trunk", GITHUB_REF_FULL="refs/heads/trunk", **opt_in), local),
+                ("push", dict(GITHUB_REF_FULL="refs/heads/feature", **opt_in), hosted),
+                ("push", dict(ZPI_MACOS_ARM64_RUNNER="macos-15"), ["macos-15"]),
+                ("push", dict(ZPI_MACOS_ARM64_RUNNER="unknown\nretry_image=true"), hosted),
+                ("workflow_dispatch", dict(DRY_RUN_RELEASE="true", GITHUB_REF_FULL="refs/tags/v1.2.3",
+                                           GITHUB_REF_SHORT="v1.2.3", **opt_in), local),
+            ]:
+                with self.subTest(event=event, changes=changes):
+                    result = plan(event, **changes)
+                    self.assertEqual(json.loads(result["macos_arm64_runs_on"]), expected)
+                    self.assertEqual(result["retry_image"], "false")
+
             self.assertEqual(plan("push")["build_assets"], "false")
             self.assertEqual(plan("workflow_dispatch", DRY_RUN_RELEASE="true")["channel"], "stable")
             build = distribution.version("0.6.5", sha, "38", "", "20261228")
@@ -79,10 +103,10 @@ class DistributionTests(unittest.TestCase):
                 plan("workflow_dispatch", NIGHTLY="true", DRY_RUN_RELEASE="true")
             with self.assertRaises(subprocess.CalledProcessError):
                 plan("workflow_dispatch", NIGHTLY="true", GITHUB_REF_FULL="refs/heads/dev")
-            pr = plan("pull_request", PR_NUMBER="9", GITHUB_REF_FULL="refs/pull/9/merge")
+            pr = plan("pull_request", PR_NUMBER="9", GITHUB_REF_FULL="refs/pull/9/merge", **opt_in)
             self.assertEqual(pr["channel"], "preview")
             self.assertEqual(pr["build_assets"], "true")
-            self.assertNotIn("self-hosted", pr["macos_arm64_runs_on"])
+            self.assertEqual(json.loads(pr["macos_arm64_runs_on"]), hosted)
             self.assertTrue(pr["release_version"].endswith(f"-pr.9.42.g{sha[:12]}"))
 
     @patch.object(distribution, "gh")

@@ -35,7 +35,7 @@ on:
           - 'true'
           - 'false'
       macos_arm64_runner:
-        description: Override macOS arm64 runner pool for this manual run
+        description: macOS arm64 runner on the default branch or release tags (auto uses the repository setting)
         required: false
         default: auto
         type: choice
@@ -86,6 +86,7 @@ jobs:
           NIGHTLY: ${{ inputs.nightly }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           FAST_VERIFY_OVERRIDE: ${{ inputs.fast_release_verify }}
+          ZPI_MACOS_ARM64_RUNNER: ${{ vars.ZPI_MACOS_ARM64_RUNNER }}
           MACOS_OVERRIDE: ${{ inputs.macos_arm64_runner }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
@@ -234,16 +235,17 @@ jobs:
 
           # Security boundary: untrusted pull_request workflows NEVER run on self-hosted runners.
           macos_arm64_runs_on='["macos-26"]'
-          if [[ "$EVENT_NAME" != "pull_request" && "$REPO_FULL" == "syuchua/zpi" ]]; then
-            if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$MACOS_OVERRIDE" && "$MACOS_OVERRIDE" != "auto" ]]; then
-              case "$MACOS_OVERRIDE" in
-                self-hosted) macos_arm64_runs_on='["self-hosted","macOS","ARM64"]' ;;
-                macos-26) macos_arm64_runs_on='["macos-26"]' ;;
-                macos-15) macos_arm64_runs_on='["macos-15"]' ;;
-              esac
-            elif [[ "$GITHUB_REF_FULL" == refs/tags/v* || "$EVENT_NAME" == "workflow_dispatch" || "$GITHUB_REF_FULL" == "refs/heads/${DEFAULT_BRANCH}" ]]; then
-              macos_arm64_runs_on='["self-hosted","macOS","ARM64"]'
+          if [[ "$EVENT_NAME" != pull_request && ( "$GITHUB_REF_FULL" == "refs/heads/$DEFAULT_BRANCH" || "$GITHUB_REF_FULL" == refs/tags/v* ) ]]; then
+            runner_choice="${ZPI_MACOS_ARM64_RUNNER:-auto}"
+            if [[ "$EVENT_NAME" == workflow_dispatch && -n "$MACOS_OVERRIDE" && "$MACOS_OVERRIDE" != auto ]]; then
+              runner_choice="$MACOS_OVERRIDE"
             fi
+            case "$runner_choice" in
+              auto|macos-26) ;;
+              macos-15) macos_arm64_runs_on='["macos-15"]' ;;
+              self-hosted) macos_arm64_runs_on='["self-hosted","macOS","ARM64"]' ;;
+              *) echo "::warning::Unknown ZPI_MACOS_ARM64_RUNNER value. Using macos-26." ;;
+            esac
           fi
 
           {

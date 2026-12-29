@@ -1,5 +1,13 @@
 # Platform verification
 
+## Choosing a macOS arm64 runner
+
+[CI](../../.github/workflows/ci.yml) defaults to GitHub-hosted `macos-26`. Pull requests and pushes to feature branches always use the hosted matrix. The runner setting affects only native macOS arm64 verification on the default branch and `v*` tags. Cross-builds stay on GitHub-hosted Linux.
+
+In your repository or fork, open **Settings → Secrets and variables → Actions → Variables** and set `ZPI_MACOS_ARM64_RUNNER` to `macos-26`, `macos-15` or `self-hosted`. A manual run's `macos_arm64_runner` choice takes precedence. Choose `auto` to use the repository setting. An unset or unrecognized setting selects `macos-26`.
+
+For `self-hosted`, register a runner with the `self-hosted`, `macOS` and `ARM64` labels and install Python 3 and Node.js 24. The job waits if no matching runner is online. Use a dedicated, isolated machine and restrict access to trusted workflows.
+
 ## Current CI evidence
 
 [CI for commit `b4be48e`](https://github.com/syuchua/zpi/actions/runs/50594184977) passed on 2026-12-20 with Zig 0.17.0.
