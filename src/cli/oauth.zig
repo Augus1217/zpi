@@ -66,6 +66,7 @@ pub const ResolvedAuth = struct {
 pub const ResolveOptions = struct {
     allow_refresh: bool = true,
     allow_loopback: bool = false,
+    strict: bool = false,
 };
 
 pub const LoginOptions = struct {
@@ -163,11 +164,17 @@ pub fn loadAll(allocator: std.mem.Allocator, io: std.Io, env: *const std.process
 }
 
 pub fn load(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, provider: []const u8) !?StoredCredential {
+    return loadCredential(allocator, io, env, provider, false);
+}
+
+fn loadCredential(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, provider: []const u8, strict: bool) !?StoredCredential {
     const path = (try authFilePath(allocator, env)) orelse return null;
-    const root = try readAuthRootOrEmpty(allocator, io, path);
+    const root = try readAuthRoot(allocator, io, path, strict);
     const key = normalizeAuthKey(provider);
     if (root.get(key)) |val| {
-        return try parseStoredCredential(allocator, val);
+        const cred = try parseStoredCredential(allocator, val);
+        if (strict and cred == null) return error.InvalidAuthFile;
+        return cred;
     }
     // Fallback to raw key if caller passed an alias stored under original name.
     if (!std.mem.eql(u8, key, provider)) {
@@ -250,7 +257,7 @@ pub fn resolveValidCredentialWithOptions(
     opts: ResolveOptions,
 ) !?ResolvedAuth {
     const key = normalizeAuthKey(provider);
-    var cred = (try load(allocator, io, env, key)) orelse return null;
+    var cred = (try loadCredential(allocator, io, env, key, opts.strict)) orelse return null;
     var refreshed = false;
 
     if (cred.kind == .oauth and cred.expires > 0 and nowEpochSeconds(io) + expiry_skew_seconds >= cred.expires) {
@@ -1273,12 +1280,16 @@ fn parseStoredCredential(allocator: std.mem.Allocator, val: std.json.Value) std.
 }
 
 fn readAuthRootOrEmpty(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !std.json.ObjectMap {
+    return readAuthRoot(allocator, io, path, false);
+}
+
+fn readAuthRoot(allocator: std.mem.Allocator, io: std.Io, path: []const u8, strict: bool) !std.json.ObjectMap {
     const text = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_auth_bytes + 1)) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return .empty,
         error.StreamTooLong => return error.AuthFileTooLarge,
         else => return err,
     };
-    if (text.len == 0) return .empty;
+    if (text.len == 0 and !strict) return .empty;
     if (text.len > max_auth_bytes or !std.unicode.utf8ValidateSlice(text)) return error.InvalidAuthFile;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

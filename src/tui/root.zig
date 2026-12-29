@@ -409,8 +409,9 @@ pub const Submit = struct {
     compact: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     tree: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     tree_source: ?*const fn (*anyopaque) TreeSource = null,
+    reload: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     switch_model: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
-    apply_pending_model: ?*const fn (*anyopaque) void = null,
+    finish_turn_config: ?*const fn (*anyopaque) void = null,
     model_source: ?*const fn (*anyopaque) anyerror!?ModelSource = null,
     set_thinking: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     cycle_thinking: ?*const fn (*anyopaque) anyerror!void = null,
@@ -1140,6 +1141,10 @@ fn handleSlashCommand(st: *SlashState, text: []const u8) !SlashOutcome {
         } else {
             try st.tc.write(commands_util.plain_hotkeys_text);
         }
+        return .handled;
+    }
+    if (commands_util.matchSlashCommand(text, "/reload")) |arg| {
+        try runArgSlashCallback(st, submit.reload, arg, "zpi: /reload unavailable\n");
         return .handled;
     }
     if (std.mem.eql(u8, text, "/model") or std.mem.startsWith(u8, text, "/model ")) {
@@ -3320,6 +3325,10 @@ fn runBusyCommand(submit: Submit, screen: *LiveScreen, text: []const u8) !bool {
         }
         return true;
     }
+    if (commands_util.matchSlashCommand(text, "/reload")) |arg| {
+        if (submit.reload) |reload| try reload(submit.context, arg) else try LiveScreen.writeNoticeErased(screen, "zpi: /reload unavailable");
+        return true;
+    }
     if (commands_util.matchSlashCommand(text, "/model")) |arg| {
         if (arg.len == 0) {
             try LiveScreen.writeNoticeErased(screen, "Finish or Esc-cancel the current turn to open the /model picker (or use /model <provider/id>)");
@@ -4302,7 +4311,7 @@ fn runTurnWithLiveEditor(
     submit.status_transport.report(io, output, .idle);
     try screen.clearOverlay();
     if (submit.cancel) |token| if (token.isShutdown()) return;
-    if (submit.apply_pending_model) |apply| apply(submit.context);
+    if (submit.finish_turn_config) |apply| apply(submit.context);
 
     if (submit.drain_steering) |drain| {
         const leftover = drain(submit.context, submit.allocator) catch &.{};

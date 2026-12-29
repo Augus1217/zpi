@@ -106,6 +106,8 @@ zpi
 
 如果端点兼容 OpenAI、Anthropic 或 Gemini，在向导中选择 **7) Custom provider**。填写 Provider ID 和 Base URL，然后选择 API 协议。使用 OpenAI 兼容中转时，按服务商文档选择 **1) `openai-completions`**（Chat Completions）或 **2) `openai-responses`**（Responses）。接着填写 Model ID 和 API Key。如果服务无需密钥，在 API Key 提示处直接按回车。
 
+修改 `models.json` 或更换凭据后，用 `/reload` 刷新当前模型，用 `/reload status` 查看配置来源。要切换模型，可用 `/model --list` 查看列表，再用 `/model provider/id` 选择。详见[配置何时生效](docs/settings.md#when-changes-take-effect)。
+
 **已有 pi 配置？** 要复用模型定义，请把下方占位符替换为 `models.json` 中的 Provider ID 和 Model ID。示例会保留已有文件，不会复制 `auth.json`。如果想共享整个配置目录，可设置 `PI_CODING_AGENT_DIR=~/.pi/agent`，Zpi 的修改也会写入该目录。
 
 ```sh
@@ -241,7 +243,7 @@ zpi --import-pi-session /path/to/pi-session.jsonl --session ./imported.jsonl
 <summary><strong>交互命令、快捷键与子 Agent 示例</strong></summary>
 
 ### Slash 命令
-`/help`、`/hotkeys`、`/changelog`、`/model`、`/login`、`/logout`、`/auth`、`/security`（交互式策略与沙箱菜单）、`/full-access`（经确认的无限制模式）、`/sandbox [status|off|on|mode|allow|remove]`、`/settings`、`/skills`、`/thinking`（等级菜单或显式等级）、`/theme`（配色与保存菜单，或 `/theme [amber|default|nord|catppuccin] [--save]`）、`/cost`、`/context`（概览与模式菜单，或 `/context [trust [--save]]`）、`/plan`（操作菜单或 `/plan [on|off|toggle|status]`）、`/todo`、`/diff [--staged|--stat]`、`/export [path.md]`、`/history [N|full|compact]`、`/rewind [list|diff|last|<N>] [--branch [--summary]] [--keep]`、`/resume`、`/rename <title>`、`/new`、`/tree`、`/compact`、`/goal [--max-iterations N] [--verify "<cmd>"] <objective>`、`/copy`、`/session`、`/jobs [list|run|logs|kill|clear]`、`/plugins`、`/mcp [ping]`、`/search`、`/exit`。
+`/help`、`/hotkeys`、`/changelog`、`/model`、`/reload [models|status]`、`/login`、`/logout`、`/auth`、`/security`（交互式策略与沙箱菜单）、`/full-access`（经确认的无限制模式）、`/sandbox [status|off|on|mode|allow|remove]`、`/settings`、`/skills`、`/thinking`（等级菜单或显式等级）、`/theme`（配色与保存菜单，或 `/theme [amber|default|nord|catppuccin] [--save]`）、`/cost`、`/context`（概览与模式菜单，或 `/context [trust [--save]]`）、`/plan`（操作菜单或 `/plan [on|off|toggle|status]`）、`/todo`、`/diff [--staged|--stat]`、`/export [path.md]`、`/history [N|full|compact]`、`/rewind [list|diff|last|<N>] [--branch [--summary]] [--keep]`、`/resume`、`/rename <title>`、`/new`、`/tree`、`/compact`、`/goal [--max-iterations N] [--verify "<cmd>"] <objective>`、`/copy`、`/session`、`/jobs [list|run|logs|kill|clear]`、`/plugins`、`/mcp [ping]`、`/search`、`/exit`。
 
 ### 快捷键
 - `Shift+Tab` — 循环切换 thinking 等级

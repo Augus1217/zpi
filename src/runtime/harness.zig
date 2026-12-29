@@ -367,6 +367,8 @@ pub fn totalTokensForApi(api: Api, u: zpi.model.Usage) u64 {
     };
 }
 
+/// Model names are borrowed until the next model change or session replacement.
+/// Use snapshotModelConfig to keep a selection across changes.
 pub const StatusSummary = struct {
     provider: []const u8,
     model: []const u8,
@@ -413,6 +415,39 @@ pub const TreePage = harness_tree.TreePage;
 pub const TreeCommandResult = harness_tree.TreeCommandResult;
 const BranchSummaryCapture = harness_tree.BranchSummaryCapture;
 
+/// A selection borrows nested strings, headers and JSON from one arena. The
+/// harness and each in-flight child own a reference to that arena.
+const ModelStorage = struct {
+    arena: std.heap.ArenaAllocator,
+    refs: std.atomic.Value(usize) = .init(1),
+
+    fn create(gpa: std.mem.Allocator) !*ModelStorage {
+        const storage = try gpa.create(ModelStorage);
+        storage.* = .{ .arena = .init(gpa) };
+        return storage;
+    }
+
+    fn release(self: *ModelStorage) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const gpa = self.arena.child_allocator;
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+};
+
+pub const ReloadCommand = enum {
+    models,
+    status,
+
+    pub const usage = "Usage: /reload [models|status]";
+
+    pub fn parse(arg: []const u8) ?ReloadCommand {
+        if (arg.len == 0 or std.mem.eql(u8, arg, "models")) return .models;
+        if (std.mem.eql(u8, arg, "status")) return .status;
+        return null;
+    }
+};
+
 pub const Harness = struct {
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -425,6 +460,7 @@ pub const Harness = struct {
     session_enabled: bool,
     cwd: []const u8,
     settings: Settings,
+    model_storage: *ModelStorage,
     selection: Selection,
     compaction_settings: zpi.compaction.Settings,
     usage_anchor: ?zpi.context_budget.UsageAnchor = null,
@@ -552,6 +588,7 @@ pub const Harness = struct {
             .session_enabled = !options.no_session,
             .cwd = "",
             .settings = .{},
+            .model_storage = try ModelStorage.create(gpa),
             .selection = .{},
             .compaction_settings = .{},
             .thinking_level = .off,
@@ -590,6 +627,7 @@ pub const Harness = struct {
             .approval = null,
             .approval_context = null,
         };
+        errdefer self.model_storage.release();
         var arena_active = true;
         errdefer self.http_pool.deinit();
         errdefer if (arena_active) self.arena.deinit();
@@ -700,7 +738,8 @@ pub const Harness = struct {
 
         const saved_config = self.store.session_config;
         const saved_route = if (options.provider == null and options.model == null) saved_config else null;
-        self.selection = if (saved_route) |saved| try self.loadSavedSelection(saved) else try config.load(a, io, environ, .{
+        const model_alloc = self.model_storage.arena.allocator();
+        self.selection = if (saved_route) |saved| try self.loadSavedSelection(model_alloc, saved) else try config.load(model_alloc, io, environ, .{
             .provider = options.provider,
             .model = options.model,
             .endpoint = self.endpoint_override,
@@ -723,13 +762,13 @@ pub const Harness = struct {
         self.thinking_level = options.thinking orelse
             self.selection.thinking_suffix orelse
             (if (saved_thinking) |saved| saved.thinking else null) orelse
-            (try self.settings.thinkingFor(a, self.selection.provider, self.selection.model)) orelse
+            (try self.settings.thinkingFor(model_alloc, self.selection.provider, self.selection.model)) orelse
             self.selection.default_thinking_level orelse
             .off;
         self.explicit_thinking = if (saved_thinking) |saved| saved.explicit_thinking else options.thinking != null;
         // Keep a fresh session lazy until it has conversation content.
         if (self.store.pending_create) try self.store.setSessionConfig(sessionConfig(self.selection, self.thinking_level, self.explicit_thinking));
-        self.compaction_settings = try self.settings.compactionFor(a, self.selection.provider, self.selection.model);
+        self.compaction_settings = try self.settings.compactionFor(model_alloc, self.selection.provider, self.selection.model);
 
         @call(.never_inline, initProviderClients, .{ self, io, environ, options });
         try @call(.never_inline, initSandboxConfig, .{
@@ -1572,6 +1611,7 @@ pub const Harness = struct {
         phase_started = perf_trace.now(self.io);
         self.http_pool.deinit();
         perf_trace.report(self.io, self.trace_perf, "quit.http_pool", phase_started);
+        self.model_storage.release();
         self.arena.deinit();
         perf_trace.report(trace_io, trace_enabled, "quit.total", total_started);
         self.gpa.destroy(self);
@@ -1991,8 +2031,8 @@ pub const Harness = struct {
         return .{ .provider = selection.provider, .model = selection.model, .thinking = thinking, .explicit_thinking = explicit };
     }
 
-    fn loadSavedSelection(self: *Harness, saved: zpi.session.SessionConfig) !Selection {
-        return config.load(self.arena.allocator(), self.io, self.environ, .{
+    fn loadSavedSelection(self: *Harness, a: std.mem.Allocator, saved: zpi.session.SessionConfig) !Selection {
+        return config.load(a, self.io, self.environ, .{
             .provider = saved.provider,
             .model = saved.model,
             .literal_model = true,
@@ -2016,22 +2056,66 @@ pub const Harness = struct {
                 .active_model = self.selection.model,
             });
             return .{ .listed = .{
-                .active_provider = self.selection.provider,
-                .active_model = self.selection.model,
+                .active_provider = try list_arena.allocator().dupe(u8, self.selection.provider),
+                .active_model = try list_arena.allocator().dupe(u8, self.selection.model),
                 .active_api = self.selection.api,
                 .thinking_level = self.thinking_level,
                 .choices = choices,
                 .arena = list_arena,
             } };
         }
-        const a = self.arena.allocator();
-        const next_selection = try config.load(a, self.io, self.environ, .{
-            .model = arg,
+        return .{ .switched = try self.changeModelLocked(arg) };
+    }
+
+    /// Call between main turns. Reload only the current literal route, keeping
+    /// startup settings, trust decisions, overrides and explicit thinking.
+    pub fn reloadModels(self: *Harness) !StatusSummary {
+        if (self.runtime.running) return error.AgentBusy;
+        self.model_mutex.lockUncancelable(self.io);
+        defer self.model_mutex.unlock(self.io);
+        return self.changeModelLocked(null);
+    }
+
+    /// Caller owns the text. Status never reads disk or displays secrets or URLs.
+    pub fn reloadStatusAlloc(self: *Harness, a: std.mem.Allocator, pending: bool) ![]u8 {
+        const snap = self.snapshotModelConfig();
+        defer snap.deinit();
+        return a.print("Model: {s}/{s} ({s}, thinking: {s})\n" ++
+            "Models source: {s}\nCLI overrides: endpoint={s}, api-key={s}\n" ++
+            "Reload: {s}models and credentials only. Restart for settings or environment changes.\n", .{
+            snap.selection.provider,
+            snap.selection.model,
+            @tagName(snap.selection.api),
+            @tagName(snap.thinking_level),
+            config.modelsSource(self.environ, self.models_file).label(),
+            if (self.endpoint_override != null) "set" else "unset",
+            if (self.api_key_override != null) "set" else "unset",
+            if (pending) "pending after this turn, " else "",
+        });
+    }
+
+    fn changeModelLocked(self: *Harness, reference: ?[]const u8) !StatusSummary {
+        const storage = try ModelStorage.create(self.gpa);
+        errdefer storage.release();
+        const a = storage.arena.allocator();
+        const reload = reference == null;
+        var next_selection = try config.load(a, self.io, self.environ, .{
+            .provider = if (reload) self.selection.provider else null,
+            .literal_model = reload,
+            .model = reference orelse self.selection.model,
             .endpoint = self.endpoint_override,
             .api_key = self.api_key_override,
             .models_file = self.models_file,
             .default_provider = self.selection.provider,
+            .strict_auth = reload,
         });
+        if (reload) {
+            if (!std.mem.eql(u8, next_selection.provider, self.selection.provider)) return error.ProviderNotConfigured;
+            const uri = std.Uri.parse(next_selection.endpoint) catch return error.InvalidEndpoint;
+            if (uri.host == null or uri.user != null or uri.password != null or
+                (!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http"))) return error.InvalidEndpoint;
+            if (!self.explicit_thinking) next_selection.thinking_suffix = self.selection.thinking_suffix;
+        }
         const next_thinking = next_selection.thinking_suffix orelse
             (if (self.explicit_thinking)
                 self.thinking_level
@@ -2041,25 +2125,36 @@ pub const Harness = struct {
                     .off);
         const next_compaction = try self.settings.compactionFor(a, next_selection.provider, next_selection.model);
         try self.store.setSessionConfig(sessionConfig(next_selection, next_thinking, self.explicit_thinking));
+        const previous = self.model_storage;
+        defer previous.release();
+        self.model_storage = storage;
         self.selection = next_selection;
         self.thinking_level = next_thinking;
         self.compaction_settings = next_compaction;
         self.usage_anchor = null;
         self.syncClients();
-        return .{ .switched = self.statusSummaryLocked() };
+        return self.statusSummaryLocked();
     }
 
     pub const ModelSnapshot = struct {
+        storage: *ModelStorage,
         selection: Selection,
         thinking_level: zpi.model.ThinkingLevel,
         explicit_thinking: bool,
         compaction_settings: zpi.compaction.Settings,
+
+        pub fn deinit(self: ModelSnapshot) void {
+            self.storage.release();
+        }
     };
 
+    /// Retains the model, including credentials, across reloads. Call deinit once.
     pub fn snapshotModelConfig(self: *Harness) ModelSnapshot {
         self.model_mutex.lockUncancelable(self.io);
         defer self.model_mutex.unlock(self.io);
+        _ = self.model_storage.refs.fetchAdd(1, .monotonic);
         return .{
+            .storage = self.model_storage,
             .selection = self.selection,
             .thinking_level = self.thinking_level,
             .explicit_thinking = self.explicit_thinking,
@@ -2080,7 +2175,7 @@ pub const Harness = struct {
     }
 
     pub fn cycleThinking(self: *Harness) !zpi.model.ThinkingLevel {
-        const next = self.snapshotModelConfig().thinking_level.next();
+        const next = self.statusSummary().thinking_level.next();
         return self.setThinking(@tagName(next));
     }
 
@@ -2211,14 +2306,18 @@ pub const Harness = struct {
 
         const saved = next_store.session_config;
         phase_started = perf_trace.now(self.io);
-        const selection = if (saved) |value| self.loadSavedSelection(value) catch |err| {
+        const storage = if (saved != null) try ModelStorage.create(self.gpa) else null;
+        errdefer if (!installed) {
+            if (storage) |staged_storage| staged_storage.release();
+        };
+        const selection = if (saved) |value| self.loadSavedSelection(storage.?.arena.allocator(), value) catch |err| {
             perf_trace.report(self.io, self.trace_perf, "resume.model_selection", phase_started);
             return err;
         } else self.selection;
         perf_trace.report(self.io, self.trace_perf, "resume.model_selection", phase_started);
         phase_started = perf_trace.now(self.io);
         const next_compaction = if (saved != null)
-            try self.settings.compactionFor(self.arena.allocator(), selection.provider, selection.model)
+            try self.settings.compactionFor(storage.?.arena.allocator(), selection.provider, selection.model)
         else
             self.compaction_settings;
 
@@ -2260,6 +2359,9 @@ pub const Harness = struct {
         if (saved) |value| {
             self.model_mutex.lockUncancelable(self.io);
             defer self.model_mutex.unlock(self.io);
+            const previous = self.model_storage;
+            defer previous.release();
+            self.model_storage = storage.?;
             self.selection = selection;
             self.thinking_level = value.thinking;
             self.explicit_thinking = value.explicit_thinking;
@@ -2312,6 +2414,11 @@ pub const Harness = struct {
     }
 
     pub fn sessionStats(self: *const Harness) !SessionStats {
+        return self.sessionStatsForModel(self.selection, self.thinking_level);
+    }
+
+    /// Model names borrow from the caller's selection.
+    pub fn sessionStatsForModel(self: *const Harness, selection: Selection, thinking: zpi.model.ThinkingLevel) !SessionStats {
         var total: usize = 0;
         var users: usize = 0;
         var assistants: usize = 0;
@@ -2338,10 +2445,10 @@ pub const Harness = struct {
         const est = (zpi.context_budget.estimateAnchoredInputTokens(self.gpa, self.runtime.messages.items, defs, self.usage_anchor) catch zpi.context_budget.AnchoredEstimate{ .tokens = 0, .anchored = false }).tokens;
         return .{
             .file_path = self.store.file_path,
-            .provider = self.selection.provider,
-            .model = self.selection.model,
-            .api = self.selection.api,
-            .thinking_level = self.thinking_level,
+            .provider = selection.provider,
+            .model = selection.model,
+            .api = selection.api,
+            .thinking_level = thinking,
             .total_messages = total,
             .user_messages = users,
             .assistant_messages = assistants,
@@ -2349,76 +2456,12 @@ pub const Harness = struct {
             .tool_results = tool_results,
             .active_leaf = self.store.active_leaf,
             .context_tokens_estimate = est,
-            .context_window = self.selection.context_window,
+            .context_window = selection.context_window,
         };
     }
 
     pub fn reloadAuth(self: *Harness) !void {
-        const current = self.snapshotModelConfig();
-        const a = self.arena.allocator();
-        const refreshed = try config.load(a, self.io, self.environ, .{
-            .provider = current.selection.provider,
-            .model = current.selection.model,
-            .endpoint = self.endpoint_override,
-            .api_key = self.api_key_override,
-            .models_file = self.models_file,
-        });
-        self.model_mutex.lockUncancelable(self.io);
-        defer self.model_mutex.unlock(self.io);
-        self.selection = refreshed;
-        self.applySelectionToClients();
-    }
-
-    fn applySelectionToClients(self: *Harness) void {
-        self.openai_client.config.endpoint = self.selection.endpoint;
-        self.openai_client.config.model_id = self.selection.model;
-        self.openai_client.config.api_key = self.selection.api_key;
-        self.openai_client.config.headers = self.selection.headers;
-        self.openai_client.config.max_tokens = self.selection.max_tokens;
-        self.openai_client.config.context_window = self.selection.context_window;
-        self.openai_client.config.thinking_level = self.thinking_level;
-        self.openai_client.config.temperature = self.selection.temperature;
-        self.openai_client.config.top_p = self.selection.top_p;
-        self.openai_client.config.reasoning_effort_aliases = self.selection.reasoning_effort_aliases;
-        self.openai_client.config.extra_body = self.selection.extra_body;
-        self.openai_client.config.compat = self.selection.openai_compat;
-
-        self.responses_client.config.endpoint = self.selection.endpoint;
-        self.responses_client.config.model_id = self.selection.model;
-        self.responses_client.config.api_key = self.selection.api_key;
-        self.responses_client.config.headers = self.selection.headers;
-        self.responses_client.config.max_tokens = self.selection.max_tokens;
-        self.responses_client.config.context_window = self.selection.context_window;
-        self.responses_client.config.thinking_level = self.thinking_level;
-        self.responses_client.config.codex_backend = std.mem.eql(u8, self.selection.provider, "openai-codex");
-        self.responses_client.config.prompt_cache_key = self.promptCacheKey();
-
-        self.anthropic_client.config.endpoint = self.selection.endpoint;
-        self.anthropic_client.config.model_id = self.selection.model;
-        self.anthropic_client.config.api_key = self.selection.api_key;
-        self.anthropic_client.config.use_oauth_bearer = self.selection.use_oauth_bearer;
-        self.anthropic_client.config.headers = self.selection.headers;
-        self.anthropic_client.config.max_tokens = self.selection.max_tokens;
-        self.anthropic_client.config.context_window = self.selection.context_window;
-        self.anthropic_client.config.thinking_level = self.thinking_level;
-
-        self.gemini_client.config.endpoint = self.selection.endpoint;
-        self.gemini_client.config.model_id = self.selection.model;
-        self.gemini_client.config.api_key = self.selection.api_key;
-        self.gemini_client.config.use_oauth_bearer = self.selection.use_oauth_bearer;
-        self.gemini_client.config.headers = self.selection.headers;
-        self.gemini_client.config.max_tokens = self.selection.max_tokens;
-        self.gemini_client.config.context_window = self.selection.context_window;
-        self.gemini_client.config.thinking_level = self.thinking_level;
-
-        self.provider = switch (self.selection.api) {
-            .openai_completions => self.openai_client.provider(),
-            .openai_responses => self.responses_client.provider(),
-            .anthropic_messages => self.anthropic_client.provider(),
-            .gemini_generate_content => self.gemini_client.provider(),
-        };
-        self.runtime.provider = self.provider;
-        self.usage_anchor = null;
+        _ = try self.reloadModels();
     }
 
     pub fn modelCost(self: *const Harness) ?ModelCost {
@@ -2426,6 +2469,11 @@ pub const Harness = struct {
     }
 
     pub fn contextSummary(self: *const Harness) !ContextSummary {
+        return self.contextSummaryForModel(self.selection);
+    }
+
+    /// Model names borrow from the caller's selection.
+    pub fn contextSummaryForModel(self: *const Harness, selection: Selection) !ContextSummary {
         const defs = try self.gpa.alloc(zpi.model.ToolDefinition, self.enabled_tools.len);
         defer self.gpa.free(defs);
         for (self.enabled_tools, defs) |tool, *def| def.* = tool.definition;
@@ -2434,9 +2482,9 @@ pub const Harness = struct {
         const proj_tok: u64 = if (self.project_context) |ctx| (zpi.context_budget.estimateTextTokens(ctx) catch 0) else 0;
         const skills_tok: u64 = if (self.skills_prompt.len > 0) (zpi.context_budget.estimateTextTokens(self.skills_prompt) catch 0) else 0;
         return .{
-            .provider = self.selection.provider,
-            .model = self.selection.model,
-            .context_window = self.selection.context_window,
+            .provider = selection.provider,
+            .model = selection.model,
+            .context_window = selection.context_window,
             .breakdown = breakdown,
             .effective_tokens = anchored_est.tokens,
             .anchored = anchored_est.anchored,
@@ -2464,6 +2512,7 @@ pub const Harness = struct {
     pub fn recordSubagentUsageForGeneration(self: *Harness, launched_generation: u64, sel: Selection, usage: zpi.model.Usage, requests: usize) void {
         if (requests == 0 and !hasBillableUsage(usage)) return;
         const active = self.snapshotModelConfig();
+        defer active.deinit();
         const diff_model = !std.mem.eql(u8, sel.provider, active.selection.provider) or
             !std.mem.eql(u8, sel.model, active.selection.model);
         self.subagent_usage_mutex.lockUncancelable(self.io);
@@ -2475,6 +2524,7 @@ pub const Harness = struct {
     pub fn recordCompactionUsageWithSelection(self: *Harness, sel: Selection, usage: zpi.model.Usage, requests: usize) void {
         if (requests == 0 and !hasBillableUsage(usage)) return;
         const active = self.snapshotModelConfig();
+        defer active.deinit();
         const diff_model = !std.mem.eql(u8, sel.provider, active.selection.provider) or
             !std.mem.eql(u8, sel.model, active.selection.model);
         self.subagent_usage_mutex.lockUncancelable(self.io);
@@ -3714,6 +3764,8 @@ pub const Harness = struct {
     }
 
     pub fn formatSettingsStatusAlloc(self: *Harness, a: std.mem.Allocator) ![]u8 {
+        const pinned = self.snapshotModelConfig();
+        defer pinned.deinit();
         self.sandbox_mutex.lockUncancelable(self.io);
         defer self.sandbox_mutex.unlock(self.io);
         var out: std.ArrayList(u8) = .empty;
@@ -3722,9 +3774,9 @@ pub const Harness = struct {
         defer if (settings_path) |p| a.free(p);
         try out.print(a, "Settings ({s}):\n", .{settings_path orelse "default / not created"});
         try out.print(a, "  Model: {s}/{s} (thinking: {s})\n", .{
-            self.selection.provider,
-            self.selection.model,
-            @tagName(self.thinking_level),
+            pinned.selection.provider,
+            pinned.selection.model,
+            @tagName(pinned.thinking_level),
         });
         try out.print(a, "  Theme: {s}  ·  Quiet startup: {s}  ·  Collapse tools: {s}\n", .{
             if (self.settings.theme.len > 0) self.settings.theme else "amber",

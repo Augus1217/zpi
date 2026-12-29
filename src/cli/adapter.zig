@@ -68,6 +68,7 @@ pub const CliAdapter = struct {
     active_turn: bool = false,
     worker_active: bool = false,
     pending_model: ?[]u8 = null,
+    pending_reload: bool = false,
     pending_thinking: ?zpi.model.ThinkingLevel = null,
     in_goal: bool = false,
     show_full_history: bool = true,
@@ -80,6 +81,10 @@ pub const CliAdapter = struct {
     status_mutex: std.Io.Mutex = .init,
     path_prompt_mutex: std.Io.Mutex = .init,
     cached_tokens: u64 = 0,
+    // Only the TUI reader draws the footer. Its slices last until the next draw,
+    // even when the worker changes the model before a follow-up tool request.
+    footer_provider: [256]u8 = undefined,
+    footer_model: [256]u8 = undefined,
     stream_rate: StreamRate = .{},
     usage_tracker: harness.SessionUsageTracker = .{},
     harness: ?*harness.Harness = null,
@@ -369,7 +374,7 @@ pub const CliAdapter = struct {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (self.harness) |h| {
             if (self.shouldDeferConfigChange()) {
-                const snapshot = h.snapshotModelConfig();
+                const snapshot = h.statusSummary();
                 self.status_mutex.lockUncancelable(self.io);
                 const base = self.pending_thinking orelse snapshot.thinking_level;
                 self.pending_thinking = base.next();
@@ -476,7 +481,13 @@ pub const CliAdapter = struct {
     pub fn statusInfoErased(context: *anyopaque) tui.components.chrome.FooterInfo {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness orelse return .{};
-        const status = h.statusSummary();
+        const pinned = h.snapshotModelConfig();
+        defer pinned.deinit();
+        const status = pinned.selection;
+        const provider = tui.terminal.utf8PrefixMaxBytes(status.provider, self.footer_provider.len);
+        const model = tui.terminal.utf8PrefixMaxBytes(status.model, self.footer_model.len);
+        @memcpy(self.footer_provider[0..provider.len], provider);
+        @memcpy(self.footer_model[0..model.len], model);
         self.status_mutex.lockUncancelable(self.io);
         const tokens = self.cached_tokens;
         const snap = self.usage_tracker.snapshot(status.provider, status.model, status.api);
@@ -501,10 +512,10 @@ pub const CliAdapter = struct {
         const total_usd = snap.primary.estimated_usd + snap.fallback.estimated_usd + sub.estimated_usd + comp.estimated_usd;
         const est_usd: ?f64 = if (total_usd > 0) total_usd else null;
         var info = tui.components.chrome.FooterInfo{
-            .provider = status.provider,
-            .model = status.model,
-            .thinking_level = @tagName(status.thinking_level),
-            .cwd = status.cwd,
+            .provider = self.footer_provider[0..provider.len],
+            .model = self.footer_model[0..model.len],
+            .thinking_level = @tagName(pinned.thinking_level),
+            .cwd = h.cwd,
             .input_tokens = all_in,
             .output_tokens = all_out,
             .cache_hit_pct = hit_pct,
@@ -526,7 +537,7 @@ pub const CliAdapter = struct {
         var todo_buf: [96]u8 = undefined;
         const todo_summary = h.formatTodoFooter(&todo_buf);
         if (todo_summary.len > 0) info.setTodoSummary(todo_summary);
-        info.git_branch_len = tui.components.chrome.detectGitBranch(self.io, status.cwd, &info.git_branch_buf);
+        info.git_branch_len = tui.components.chrome.detectGitBranch(self.io, h.cwd, &info.git_branch_buf);
         return info;
     }
 
@@ -755,6 +766,41 @@ pub const CliAdapter = struct {
         };
     }
 
+    pub fn reloadErased(context: *anyopaque, arg: []const u8) anyerror!void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        const command = harness.ReloadCommand.parse(arg) orelse
+            return self.commandReportOrLive(harness.ReloadCommand.usage ++ "\n");
+        self.status_mutex.lockUncancelable(self.io);
+        const busy = self.worker_active or self.active_turn;
+        if (command == .models and busy) self.pending_reload = true;
+        const pending = self.pending_reload;
+        self.status_mutex.unlock(self.io);
+        if (command == .status) {
+            const text = try self.harness.?.reloadStatusAlloc(self.allocator, pending);
+            defer self.allocator.free(text);
+            return self.commandReportOrLive(text);
+        }
+        if (busy) return writeNoticeErased(context, "Model reload scheduled after this turn");
+        try self.reloadNow();
+    }
+
+    fn reloadNow(self: *CliAdapter) !void {
+        const status = self.harness.?.reloadModels() catch |err| {
+            const failure = try self.allocator.print("zpi: reload failed (active configuration unchanged): {s}\n", .{@errorName(err)});
+            defer self.allocator.free(failure);
+            return self.historyTextOrLive(failure);
+        };
+        self.status_mutex.lockUncancelable(self.io);
+        self.usage_tracker.flushActive();
+        self.status_mutex.unlock(self.io);
+        self.refreshCachedStats();
+        const notice = try self.allocator.print("Reloaded model and credentials: {s}/{s} ({s}, thinking: {s})\n", .{
+            status.provider, status.model, @tagName(status.api), @tagName(status.thinking_level),
+        });
+        defer self.allocator.free(notice);
+        try self.commandReportOrLive(notice);
+    }
+
     pub fn switchModelErased(context: *anyopaque, arg: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         if (arg.len > 0 and self.shouldDeferConfigChange()) {
@@ -768,6 +814,20 @@ pub const CliAdapter = struct {
             return;
         }
         try self.switchModelNow(arg);
+    }
+
+    // A tool loop can start another provider request while the worker is still
+    // running. Only the join callback may refresh endpoints and credentials.
+    pub fn finishTurnConfigErased(context: *anyopaque) void {
+        const self: *CliAdapter = @ptrCast(@alignCast(context));
+        self.status_mutex.lockUncancelable(self.io);
+        const pending_reload = self.pending_reload;
+        self.pending_reload = false;
+        self.status_mutex.unlock(self.io);
+        if (pending_reload) self.reloadNow() catch |err| {
+            self.errSegment("zpi: reload report failed: ", @errorName(err), "\n") catch {};
+        };
+        applyPendingModelErased(context);
     }
 
     pub fn applyPendingModelErased(context: *anyopaque) void {
@@ -1359,7 +1419,9 @@ pub const CliAdapter = struct {
     pub fn sessionInfoErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness.?;
-        const stats = try h.sessionStats();
+        const pinned = h.snapshotModelConfig();
+        defer pinned.deinit();
+        const stats = try h.sessionStatsForModel(pinned.selection, pinned.thinking_level);
         const title_line = if (h.sessionTitle()) |t|
             try std.fmt.allocPrint(self.allocator, "Title: {s}\n", .{t})
         else
@@ -1377,8 +1439,10 @@ pub const CliAdapter = struct {
     pub fn costInfoErased(context: *anyopaque) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness.?;
-        const summary = h.statusSummary();
-        const cost_cfg = h.modelCost();
+        const pinned = h.snapshotModelConfig();
+        defer pinned.deinit();
+        const summary = pinned.selection;
+        const cost_cfg = summary.cost;
         self.status_mutex.lockUncancelable(self.io);
         const snap = self.usage_tracker.snapshot(summary.provider, summary.model, summary.api);
         self.status_mutex.unlock(self.io);
@@ -1568,7 +1632,9 @@ pub const CliAdapter = struct {
             try self.commandReportText("Usage: /context | /context mode <auto|on|off> | /context list | /context clear | /context trust [--save]\n");
             return;
         }
-        const ctx = try h.contextSummary();
+        const pinned = h.snapshotModelConfig();
+        defer pinned.deinit();
+        const ctx = try h.contextSummaryForModel(pinned.selection);
         const b = ctx.breakdown;
         const used_tokens = if (ctx.effective_tokens > 0) ctx.effective_tokens else b.total_tokens;
         var buf: std.ArrayList(u8) = .empty;
@@ -1676,6 +1742,19 @@ pub const CliAdapter = struct {
         try self.commandReportText(out.written());
     }
 
+    fn refreshAfterAuthChange(self: *CliAdapter) !void {
+        self.harness.?.reloadAuth() catch |err| {
+            const warning = try self.allocator.print(
+                "zpi: auth.json changed, but the active configuration was kept ({s}). Fix the error and run /reload or restart.\n",
+                .{@errorName(err)},
+            );
+            defer self.allocator.free(warning);
+            try self.historyTextOrLive(warning);
+            return;
+        };
+        self.refreshCachedStats();
+    }
+
     pub fn authLoginErased(context: *anyopaque, raw_arg: []const u8) anyerror!void {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const h = self.harness.?;
@@ -1696,7 +1775,7 @@ pub const CliAdapter = struct {
         try manage.runAuth(self.io, a, h.host_cwd, h.environ, args_list.items, null, &stdout.interface);
         try stdout.interface.flush();
 
-        h.reloadAuth() catch {};
+        try self.refreshAfterAuthChange();
         const notice = try a.print("Authenticated provider '{s}' (saved to auth.json, mode 0600).\n", .{args_list.items[1]});
         try self.commandReportText(notice);
     }
@@ -1714,7 +1793,7 @@ pub const CliAdapter = struct {
 
         var out: std.Io.Writer.Allocating = .init(a);
         try manage.runAuth(self.io, a, h.host_cwd, h.environ, &.{ "logout", prov_z }, null, &out.writer);
-        h.reloadAuth() catch {};
+        try self.refreshAfterAuthChange();
         try self.commandReportText(out.written());
     }
 

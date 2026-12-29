@@ -29,6 +29,7 @@ pub const plain_hotkeys_text =
     "Ctrl-F    Search transcript (/search)\n" ++
     "Ctrl-P/N  Previous/next user message (Alt+Up/Alt+Down)\n" ++
     "Esc       Cancel active turn / dismiss popup (keeps draft intact)\n" ++
+    "/reload   Reload active model and credentials (/reload [models|status])\n" ++
     "/model    Fuzzy model picker (or /model [provider/id] | --list)\n" ++
     "/login    Interactive OAuth/provider login (/login [provider])\n" ++
     "/logout   Remove stored OAuth login (/logout [provider])\n" ++
@@ -76,7 +77,7 @@ pub fn isBuiltinLocalSlashCommand(text: []const u8) bool {
         "/auth", "/security",  "/full-access", "/sandbox", "/settings", "/plugins", "/skills",
         "/mcp",  "/jobs",      "/session",     "/cost",    "/stats",    "/context", "/todo",
         "/plan", "/diff",      "/export",      "/history", "/rename",   "/theme",   "/thinking",
-        "/goal", "/changelog", "/whatsnew",    "/clear",
+        "/goal", "/changelog", "/whatsnew",    "/clear",   "/reload",
     }) |builtin_cmd| {
         if (std.mem.eql(u8, command, builtin_cmd)) return true;
     }
@@ -88,6 +89,7 @@ test "isBuiltinLocalSlashCommand identifies built-in slash commands without matc
     try std.testing.expect(isBuiltinLocalSlashCommand("/goal status"));
     try std.testing.expect(isBuiltinLocalSlashCommand("/rename my-session"));
     try std.testing.expect(isBuiltinLocalSlashCommand("/thinking high"));
+    try std.testing.expect(isBuiltinLocalSlashCommand("/reload models"));
     try std.testing.expect(!isBuiltinLocalSlashCommand("/skill:review"));
     try std.testing.expect(!isBuiltinLocalSlashCommand("/custom-template"));
     try std.testing.expect(!isBuiltinLocalSlashCommand("regular prompt"));

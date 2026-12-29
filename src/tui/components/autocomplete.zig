@@ -35,6 +35,7 @@ pub const builtin_commands = [_]BuiltinCommandDesc{
     .{ .name = "/resume", .description = "Switch session" },
     .{ .name = "/new", .description = "Start a fresh session" },
     .{ .name = "/tree", .description = "Browse session branches" },
+    .{ .name = "/reload", .description = "Reload active model and credentials" },
     .{ .name = "/model", .description = "Switch model" },
     .{ .name = "/login", .description = "Log in to an OAuth / subscription provider" },
     .{ .name = "/logout", .description = "Remove stored OAuth login" },

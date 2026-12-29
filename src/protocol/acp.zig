@@ -706,6 +706,10 @@ const Server = struct {
         const a = arena.allocator();
         var commands: std.ArrayList(AvailableCommand) = .empty;
         try commands.append(a, .{
+            .name = "reload",
+            .description = "Reload active model and credentials (/reload [models|status])",
+        });
+        try commands.append(a, .{
             .name = "goal",
             .description = "Run autonomous goal loop until verified (/goal [--max-iterations N] [--verify CMD] <objective> | status)",
         });
@@ -774,6 +778,18 @@ const Server = struct {
     /// to the model. The reply is emitted as an agent message chunk.
     fn runSessionCommand(self: *Server, scratch: std.mem.Allocator, trimmed: []const u8, token: []const u8, token_end: usize) !?[]const u8 {
         const arg = std.mem.trim(u8, trimmed[token_end..], " \t\r\n");
+        if (std.mem.eql(u8, token, "/reload")) {
+            const command = harness.ReloadCommand.parse(arg) orelse return harness.ReloadCommand.usage;
+            if (command == .status) return try self.h.reloadStatusAlloc(scratch, false);
+            const summary = self.h.reloadModels() catch |err|
+                return try scratch.print("Reload failed (active configuration unchanged): {s}", .{@errorName(err)});
+            if (self.configOptions(scratch)) |options| {
+                try self.update(self.session_id.?, .{ .sessionUpdate = "config_option_update", .configOptions = options });
+            } else |err| {
+                return try scratch.print("Reloaded {s}/{s}. Cannot refresh the model list: {s}", .{ summary.provider, summary.model, @errorName(err) });
+            }
+            return try scratch.print("Reloaded model and credentials: {s}/{s}.", .{ summary.provider, summary.model });
+        }
         if (std.mem.eql(u8, token, "/thinking")) {
             const level = if (arg.len == 0)
                 self.h.statusSummary().thinking_level

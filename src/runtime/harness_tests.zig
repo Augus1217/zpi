@@ -880,6 +880,7 @@ test "switchModel resets implicit defaultThinkingLevel on unconfigured models bu
     _ = try h.switchModel("fixture/plain");
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, h.thinking_level);
     const snap = h.snapshotModelConfig();
+    defer snap.deinit();
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, snap.thinking_level);
     try std.testing.expect(snap.explicit_thinking);
     try std.testing.expectEqualStrings("plain", snap.selection.model);
@@ -1005,4 +1006,104 @@ test "turn_error still fires after turn_started when reconcile fails with Sessio
     try std.testing.expectEqual(@as(usize, 1), rec.started);
     try std.testing.expectEqual(@as(usize, 1), rec.errors);
     try std.testing.expectEqual(@as(?anyerror, error.SessionCommitFailed), rec.last_err);
+}
+
+test "reload stages a literal model and auth, keeps pinned readers and rolls back malformed input" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", dir);
+
+    const first =
+        \\{"providers":{"relay":{"baseUrl":"https://old.invalid","models":[{"id":"org/a:high","defaultThinkingLevel":"low"}]}}}
+    ;
+    const second =
+        \\{"providers":{"relay":{"api":"anthropic-messages","baseUrl":"https://new.invalid","models":[{"id":"org/a:high","contextWindow":64000,"defaultThinkingLevel":"medium"}]}}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "models.json", .data = first });
+    try tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data =
+        \\{"relay":{"type":"api_key","key":"old-key"}}
+    });
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = dir,
+        .provider = "relay",
+        .model = "org/a:high",
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+    const pinned = h.snapshotModelConfig();
+    defer pinned.deinit();
+    var listed = (try h.switchModel("")).listed;
+    defer listed.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data =
+        \\{"defaultProvider":"openai","defaultModel":"another","sandboxMode":"off","defaultThinkingLevel":"max"}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models.json", .data = second });
+    try tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data =
+        \\{"relay":{"type":"api_key","key":"new-key"}}
+    });
+    const changed = try h.reloadModels();
+    try std.testing.expectEqualStrings("org/a:high", changed.model);
+    try std.testing.expectEqual(Api.anthropic_messages, changed.api);
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.medium, changed.thinking_level);
+    try std.testing.expectEqual(@as(u32, 64000), changed.context_window);
+    try std.testing.expectEqualStrings("https://new.invalid/v1/messages", h.anthropic_client.config.endpoint);
+    try std.testing.expectEqualStrings("new-key", h.anthropic_client.config.api_key);
+    try std.testing.expectEqualStrings("old-key", pinned.selection.api_key);
+    try std.testing.expectEqualStrings("https://old.invalid/chat/completions", pinned.selection.endpoint);
+    try std.testing.expectEqualStrings("org/a:high", listed.active_model);
+    try std.testing.expect(h.settings.default_provider == null);
+    _ = try h.setThinking("max");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models.json", .data = first });
+    try h.reloadAuth();
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.max, h.openai_client.config.thinking_level);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"relay":{"baseUrl":"invalid"}}}
+    });
+    try std.testing.expectError(error.InvalidEndpoint, h.reloadModels());
+    try tmp.dir.writeFile(io, .{ .sub_path = "models.json", .data = second });
+    for ([_][]const u8{ "", "{", "{\"relay\":{}}" }) |bad_auth| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data = bad_auth });
+        try std.testing.expectError(error.InvalidAuthFile, h.reloadModels());
+    }
+    try std.testing.expectEqualStrings("new-key", h.openai_client.config.api_key);
+    try std.testing.expectEqual(Api.openai_completions, h.selection.api);
+    const status = try h.reloadStatusAlloc(a, false);
+    defer a.free(status);
+    try std.testing.expect(std.mem.indexOf(u8, status, "PI_CODING_AGENT_DIR") != null);
+    for ([_][]const u8{ "new-key", "old.invalid", dir }) |secret| {
+        try std.testing.expect(std.mem.indexOf(u8, status, secret) == null);
+    }
+}
+
+test "failed session config sidecar write preserves the active strings" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const path = try std.fs.path.join(a, &.{ dir, "session.jsonl" });
+    defer a.free(path);
+    var store = try zpi.session.Store.create(a, io, path, dir);
+    defer store.deinit();
+    try store.setSessionConfig(.{ .provider = "relay", .model = "current", .thinking = .low });
+    // Escaping the control bytes takes the sidecar past its 4 KiB limit.
+    const long_id: [1024]u8 = @splat(1);
+    try std.testing.expectError(error.InvalidSessionConfig, store.setSessionConfig(.{
+        .provider = "relay",
+        .model = &long_id,
+        .thinking = .max,
+    }));
+    try std.testing.expectEqualStrings("current", store.session_config.?.model);
+    try std.testing.expectEqual(zpi.model.ThinkingLevel.low, store.session_config.?.thinking);
 }

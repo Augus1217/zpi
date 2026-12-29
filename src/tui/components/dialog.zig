@@ -151,6 +151,7 @@ pub const hotkeys_lines = [_][]const u8{
     "Alt+V       Attach an image from the clipboard (or Ctrl-V)",
     "Alt+Up/Dn   Recall queued / steer messages (or click pending item)",
     "Esc         Cancel active turn / dismiss popup (keeps draft intact)",
+    "/reload     Refresh current model and credentials (/reload [models|status])",
     "/model      Fuzzy model picker (/model [ref] | --list)",
     "/login      OAuth/provider login  ·  /logout  Remove  ·  /auth  Status",
     "/thinking   Set thinking level (/thinking [level])",

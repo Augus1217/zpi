@@ -9,6 +9,29 @@ Zpi loads user preferences from the active profile's `settings.json`. Stable use
 
 ---
 
+## When changes take effect
+
+| Change | How to apply it |
+| --- | --- |
+| First launch with no credentials | Finish the wizard. The TUI immediately uses the saved provider and model unless a CLI override applies. For a relay, select **7 → Custom provider**, enter the base URL (for example `https://relay.example/v1`), select the API protocol, then enter the model ID and key. |
+| Edit the active definition in `models.json` or rotate credentials in `auth.json` | Run `/reload` or `/reload models`. Check the model, source and CLI overrides with `/reload status`. |
+| Add a model or switch providers | Run `/model --list` to refresh the catalog, then `/model provider/id` to select a model. |
+| Change the launch default | Run `zpi models set-default provider/id` or `zpi init` in a separate terminal. Use `/model provider/id` to switch an existing session. A resumed session can restore its saved model. |
+| Edit `settings.json` or change environment variables externally | Start a new process with the updated environment. Running sessions keep their startup settings. `/new` starts a conversation with the current model. |
+
+Check the active model with `/settings`. Use `zpi doctor` in a separate terminal to check the configuration a new process would load. CLI flags such as `--endpoint`, `--models-file` and `--api-key` can affect model selection and credentials throughout a session. Verify the endpoint before sending a prompt.
+
+### Reload the current model
+
+In the TUI or an ACP session, `/reload` rereads the current provider and literal model ID. It applies the resolved endpoint, credentials, headers, API, token limits, pricing and sampling options to the next request. A level set with `/thinking` or `--thinking` stays in effect. Otherwise, a model's updated default can take effect subject to the existing settings and model suffix. Conversations and usage totals survive the change.
+
+- In the TUI, repeated reloads during a turn run once after the entire turn finishes, before the next prompt. A separate `/model` or `/thinking` change can still take effect between tool calls. In ACP, send the command between turns.
+- A background subagent that has already started using a model keeps its original endpoint and credentials until it finishes. Stop outstanding tasks if the old credentials must no longer be used. Revoke compromised keys at the provider.
+- `/reload status` reads only the in-memory state. It shows the configuration source and whether a reload is pending. It omits endpoint URLs and credential values.
+- If reading, validating or persisting the active selection fails, the previous configuration stays in use. Fix the file and retry before sending sensitive prompts. A successful reload confirms local configuration resolution. It does not test provider connectivity or validate the key with a model request.
+- Removing a stored key can leave another source active. Check CLI overrides, environment variables and model-specific credentials. If a login or logout is saved but the refresh fails, restart or retry `/reload` before continuing.
+- `/reload` keeps the startup settings, environment, permissions, sandbox, project trust, plugins, skills and MCP servers unchanged. Use a fresh process for those changes.
+
 ## Quick Example
 
 ```jsonc

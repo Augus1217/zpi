@@ -2537,8 +2537,15 @@ def check_queued_followup_editing(root, environment, server):
         expect(prompt_marker + b'withdraw me', recalled)
         os.write(master, b'\x15/model queue-fixture/queue-next\r')
         expect(b'Model switch scheduled', start)
+        os.write(master, b'/reload\r')
+        expect(b'Model reload scheduled after this turn', start)
+        os.write(master, b'/reload status\r')
+        expect(b'pending after this turn', start)
+        assert b'Reloaded model and credentials' not in transcript[start:]
         server.queue_stream_release.set()
         completed = expect(b'new model completed', start)
+        expect(b'Reloaded model and credentials', completed)
+        assert b'reload failed' not in transcript[start:]
         expect(prompt_ready, completed)
         assert 'withdraw me' not in server.queue_requests, server.queue_requests
 

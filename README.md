@@ -106,6 +106,8 @@ zpi
 
 Choose **7) Custom provider** in the wizard for an OpenAI, Anthropic, or Gemini-compatible endpoint. Enter the provider ID and base URL, then choose the API protocol. For OpenAI-compatible relays, check the service documentation for **1) `openai-completions`** (Chat Completions) or **2) `openai-responses`** (Responses). Enter the model ID and API key. If the service requires no key, press Enter at the key prompt.
 
+After editing `models.json` or rotating credentials, use `/reload` to refresh the active model. Check the source with `/reload status`. To change models, use `/model --list` and `/model provider/id`. See [when changes take effect](docs/settings.md#when-changes-take-effect).
+
 **Already using pi?** To reuse its model definitions, replace the placeholders below with the provider and model IDs from your `models.json`. The example preserves existing files and skips `auth.json`. To share the entire agent directory instead, set `PI_CODING_AGENT_DIR=~/.pi/agent`. Zpi will also write changes there.
 
 ```sh
@@ -241,7 +243,7 @@ Supported extension hooks cover `input` (transform/handle), `tool_call` (block/m
 <summary><strong>Interactive Commands, Keybindings &amp; Subagent Example</strong></summary>
 
 ### Slash Commands
-`/help`, `/hotkeys`, `/changelog`, `/model`, `/login`, `/logout`, `/auth`, `/security` (interactive policy and sandbox menu), `/full-access` (confirmed unrestricted mode), `/sandbox [status|off|on|mode|allow|remove]`, `/settings`, `/skills`, `/thinking` (level menu or explicit level), `/theme` (palette and save menu, or `/theme [amber|default|nord|catppuccin] [--save]`), `/cost`, `/context` (overview and mode menu, or `/context [trust [--save]]`), `/plan` (action menu or `/plan [on|off|toggle|status]`), `/todo`, `/diff [--staged|--stat]`, `/export [path.md]`, `/history [N|full|compact]`, `/rewind [list|diff|last|<N>] [--branch [--summary]] [--keep]`, `/resume`, `/rename <title>`, `/new`, `/tree`, `/compact`, `/goal [--max-iterations N] [--verify "<cmd>"] <objective>`, `/copy`, `/session`, `/jobs [list|run|logs|kill|clear]`, `/plugins`, `/mcp [ping]`, `/search`, `/exit`.
+`/help`, `/hotkeys`, `/changelog`, `/model`, `/reload [models|status]`, `/login`, `/logout`, `/auth`, `/security` (interactive policy and sandbox menu), `/full-access` (confirmed unrestricted mode), `/sandbox [status|off|on|mode|allow|remove]`, `/settings`, `/skills`, `/thinking` (level menu or explicit level), `/theme` (palette and save menu, or `/theme [amber|default|nord|catppuccin] [--save]`), `/cost`, `/context` (overview and mode menu, or `/context [trust [--save]]`), `/plan` (action menu or `/plan [on|off|toggle|status]`), `/todo`, `/diff [--staged|--stat]`, `/export [path.md]`, `/history [N|full|compact]`, `/rewind [list|diff|last|<N>] [--branch [--summary]] [--keep]`, `/resume`, `/rename <title>`, `/new`, `/tree`, `/compact`, `/goal [--max-iterations N] [--verify "<cmd>"] <objective>`, `/copy`, `/session`, `/jobs [list|run|logs|kill|clear]`, `/plugins`, `/mcp [ping]`, `/search`, `/exit`.
 
 ### Keybindings
 - `Shift+Tab` — cycle thinking levels

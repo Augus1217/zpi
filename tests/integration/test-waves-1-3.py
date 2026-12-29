@@ -169,6 +169,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ])
             return
 
+        if last_user_text == "after-reload":
+            assert self.path == "/new/v1/chat/completions", self.path
+            assert req["model"] == "relay-model", req["model"]
+            assert self.headers.get("Authorization") == "Bearer sk-rotated"
+            assert any(m["content"] == "first-relay-prompt" for m in user_msgs)
+            self._openai_sse([
+                {"choices": [{"index": 0, "delta": {"content": "reloaded turn ok"}, "finish_reason": "stop"}]},
+            ])
+            return
+
         if last_user_text == "check-default-tools":
             for expected in ("read", "write", "edit", "bash", "grep", "find", "ls"):
                 assert expected in tools, f"missing {expected} in {sorted(tools)}"
@@ -346,7 +356,9 @@ def run_pty(args, env, interactions, timeout=20):
                     buf.extend(chunk)
 
         for send_bytes, expect_bytes in interactions:
-            if send_bytes is not None:
+            if callable(send_bytes):
+                send_bytes()
+            elif send_bytes is not None:
                 os.write(master, send_bytes)
             if expect_bytes is not None:
                 read_until(expect_bytes)
@@ -481,6 +493,13 @@ def main():
             # The first prompt must use the relay without restarting Zpi (#7).
             relay_dir = root / "relay-agent-dir"
             relay_dir.mkdir()
+            relay_models = relay_dir / "models.json"
+
+            def edit_relay():
+                config = json.loads(relay_models.read_text())
+                config["providers"]["test-relay"].update(baseUrl=f"{base_url}/new/v1", apiKey="sk-rotated")
+                relay_models.write_text(json.dumps(config))
+
             relay_out, relay_rc = run_pty(
                 [str(binary), "--no-proxy", "--no-session", "--tui-mode", "regular", "--cwd", str(ws)],
                 env={**ob_env, "PI_CODING_AGENT_DIR": str(relay_dir)},
@@ -495,11 +514,20 @@ def main():
                     (None, b"> "),
                     (b"/settings\n", b"Model: test-relay/relay-model"),
                     (b"first-relay-prompt\n", b"relay first turn ok"),
+                    (edit_relay, None),
+                    (b"/reload status\n", b"Models source: PI_CODING_AGENT_DIR"),
+                    (b"/reload other\n", b"Usage: /reload [models|status]"),
+                    (b"/reload\n", b"Reloaded model and credentials: test-relay/relay-model"),
+                    (lambda: relay_models.write_text("{"), None),
+                    (b"/reload models\n", b"reload failed (active configuration unchanged)"),
+                    (b"after-reload\n", b"reloaded turn ok"),
                     (b"/exit\n", None),
                 ],
             )
             assert relay_rc == 0 and "sk-relay-fixture" not in relay_out, (relay_rc, relay_out)
-            print("  [ok] Wave 2b: custom provider, model and credential active on first turn")
+            assert "sk-rotated" not in relay_out, relay_out
+            print("  [ok] Wave 2b: custom provider on first turn, reload and rollback")
+            relay_models.write_text('{"providers":{}}')
 
             # A failed set-default must not be reported as successful setup.
             invalid_settings = relay_dir / "settings.json"

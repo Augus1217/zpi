@@ -155,6 +155,7 @@ pub fn runChild(
     }
 
     const parent_model = self.snapshotModelConfig();
+    defer parent_model.deinit();
     const routed_model: ?[]const u8 = request.model orelse
         (if (request.read_only) self.settings.routing.subagent_read_only else null) orelse
         self.settings.routing.subagent;

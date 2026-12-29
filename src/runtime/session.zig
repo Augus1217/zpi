@@ -304,11 +304,11 @@ pub const Store = struct {
         errdefer self.allocator.free(owned.provider);
         owned.model = try self.allocator.dupe(u8, config.model);
         errdefer self.allocator.free(owned.model);
+        // Commit the sidecar before replacing the in-memory config. On write
+        // failure errdefer releases only the staged strings.
+        if (persist and self.file_inode != 0) try self.writeSessionConfigSidecar(owned);
         self.clearSessionConfig();
         self.session_config = owned;
-        // The session record file is created lazily, so the sidecar is the only
-        // durable copy of the config until the first record is written.
-        if (persist) try self.refreshSessionConfigSidecar();
     }
 
     fn refreshSessionConfigSidecar(self: *Store) !void {

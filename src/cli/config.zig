@@ -46,6 +46,8 @@ pub const Overrides = struct {
     /// Diagnostic/local preflight callers can resolve stored credentials without
     /// refreshing expired OAuth tokens or making network requests.
     allow_auth_refresh: bool = true,
+    /// In a live session, a read error must not replace the working credential.
+    strict_auth: bool = false,
 };
 pub const ModelChoice = struct {
     provider: []const u8,
@@ -91,8 +93,8 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.En
 }
 
 /// Precedence matches loadProvidersObject; only fixed labels are exposed.
-pub fn loadWithSource(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, overrides: Overrides) Loaded {
-    const source: Source = if (overrides.models_file != null)
+pub fn modelsSource(env: *const std.process.Environ.Map, models_file: ?[]const u8) Source {
+    return if (models_file != null)
         .models_file_flag
     else if (env.get("ZPI_MODELS_FILE") != null)
         .models_file_env
@@ -100,9 +102,12 @@ pub fn loadWithSource(allocator: std.mem.Allocator, io: std.Io, env: *const std.
         (if (dir.len == 0) Source.default_agent_dir else Source.agent_dir_env)
     else
         .default_agent_dir;
+}
+
+pub fn loadWithSource(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, overrides: Overrides) Loaded {
     return .{
         .selection = if (loadFromProviders(allocator, io, env, overrides)) |selection| .{ .ok = selection } else |err| .{ .err = err },
-        .source = source,
+        .source = modelsSource(env, overrides.models_file),
     };
 }
 
@@ -202,9 +207,12 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     // Resolve OAuth / auth.json credentials when no explicit CLI key or env key overrides.
     var auth_headers: []const std.http.Header = &.{};
     if (effective_api_key == null and result.api_key.len == 0) {
-        const resolved_auth_opt = oauth.resolveValidCredential(allocator, io, env, provider, overrides.allow_auth_refresh) catch |err| switch (err) {
+        const resolved_auth_opt = oauth.resolveValidCredentialWithOptions(allocator, io, env, provider, .{
+            .allow_refresh = overrides.allow_auth_refresh,
+            .strict = overrides.strict_auth,
+        }) catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => return err,
-            else => null,
+            else => if (overrides.strict_auth) return err else null,
         };
         if (resolved_auth_opt) |resolved_auth| {
             result.api_key = resolved_auth.token;

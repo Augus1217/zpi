@@ -694,7 +694,8 @@ fn run(init: std.process.Init) !void {
                 .tree = CliAdapter.treeErased,
                 .tree_source = if (std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb")) null else CliAdapter.treeSourceErased,
                 .switch_model = CliAdapter.switchModelErased,
-                .apply_pending_model = CliAdapter.applyPendingModelErased,
+                .reload = CliAdapter.reloadErased,
+                .finish_turn_config = CliAdapter.finishTurnConfigErased,
                 .model_source = if (std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb")) null else CliAdapter.modelSourceErased,
                 .set_thinking = CliAdapter.setThinkingErased,
                 .cycle_thinking = CliAdapter.cycleThinkingErased,
@@ -891,7 +892,7 @@ test "copy text follows the active branch and preserves raw Markdown" {
     try std.testing.expectEqualStrings("# 标题\n\n**answer**\n", text);
 }
 
-test "live /thinking and cycleThinking defer while a turn is active and apply after pending model" {
+test "live /reload waits for join, while model and thinking apply at request boundaries" {
     if (comptime !build_options.enable_tui) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -943,6 +944,21 @@ test "live /thinking and cycleThinking defer while a turn is active and apply af
     try std.testing.expect(!adapter.active_turn);
     try std.testing.expect(adapter.worker_active);
 
+    const pinned = h.snapshotModelConfig();
+    defer pinned.deinit();
+    try CliAdapter.reloadErased(&adapter, "status");
+    try std.testing.expect(!adapter.pending_reload);
+    try CliAdapter.reloadErased(&adapter, "");
+    try CliAdapter.reloadErased(&adapter, "models");
+    try std.testing.expect(adapter.pending_reload);
+    try std.testing.expect(h.model_storage == pinned.storage);
+    CliAdapter.applyPendingModelErased(&adapter);
+    try std.testing.expect(adapter.pending_reload);
+    try std.testing.expect(h.model_storage == pinned.storage);
+    CliAdapter.finishTurnConfigErased(&adapter);
+    try std.testing.expect(!adapter.pending_reload);
+    try std.testing.expect(h.model_storage != pinned.storage);
+
     const initial_model = h.selection.model;
     const initial_level = h.thinking_level;
     const initial_client_level = h.openai_client.config.thinking_level;
@@ -979,7 +995,7 @@ test "live /thinking and cycleThinking defer while a turn is active and apply af
     try std.testing.expect(h.explicit_thinking);
     try std.testing.expectEqual(zpi.model.ThinkingLevel.high, h.openai_client.config.thinking_level);
     if (comptime build_options.enable_tui) {
-        try std.testing.expectEqual(@as(usize, 4), sink.notices);
+        try std.testing.expectEqual(@as(usize, 6), sink.notices);
     }
 }
 
