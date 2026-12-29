@@ -200,10 +200,13 @@ pub fn settingsFilePath(allocator: std.mem.Allocator, launch_cwd: []const u8, en
             if (std.mem.eql(u8, agent_dir, "~") or std.mem.startsWith(u8, agent_dir, "~/") or std.mem.startsWith(u8, agent_dir, "~\\")) {
                 const home = @import("platform").env.homeDir(env) orelse return error.MissingHome;
                 const expanded = if (agent_dir.len == 1) try allocator.dupe(u8, home) else try std.fs.path.join(allocator, &.{ home, agent_dir[2..] });
+                defer allocator.free(expanded);
                 const resolved = try std.fs.path.resolveAlloc(allocator, &.{ launch_cwd, expanded });
+                defer allocator.free(resolved);
                 return try std.fs.path.join(allocator, &.{ resolved, "settings.json" });
             }
             const resolved = try std.fs.path.resolveAlloc(allocator, &.{ launch_cwd, agent_dir });
+            defer allocator.free(resolved);
             return try std.fs.path.join(allocator, &.{ resolved, "settings.json" });
         }
     }
@@ -572,6 +575,26 @@ fn parseNonNegativeInt(v: std.json.Value) !u64 {
         },
         else => error.InvalidSettings,
     };
+}
+
+test "settingsFilePath returns an owned path without leaking profile directories" {
+    const a = std.testing.allocator;
+    const home = try std.process.currentPathAlloc(std.testing.io, a);
+    defer a.free(home);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+
+    const dir = try std.fs.path.join(a, &.{ home, ".zpi", "nightly" });
+    defer a.free(dir);
+    const expected = try std.fs.path.join(a, &.{ dir, "settings.json" });
+    defer a.free(expected);
+    for ([_][]const u8{ dir, ".zpi/nightly", "~/.zpi/nightly" }) |profile| {
+        try env.put("PI_CODING_AGENT_DIR", profile);
+        const path = (try settingsFilePath(a, home, &env)).?;
+        defer a.free(path);
+        try std.testing.expectEqualStrings(expected, path);
+    }
 }
 
 test "settings loads defaults, per-model overrides, tools, compaction, and retry policy" {
