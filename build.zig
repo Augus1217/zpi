@@ -435,6 +435,12 @@ pub fn build(b: *std.Build) void {
         mod.addImport("json_args", json_args);
     for ([_]*std.Build.Module{ context_store, replacements, search, harness, pi_session, tui }) |mod|
         mod.addImport("sort", sort_mod);
+    const plugin_worker = b.addModule("zpi_plugin_worker", .{
+        .root_source_file = b.path("packages/zpi-plugin-sdk/zig/worker.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const worker_tests = b.addTest(.{ .name = "plugin-worker-tests", .root_module = plugin_worker });
     const acp = b.createModule(.{
         .root_source_file = b.path("src/protocol/acp.zig"),
         .target = target,
@@ -812,6 +818,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(plugin_tests).step);
     test_step.dependOn(&b.addRunArtifact(context_files_tests).step);
     test_step.dependOn(&b.addRunArtifact(error_hint_tests).step);
+    test_step.dependOn(&b.addRunArtifact(worker_tests).step);
     test_step.dependOn(&b.addRunArtifact(acp_tests).step);
     test_step.dependOn(&b.addRunArtifact(audit_tests).step);
     if (tui_mode == .native) test_step.dependOn(&b.addRunArtifact(tui_tests).step);
