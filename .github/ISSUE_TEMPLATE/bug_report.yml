@@ -1,0 +1,34 @@
+name: Bug report / 缺陷报告
+description: Report a reproducible problem or an accessibility barrier. / 报告故障或无障碍问题。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Chinese is welcome. Search existing issues first. For sensitive reports, follow the [security policy](https://github.com/syuchua/zpi/security/policy).
+        请勿公开凭据、私有路径、完整会话或审计日志。安全问题请先阅读安全政策。
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior / 预期与实际表现
+      description: What went wrong, how often, and how does it affect you?
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 运行环境
+      description: Include zpi --version or commit, install source, OS, architecture and mode. Add terminal or editor details if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      description: Include minimal commands, inputs, keys pressed and redacted output. Describe intermittent behavior if exact steps are unknown.
+    validations:
+      required: true
+  - type: textarea
+    id: regression
+    attributes:
+      label: Regression or workaround / 回归线索或临时方案
+      description: Last known working version, first affected version or any workaround.

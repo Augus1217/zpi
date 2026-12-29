@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Usage questions / 使用问题
+    url: https://github.com/syuchua/zpi/discussions
+    about: Ask how to configure, use or integrate Zpi. / 讨论配置、使用与集成。
+  - name: Security policy / 安全政策
+    url: https://github.com/syuchua/zpi/security/policy
+    about: Read how to arrange private disclosure before sharing details. / 涉及安全问题请先确认私密报告方式。

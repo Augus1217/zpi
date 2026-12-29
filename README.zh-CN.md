@@ -286,6 +286,7 @@ OpenAI Chat Completions 流失败时，运行 `ZPI_TRACE_PROVIDER=1 zpi`。该 t
 ## 文档
 
 - **官网**：[zpiagent.com](https://zpiagent.com)
+- [参与贡献](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [报告安全问题](SECURITY.md) · [无障碍说明](ACCESSIBILITY.md)
 - **社区**：[LINUX DO](https://linux.do) — 在 LINUX DO 社区分享与讨论
 - **指南与运维**：[安装、升级与移除](docs/install.md) · [配置（`settings.json`）](docs/settings.md) · [安全说明](docs/security.md) · [能力与审计契约](docs/spec/security-capabilities.md) · [执行边界](docs/spec/security-boundaries.md)
 - **规范与基准**：[路线图（`v0.6.5` → `v0.7.0`）](docs/roadmap.md) · [兼容性矩阵](docs/spec/compatibility-matrix.md) · [性能基线](docs/spec/performance-baseline.md) · [平台验证](docs/spec/platform-verification.md) · [Windows 与 Web 路线图](docs/spec/windows-and-web.md) · [Zpi Web 与 RPC 桥](docs/zpi-web.md) · [实现规范](docs/spec/implementation-spec.md) · [Zig 代码风格与贡献指南](docs/spec/coding-style-and-contributing.md)

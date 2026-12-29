@@ -1,5 +1,7 @@
 # Security and credentials
 
+To report a suspected security issue, follow the [private reporting instructions](../SECURITY.md). Keep sensitive details out of public issues and discussions.
+
 The opt-in capability and audit contract is defined in [security-capabilities.md](spec/security-capabilities.md). It adds a policy layer without changing the default compatibility behavior.
 
 ## Default OS confinement & secure mode

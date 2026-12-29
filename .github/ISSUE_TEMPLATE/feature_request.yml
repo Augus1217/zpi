@@ -1,0 +1,32 @@
+name: Feature or design proposal / 功能或设计提案
+description: Suggest a feature, performance improvement or design change. / 提议功能、性能优化或设计变更。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Chinese is welcome. Link related issues and PRs. For usage questions, try [Discussions](https://github.com/syuchua/zpi/discussions).
+        欢迎用中文或英文描述一个可以独立验证的目标。请先搜索已有提案。
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case and current behavior / 使用场景与现状
+      description: What are you trying to do? Where does the current workflow fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change / 建议范围
+      description: Describe the smallest change that helps, alternatives and trade-offs.
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility and cost / 兼容性与开销
+      description: Consider defaults, existing sessions, client protocols, permissions, platform support and resource usage.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: How to verify / 验收方法
+      description: Give a concrete input and expected outcome. For performance, include a baseline and measurement method.

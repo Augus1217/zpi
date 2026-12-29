@@ -286,6 +286,7 @@ Native CI covers macOS x64/arm64 and Linux x64/arm64 with Zig tests, offline int
 ## Documentation
 
 - **Website**: [zpiagent.com](https://zpiagent.com)
+- [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Reporting security issues](SECURITY.md) · [Accessibility](ACCESSIBILITY.md)
 - **Community**: [LINUX DO](https://linux.do) — shared & discussed with the LINUX DO community
 - **Guides & Operations**: [Install, upgrade & remove](docs/install.md) · [Configuration (`settings.json`)](docs/settings.md) · [Security notes](docs/security.md) · [Capability & audit contract](docs/spec/security-capabilities.md) · [Execution boundaries](docs/spec/security-boundaries.md)
 - **Specs & Benchmarks**: [Roadmap (`v0.6.5` → `v0.7.0`)](docs/roadmap.md) · [Compatibility matrix](docs/spec/compatibility-matrix.md) · [Performance baseline](docs/spec/performance-baseline.md) · [Platform verification](docs/spec/platform-verification.md) · [Windows and web roadmap](docs/spec/windows-and-web.md) · [Zpi Web and RPC bridge](docs/zpi-web.md) · [Implementation spec](docs/spec/implementation-spec.md) · [Coding style & contributing](docs/spec/coding-style-and-contributing.md)
