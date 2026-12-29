@@ -75,7 +75,11 @@ Windows runs without OS sandbox confinement and displays a warning. Required san
 
 ### First Five Minutes
 
-Run `zpi` directly in a terminal — if no credentials are configured yet, the **interactive first-run wizard** walks you through choosing a provider (OpenAI, Anthropic, Gemini, Codex, Copilot, OpenRouter), logging in via API key (`0600`) or OAuth, setting a default model, and checking OS sandbox status. Re-run the wizard anytime with `zpi init`.
+Run `zpi` in a terminal. If no credentials are configured, the **first-run wizard** lets you choose OpenAI, Anthropic, Gemini, Codex, Copilot, OpenRouter, or a custom provider. It guides you through API key (`0600`) or OAuth setup, sets the default model, and checks the OS sandbox.
+
+Your first message uses the provider and model you just selected. Check both with `/settings`. To reconfigure later, run `zpi init`, then start `zpi`.
+
+> On v0.6.5, restart `zpi` once after the first-run wizard to pick up the saved defaults.
 
 ```sh
 # 1. Interactive one-step setup (or simply run `zpi` on first launch)
@@ -96,20 +100,22 @@ zpi -p "Explain this project"
 zpi
 ```
 
-#### Custom Endpoints / API Relays (Skip First-Run Wizard)
+#### Custom endpoints and API relays
 
-If you use a custom OpenAI/Anthropic/Gemini-compatible relay or already have a `pi` config, you can skip `zpi init` completely by copying `~/.pi/agent/models.json` into `~/.zpi/agent/models.json` (or setting `PI_CODING_AGENT_DIR=~/.pi/agent`) and creating a minimal `~/.zpi/agent/settings.json`:
+Choose **7) Custom provider** in the wizard for an OpenAI, Anthropic, or Gemini-compatible endpoint. Enter the provider ID and base URL, then choose the API protocol. For OpenAI-compatible relays, check the service documentation for **1) `openai-completions`** (Chat Completions) or **2) `openai-responses`** (Responses). Enter the model ID and API key. If the service requires no key, press Enter at the key prompt.
+
+**Already using pi?** To reuse its model definitions, replace the placeholders below with the provider and model IDs from your `models.json`. The example preserves existing files and skips `auth.json`. To share the entire agent directory instead, set `PI_CODING_AGENT_DIR=~/.pi/agent`. Zpi will also write changes there.
 
 ```sh
 mkdir -p ~/.zpi/agent
-cp ~/.pi/agent/models.json ~/.zpi/agent/models.json   # reuse existing pi relay/provider definitions
-cat <<'EOF' > ~/.zpi/agent/settings.json
+test -e ~/.zpi/agent/models.json || cp ~/.pi/agent/models.json ~/.zpi/agent/models.json
+test -e ~/.zpi/agent/settings.json || cat <<'EOF' > ~/.zpi/agent/settings.json
 {
   "defaultProvider": "your-relay-provider",
   "defaultModel": "your-model-id"
 }
 EOF
-zpi   # launches straight into the TUI without the first-run wizard
+zpi
 ```
 
 See [docs/settings.md](docs/settings.md) for full `settings.json` and `models.json` options.

@@ -75,7 +75,11 @@ Windows 上运行时没有操作系统沙箱隔离，并会显示警告。要求
 
 ### 上手五分钟
 
-直接在终端运行 `zpi`——如果尚未配置凭据，**交互式首次运行向导**会引导你选择 provider（OpenAI、Anthropic、Gemini、Codex、Copilot、OpenRouter），通过 API key（`0600`）或 OAuth 登录，设置默认模型，并检查操作系统沙箱状态。随时可用 `zpi init` 重新运行向导。
+直接在终端运行 `zpi`。如果尚未配置凭据，**首次运行向导**会引导你选择 OpenAI、Anthropic、Gemini、Codex、Copilot、OpenRouter 或自定义服务商，通过 API Key（`0600`）或 OAuth 登录，设置默认模型并检查操作系统沙箱状态。
+
+向导完成后，第一条消息就会使用刚选好的服务商和模型。可用 `/settings` 确认当前选择。以后要重新配置，先运行 `zpi init`，完成后再运行 `zpi`。
+
+> 如果使用 v0.6.5，完成首次运行向导后请重启一次 `zpi`，让保存的默认配置生效。
 
 ```sh
 # 1. 交互式一步配置（或首次启动时直接运行 `zpi`）
@@ -96,20 +100,22 @@ zpi -p "Explain this project"
 zpi
 ```
 
-#### 自定义端点 / API 中转（跳过首次运行向导）
+#### 自定义端点 / API 中转
 
-如果你使用自定义的 OpenAI/Anthropic/Gemini 兼容中转，或已有 `pi` 配置，可以把 `~/.pi/agent/models.json` 复制到 `~/.zpi/agent/models.json`（或设置 `PI_CODING_AGENT_DIR=~/.pi/agent`），再创建一个最小的 `~/.zpi/agent/settings.json`，从而完全跳过 `zpi init`：
+如果端点兼容 OpenAI、Anthropic 或 Gemini，在向导中选择 **7) Custom provider**。填写 Provider ID 和 Base URL，然后选择 API 协议。使用 OpenAI 兼容中转时，按服务商文档选择 **1) `openai-completions`**（Chat Completions）或 **2) `openai-responses`**（Responses）。接着填写 Model ID 和 API Key。如果服务无需密钥，在 API Key 提示处直接按回车。
+
+**已有 pi 配置？** 要复用模型定义，请把下方占位符替换为 `models.json` 中的 Provider ID 和 Model ID。示例会保留已有文件，不会复制 `auth.json`。如果想共享整个配置目录，可设置 `PI_CODING_AGENT_DIR=~/.pi/agent`，Zpi 的修改也会写入该目录。
 
 ```sh
 mkdir -p ~/.zpi/agent
-cp ~/.pi/agent/models.json ~/.zpi/agent/models.json   # 复用已有的 pi 中转/provider 定义
-cat <<'EOF' > ~/.zpi/agent/settings.json
+test -e ~/.zpi/agent/models.json || cp ~/.pi/agent/models.json ~/.zpi/agent/models.json
+test -e ~/.zpi/agent/settings.json || cat <<'EOF' > ~/.zpi/agent/settings.json
 {
   "defaultProvider": "your-relay-provider",
   "defaultModel": "your-model-id"
 }
 EOF
-zpi   # 直接进入 TUI，不出现首次运行向导
+zpi
 ```
 
 完整的 `settings.json` 与 `models.json` 选项见 [docs/settings.md](docs/settings.md)。
