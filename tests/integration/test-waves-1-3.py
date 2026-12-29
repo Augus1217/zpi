@@ -160,6 +160,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 last_user_text = um["content"]
                 break
 
+        if last_user_text == "first-relay-prompt":
+            assert self.path == "/v1/chat/completions", self.path
+            assert req["model"] == "relay-model", req["model"]
+            assert self.headers.get("Authorization") == "Bearer sk-relay-fixture"
+            self._openai_sse([
+                {"choices": [{"index": 0, "delta": {"content": "relay first turn ok"}, "finish_reason": "stop"}]},
+            ])
+            return
+
         if last_user_text == "check-default-tools":
             for expected in ("read", "write", "edit", "bash", "grep", "find", "ls"):
                 assert expected in tools, f"missing {expected} in {sorted(tools)}"
@@ -455,6 +464,7 @@ def main():
                     (b"1\n", b"Paste openai API key"),
                     (b"sk-onboard-fixture-key\n", b"Setup complete"),
                     (None, b"> "),
+                    (b"/settings\n", b"Security:"),
                     (b"/exit\n", None),
                 ],
             )
@@ -464,7 +474,43 @@ def main():
             assert auth_file.exists() and (auth_file.stat().st_mode & 0o777) == 0o600
             auth_data = json.loads(auth_file.read_text())
             assert auth_data["openai"].get("key") == "sk-onboard-fixture-key", auth_data
+            saved_defaults = json.loads((ob_dir / "settings.json").read_text())
+            assert f"Model: openai/{saved_defaults['defaultModel']} " in ob_out, ob_out
             print("  [ok] Wave 2b: first-run interactive onboarding (hidden key input, mode 0600 auth.json)")
+
+            # The first prompt must use the relay without restarting Zpi (#7).
+            relay_dir = root / "relay-agent-dir"
+            relay_dir.mkdir()
+            relay_out, relay_rc = run_pty(
+                [str(binary), "--no-proxy", "--no-session", "--tui-mode", "regular", "--cwd", str(ws)],
+                env={**ob_env, "PI_CODING_AGENT_DIR": str(relay_dir)},
+                interactions=[
+                    (None, b"Selection [1-7/q]"),
+                    (b"7\n", b"Provider ID"),
+                    (b"test-relay\n", b"Base URL"),
+                    (f"{base_url}/v1\n".encode(), b"Selection [1]"),
+                    (b"1\n", b"Model ID"),
+                    (b"relay-model\n", b"API key (input hidden"),
+                    (b"sk-relay-fixture\n", b"Setup complete"),
+                    (None, b"> "),
+                    (b"/settings\n", b"Model: test-relay/relay-model"),
+                    (b"first-relay-prompt\n", b"relay first turn ok"),
+                    (b"/exit\n", None),
+                ],
+            )
+            assert relay_rc == 0 and "sk-relay-fixture" not in relay_out, (relay_rc, relay_out)
+            print("  [ok] Wave 2b: custom provider, model and credential active on first turn")
+
+            # A failed set-default must not be reported as successful setup.
+            invalid_settings = relay_dir / "settings.json"
+            invalid_settings.write_text("[]")
+            failed = subprocess.run(
+                [str(binary), "init"], input="1\nsk-onboard-fixture-key\n",
+                env={**ob_env, "PI_CODING_AGENT_DIR": str(relay_dir)},
+                capture_output=True, text=True, timeout=10,
+            )
+            assert failed.returncode != 0 and "Setup complete" not in failed.stdout, failed
+            assert invalid_settings.read_text() == "[]"
 
             # 5. Wave 3b: Multimodal `read` image support (Anthropic + OpenAI)
             r_img_anth = subprocess.run(

@@ -1262,7 +1262,7 @@ fn runFirstRunOnboardingImpl(
     const default_spec = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ chosen.provider, chosen.default_model }, 0);
     defer a.free(default_spec);
     const set_default_args = [_][:0]const u8{ "set-default", default_spec };
-    runModels(io, a, launch_cwd, env, &set_default_args, writer) catch {};
+    try runModels(io, a, launch_cwd, env, &set_default_args, writer);
     if (sandbox.detectBackend(io, .auto)) |backend| {
         try writer.print("OS sandbox: {s} (default: workspace-write + /tmp).\n", .{@tagName(backend)});
     } else |_| {
@@ -1398,7 +1398,7 @@ fn runCustomProviderOnboarding(
     const default_spec = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ provider_id, model_id }, 0);
     defer a.free(default_spec);
     const set_default_args = [_][:0]const u8{ "set-default", default_spec };
-    runModels(io, a, launch_cwd, env, &set_default_args, writer) catch {};
+    try runModels(io, a, launch_cwd, env, &set_default_args, writer);
     if (sandbox.detectBackend(io, .auto)) |backend| {
         try writer.print("OS sandbox: {s} (default: workspace-write + /tmp).\n", .{@tagName(backend)});
     } else |_| {

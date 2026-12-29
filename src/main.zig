@@ -340,7 +340,7 @@ fn run(init: std.process.Init) !void {
     defer image_input.deinit();
     const images = try initial_prompt.buildImages(image_input.allocator(), init.io, host_cwd, init.environ_map.get("HOME"), options.image_files.items);
     if (prompt.len == 0 and images.len == 0 and options.mode != .interactive and options.mode != .rpc and options.mode != .acp) return error.EmptyPrompt;
-    const settings = try harness.loadSettings(a, init.io, host_cwd, init.environ_map);
+    var settings = try harness.loadSettings(a, init.io, host_cwd, init.environ_map);
     const security_mode = options.security_mode orelse settings.security_mode;
     // Leave unattended validation to the harness, but never satisfy its
     // explicit --security-policy requirement from settings.
@@ -372,6 +372,11 @@ fn run(init: std.process.Init) !void {
                 var ob_writer = std.Io.File.stdout().writerStreaming(init.io, &ob_buf);
                 const configured = try manage.runFirstRunOnboarding(init.io, a, host_cwd, init.environ_map, std.Io.File.stdin(), &ob_writer.interface);
                 if (!configured) return err;
+                // Only the model defaults changed. Keep the security and plugin
+                // settings captured before the interactive wizard.
+                const updated = try harness.loadSettings(a, init.io, host_cwd, init.environ_map);
+                settings.default_provider = updated.default_provider;
+                settings.default_model = updated.default_model;
             }
         };
     }
