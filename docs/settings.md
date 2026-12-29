@@ -1,6 +1,6 @@
 # Configuration Reference (`settings.json`)
 
-Zpi loads user preferences from `~/.zpi/agent/settings.json` (or `$PI_CODING_AGENT_DIR/settings.json` when `PI_CODING_AGENT_DIR` is set).
+Zpi loads user preferences from the active profile's `settings.json`. Stable uses `~/.zpi/agent/`, Nightly uses `~/.zpi/nightly/` and PR Preview uses `~/.zpi/pr-NUMBER/`. Setting `PI_CODING_AGENT_DIR` overrides the settings, credentials and managed plugin directory. Set `PI_CODING_AGENT_SESSION_DIR` separately to override the session directory. Examples below use Stable paths. Project-local paths stay the same across channels. See [development builds](install.md#development-builds).
 
 - **Format**: Bounded JSONC subset (supports `//` line comments and trailing commas; block comments are unsupported), max size **4 MiB**.
 - **Fail-closed validation**: Invalid JSON, wrong field types, or out-of-range values fail startup with `InvalidSettings` rather than silently falling back.
@@ -152,7 +152,7 @@ Never read from untrusted project `.zpi/agent/settings.json`. Each model spec us
 | `sandboxExtraWritePaths` | `string[]` | `[]` | Up to 32 additional writable (and readable) directories under `workspace-write` confinement (`~/` and paths relative to `settings.json` are supported). Can also be granted interactively on demand or via `/sandbox allow write <path> --save`. |
 | `subagentIsolation` | `string` | `null` (`"auto"`) | Subagent workspace isolation: `"auto"` (isolates parallel batches in git worktrees), `"shared"`, or `"worktree"`. Overridden by `--subagent-isolation`. |
 | `maxTurns` | `integer \| null` | `null` (unlimited) | Maximum agent turns per prompt (`1`–`10000`, or `null` for unlimited). Overridden by `--max-turns`. |
-| `sessionDir` | `string` | `~/.zpi/agent/sessions` | Directory for persisted JSONL sessions. Overridden by `PI_CODING_AGENT_SESSION_DIR` or `--session-dir`. |
+| `sessionDir` | `string` | `sessions/` in the active profile | Directory for persisted JSONL sessions. Overridden by `PI_CODING_AGENT_SESSION_DIR` or `--session-dir`. |
 | `loadProjectContext` | `boolean` | `false` | Opt in to loading `AGENTS.md` / `CLAUDE.md` as inert data. Overridden by `--enable-project-context` / `--no-context-files`. |
 
 ### Context Compaction, Observation Masking & Retries

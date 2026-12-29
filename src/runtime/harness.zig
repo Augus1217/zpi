@@ -1308,6 +1308,48 @@ pub const Harness = struct {
         return registered_tools;
     }
 
+    // A Windows installation copies just the executable into the shared bin
+    // directory. Unpacked archives and local builds keep their adjacent share/.
+    fn hostScript(a: std.mem.Allocator, io: std.Io, script: []const u8) ![]const u8 {
+        const exe_dir = try std.process.executableDirPathAlloc(io, a);
+        const options = @import("build_options");
+        if (comptime @import("builtin").os.tag == .windows and !std.mem.startsWith(u8, options.agent_profile, "pr-")) {
+            const arch = if (@import("builtin").cpu.arch == .aarch64) "arm64" else "x64";
+            return windowsHostScript(a, io, exe_dir, options.command, zpi.VERSION ++ "-windows-" ++ arch, script);
+        }
+        return std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", script });
+    }
+
+    fn windowsHostScript(a: std.mem.Allocator, io: std.Io, exe_dir: []const u8, command: []const u8, runtime: []const u8, script: []const u8) ![]const u8 {
+        const opt = try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "opt", command });
+        defer a.free(opt);
+        std.Io.Dir.cwd().access(io, opt, .{}) catch |err| switch (err) {
+            error.FileNotFound => return std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", script }),
+            else => return err,
+        };
+        return std.fs.path.join(a, &.{ opt, runtime, "share", "zpi", script });
+    }
+
+    test "Windows host scripts follow the installed channel or unpacked archive" {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        const bin = try std.fs.path.join(a, &.{ root, "bin" });
+        for ([_][]const u8{ "ts-host.mjs", "zpi-plugin-host.mjs" }) |script| {
+            const local = try std.fs.path.join(a, &.{ root, "share", "zpi", script });
+            try std.testing.expectEqualStrings(local, try windowsHostScript(a, io, bin, "zpi", "unpacked", script));
+        }
+        for ([_][]const u8{ "zpi", "zpi-nightly" }) |command| {
+            try tmp.dir.createDirPath(io, try std.fs.path.join(a, &.{ "opt", command }));
+            const installed = try std.fs.path.join(a, &.{ root, "opt", command, "1.2.3-windows-x64", "share", "zpi", "ts-host.mjs" });
+            try std.testing.expectEqualStrings(installed, try windowsHostScript(a, io, bin, command, "1.2.3-windows-x64", "ts-host.mjs"));
+        }
+    }
+
     fn initExtensions(
         self: *Harness,
         a: std.mem.Allocator,
@@ -1324,10 +1366,8 @@ pub const Harness = struct {
         const sdk_directory = try std.fs.path.resolveAlloc(a, &.{ host_cwd, options.pi_sdk.? });
         const script = if (options.extension_host) |path|
             try std.fs.path.resolveAlloc(a, &.{ host_cwd, path })
-        else blk: {
-            const exe_dir = try std.process.executableDirPathAlloc(io, a);
-            break :blk try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", "ts-host.mjs" });
-        };
+        else
+            try hostScript(a, io, "ts-host.mjs");
         const paths = try a.alloc([]const u8, options.extensions.len);
         for (options.extensions, paths) |path, *resolved| {
             resolved.* = try std.fs.path.resolveAlloc(a, &.{ host_cwd, path });
@@ -1420,8 +1460,7 @@ pub const Harness = struct {
             }
         }
         const script: ?[]const u8 = if (needs_node) blk: {
-            const exe_dir = try std.process.executableDirPathAlloc(io, a);
-            const resolved = try std.fs.path.resolveAlloc(a, &.{ exe_dir, "..", "share", "zpi", "zpi-plugin-host.mjs" });
+            const resolved = try hostScript(a, io, "zpi-plugin-host.mjs");
             if ((std.Io.Dir.cwd().statFile(io, resolved, .{}) catch return error.PluginHostMissing).kind != .file) return error.PluginHostMissing;
             break :blk resolved;
         } else null;

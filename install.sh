@@ -52,6 +52,7 @@ warn() {
 usage() {
     printf '%s\n' 'Usage: install.sh [--headless] [--with-search-tools | --without-search-tools]' \
         'Set ZPI_VERSION to select a release. The default is the latest stable release.' \
+        'Set ZPI_CHANNEL=nightly to install zpi-nightly alongside zpi.' \
         'Set ZPI_HEADLESS=1 or pass --headless on Linux to install the smaller no-TUI build.'
 }
 
@@ -136,7 +137,24 @@ get_https() {
 step 'Target' "${c_bold}${platform}${c_reset}"
 
 version=${ZPI_VERSION:-}
-if [ -z "$version" ]; then
+channel=${ZPI_CHANNEL:-stable}
+case $channel in
+    stable) command_name=zpi ;;
+    nightly) command_name=zpi-nightly ;;
+    *) fail 'Expected ZPI_CHANNEL=stable or nightly. PR previews are available from Actions.' ;;
+esac
+if [ "$channel" = nightly ] && [ -z "$version" ]; then
+    metadata=$(get_https https://api.github.com/repos/syuchua/zpi/releases/tags/nightly)
+    # The publisher commits a new release title after verifying all assets.
+    version=$(printf '%s\n' "$metadata" | awk '
+        /"tag_name"[[:space:]]*:[[:space:]]*"nightly"/ { tag = 1 }
+        /"prerelease"[[:space:]]*:[[:space:]]*true/ { prerelease = 1 }
+        match($0, /"name"[[:space:]]*:[[:space:]]*"Zpi Nightly v[0-9A-Za-z.-]+"/) {
+            s = substr($0, RSTART, RLENGTH-1); sub(/^.*Nightly v/, "", s)
+        }
+        END { if (tag && prerelease) print s }')
+    [ -n "$version" ] || fail 'Could not resolve the nightly version.'
+elif [ -z "$version" ]; then
     latest_url=$repo_url/releases/latest
     release_url=$(get_https -o /dev/null -w '%{url_effective}' "$latest_url")
     case $release_url in
@@ -147,14 +165,22 @@ fi
 version=${version#v}
 printf '%s\n' "$version" | awk 'NR != 1 || $0 !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$/ { bad = 1 } END { exit (NR != 1 || bad) }' ||
     fail 'Expected ZPI_VERSION in the form vMAJOR.MINOR.PATCH.'
+case "$channel:$version" in
+    nightly:*)
+        printf '%s\n' "$version" | awk -F. '
+            length > 64 || $0 !~ /^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]+\.[1-9][0-9]*\.g[0-9a-f]+$/ ||
+            length($4) != 8 || length($6) != 13 { exit 1 }' || fail 'Invalid nightly version.'
+        ;;
+    stable:*-nightly.*|stable:*-pr.*) fail 'Version does not match the selected channel.' ;;
+esac
 
 step 'Release' "${c_amber}v${version}${c_reset}"
 
 umask 077
 local_root=${HOME:?HOME must be set}/.local
-opt_dir=$local_root/opt/zpi
+opt_dir=$local_root/opt/$command_name
 bin_dir=$local_root/bin
-link=$bin_dir/zpi
+link=$bin_dir/$command_name
 if [ -e "$link" ] && [ ! -L "$link" ]; then
     fail "Refusing to replace a non-symlink at $link."
 fi
@@ -162,6 +188,7 @@ mkdir -p "$opt_dir" "$bin_dir"
 release=zpi-$version-$platform
 archive=$release.tar.gz
 base_url=$repo_url/releases/download/v$version
+if [ "$channel" = nightly ]; then base_url=$repo_url/releases/download/nightly; fi
 tmp=$(mktemp -d "$opt_dir/.install.XXXXXX")
 link_stage=
 trap 'rm -rf "${tmp:?}"; if [ -n "$link_stage" ]; then rm -rf "$link_stage"; fi' EXIT
@@ -199,6 +226,22 @@ if tar -tf "$tmp/$archive" "$release/$plugin_host" >/dev/null 2>&1; then
         [ -s "$package/$example_dir/$example" ] || fail 'Release archive contains an empty plugin example file.'
     done
 fi
+if [ "$channel" = nightly ]; then
+    # Install the same SDK sources as the binary without unpacking arbitrary paths.
+    for sdk in zpi-plugin-sdk zpi-rpc-sdk zpi-rpc-sdk-py; do
+        sdk_dir=share/zpi/packages/$sdk
+        mkdir -p "$package/$sdk_dir"
+        files='README.md index.d.ts index.mjs package.json'
+        if [ "$sdk" = zpi-rpc-sdk-py ]; then
+            mkdir -p "$package/$sdk_dir/zpi_rpc_sdk"
+            files='README.md pyproject.toml zpi_rpc_sdk/__init__.py zpi_rpc_sdk/client.py'
+        fi
+        for file in $files; do
+            tar -xOzf "$tmp/$archive" "$release/$sdk_dir/$file" > "$package/$sdk_dir/$file" ||
+                fail 'Nightly archive is missing an SDK file.'
+        done
+    done
+fi
 chmod 700 "$package/bin/zpi"
 [ "$("$package/bin/zpi" --version)" = "zpi $version" ] || fail 'Release binary version mismatch.'
 
@@ -228,18 +271,18 @@ case :$PATH: in
     *:"$bin_dir":*) ;;
     *)
         printf '\n'
-        warn 'PATH' "Add ${c_cyan}${bin_dir}${c_reset} to PATH to run zpi:"
+        warn 'PATH' "Add ${c_cyan}${bin_dir}${c_reset} to PATH to run $command_name:"
         printf '                 %sexport PATH="%s:$PATH"%s\n' "$c_dim" "$bin_dir" "$c_reset"
         ;;
 esac
 
 printf '\n'
 printf '  %sNext steps%s\n' "$c_bold" "$c_reset"
-printf '    %s1.%s Authenticate  %szpi auth login anthropic%s\n' "$c_amber" "$c_reset" "$c_cyan" "$c_reset"
-printf '    %s2.%s Zig plugins   %szpi plugin install syuchua/zpi-plugins/plugins/lsp%s\n' "$c_amber" "$c_reset" "$c_cyan" "$c_reset"
-printf '                     %szpi plugin install syuchua/zpi-plugins/plugins/memory%s\n' "$c_cyan" "$c_reset"
-printf '    %s3.%s Verify & run  %szpi doctor && zpi%s\n' "$c_amber" "$c_reset" "$c_cyan" "$c_reset"
-printf '    %s*%s  Upgrade later %szpi update%s %s(add --plugins to also update plugins)%s\n' "$c_dim" "$c_reset" "$c_dim" "$c_reset" "$c_dim" "$c_reset"
+printf '    %s1.%s Authenticate  %s%s auth login anthropic%s\n' "$c_amber" "$c_reset" "$c_cyan" "$command_name" "$c_reset"
+printf '    %s2.%s Zig plugins   %s%s plugin install syuchua/zpi-plugins/plugins/lsp%s\n' "$c_amber" "$c_reset" "$c_cyan" "$command_name" "$c_reset"
+printf '                     %s%s plugin install syuchua/zpi-plugins/plugins/memory%s\n' "$c_cyan" "$command_name" "$c_reset"
+printf '    %s3.%s Verify & run  %s%s doctor && %s%s\n' "$c_amber" "$c_reset" "$c_cyan" "$command_name" "$command_name" "$c_reset"
+printf '    %s*%s  Upgrade later %s%s update%s %s(add --plugins to also update plugins)%s\n' "$c_dim" "$c_reset" "$c_dim" "$command_name" "$c_reset" "$c_dim" "$c_reset"
 printf '\n'
 
 need_rg=0

@@ -11,8 +11,16 @@ $Arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitect
     default { throw "Unsupported Windows architecture: $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)" }
 }
 
+$Channel = if ($env:ZPI_CHANNEL) { $env:ZPI_CHANNEL } else { 'stable' }
+if ($Channel -notin @('stable', 'nightly')) { throw 'Expected ZPI_CHANNEL=stable or nightly' }
+$CommandName = if ($Channel -eq 'nightly') { 'zpi-nightly' } else { 'zpi' }
 if ($env:ZPI_VERSION) {
     $Version = $env:ZPI_VERSION.Trim().TrimStart('v')
+} elseif ($Channel -eq 'nightly') {
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/tags/nightly" -Headers @{ 'User-Agent' = 'zpi-installer' }
+    if ($release.tag_name -cne 'nightly' -or -not $release.prerelease -or
+        $release.name -cnotmatch '^Zpi Nightly v(.+)$') { throw 'Invalid nightly release' }
+    $Version = $Matches[1]
 } else {
     Write-Host "Resolving latest Zpi release from github.com/$Repo..."
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'zpi-installer' }
@@ -20,10 +28,19 @@ if ($env:ZPI_VERSION) {
     $Version = $release.tag_name.Trim().TrimStart('v')
 }
 
+if ($Channel -eq 'nightly') {
+    if ($Version.Length -gt 64 -or $Version -cnotmatch '^\d+\.\d+\.\d+-nightly\.\d{8}\.[1-9]\d*\.g[0-9a-f]{12}$') {
+        throw 'Invalid nightly version'
+    }
+} elseif ($Version -cnotmatch '^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$' -or $Version -match '-(pr|nightly)\.') {
+    throw 'Invalid version for this channel'
+}
 $ReleaseName = "zpi-$Version-$Arch"
 $ArchiveName = "$ReleaseName.zip"
 $BaseUrl = if ($env:ZPI_BASE_URL) {
     $env:ZPI_BASE_URL.TrimEnd('/')
+} elseif ($Channel -eq 'nightly') {
+    "https://github.com/$Repo/releases/download/nightly"
 } else {
     "https://github.com/$Repo/releases/download/v$Version"
 }
@@ -34,10 +51,10 @@ $InstallRoot = if ($env:ZPI_INSTALL_ROOT) {
     Join-Path $env:LOCALAPPDATA 'Programs\zpi'
 }
 $BinDir = Join-Path $InstallRoot 'bin'
-$OptDir = Join-Path $InstallRoot 'opt\zpi'
+$OptDir = Join-Path $InstallRoot "opt\$CommandName"
 New-Item -ItemType Directory -Force -Path $BinDir, $OptDir | Out-Null
 
-$Stage = Join-Path ([System.IO.Path]::GetTempPath()) ("zpi-install-" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8))
+$Stage = Join-Path $OptDir ("zpi-install-" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
 try {
@@ -75,21 +92,41 @@ try {
         throw "Release archive missing bin\zpi.exe"
     }
 
-    $DestRuntime = Join-Path $OptDir "$Version-$Arch"
-    if (Test-Path -LiteralPath $DestRuntime) {
-        Remove-Item -LiteralPath $DestRuntime -Recurse -Force
+    if ((& $ExtractedBin --version).Trim() -ne "zpi $Version" -or $LASTEXITCODE -ne 0) {
+        throw 'Release binary version mismatch'
     }
-    Move-Item -LiteralPath $ExtractedRuntime -Destination $DestRuntime
+    foreach ($name in @('pi-sdk.mjs', 'ts-host.mjs', 'zpi-plugin-host.mjs')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $ExtractedRuntime "share\zpi\$name") -PathType Leaf)) {
+            throw "Release archive missing share\zpi\$name"
+        }
+    }
 
-    $TargetExe = Join-Path $BinDir 'zpi.exe'
-    $OldExe = Join-Path $BinDir 'zpi.exe.old'
-    if (Test-Path -LiteralPath $OldExe) {
-        Remove-Item -LiteralPath $OldExe -Force -ErrorAction SilentlyContinue
+    # Keep all moves on the same volume. Never replace the other channel's hosts.
+    $DestRuntime = Join-Path $OptDir "$Version-$Arch"
+    $Previous = Join-Path $Stage 'previous'
+    $TargetExe = Join-Path $BinDir "$CommandName.exe"
+    $OldExe = "$TargetExe.old"
+    $NewExe = Join-Path $Stage 'new.exe'
+    Copy-Item -LiteralPath $ExtractedBin -Destination $NewExe
+    $MovedExe = $false
+    $MovedRuntime = $false
+    try {
+        if (Test-Path -LiteralPath $DestRuntime) {
+            Move-Item -LiteralPath $DestRuntime -Destination $Previous
+        }
+        Move-Item -LiteralPath $ExtractedRuntime -Destination $DestRuntime
+        $MovedRuntime = $true
+        if (Test-Path -LiteralPath $TargetExe) {
+            Move-Item -LiteralPath $TargetExe -Destination $OldExe -Force
+            $MovedExe = $true
+        }
+        Move-Item -LiteralPath $NewExe -Destination $TargetExe
+    } catch {
+        if ($MovedExe) { Move-Item -LiteralPath $OldExe -Destination $TargetExe }
+        if ($MovedRuntime) { Move-Item -LiteralPath $DestRuntime -Destination $ExtractedRuntime }
+        if (Test-Path -LiteralPath $Previous) { Move-Item -LiteralPath $Previous -Destination $DestRuntime }
+        throw
     }
-    if (Test-Path -LiteralPath $TargetExe) {
-        Move-Item -LiteralPath $TargetExe -Destination $OldExe -Force
-    }
-    Copy-Item -LiteralPath (Join-Path $DestRuntime 'bin\zpi.exe') -Destination $TargetExe -Force
 
     # Add BinDir to User PATH if not already present.
     $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -111,7 +148,7 @@ try {
 
     $InstalledVer = (& $TargetExe --version).Trim()
     Write-Host "Installed $InstalledVer to $TargetExe"
-    Write-Host "Run 'zpi doctor' to check your environment. To uninstall, delete $InstallRoot."
+    Write-Host "Run '$CommandName doctor' to check your environment."
 } finally {
     Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
 }

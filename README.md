@@ -47,6 +47,8 @@
 
 Supports **macOS (`arm64` / `x64`)**, **Linux (`x64` / `arm64`, both `glibc` and `musl`)**, and a **Windows x64 preview**.
 
+To try unreleased changes with matching SDKs, use [Nightly from main or a PR preview](docs/install.md#development-builds). Both keep separate user profiles by default.
+
 ```sh
 # Shell installer (auto-detects OS/Arch/libc, SHA-256 verified, atomic symlink)
 curl -fsSL https://zpiagent.com/install.sh | bash

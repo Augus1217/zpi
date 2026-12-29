@@ -5417,8 +5417,9 @@ def installed_version():
 
 
 def check_option_diagnostics(root, environment):
+    program = "zpi-nightly" if b"-nightly." in installed_version() else "zpi"
     for args, error, hint in [
-        (['--bad-flag'], b'UnknownOption', b'unrecognized option; run `zpi --help` for the complete flag list'),
+        (['--bad-flag'], b'UnknownOption', f'unrecognized option; run `{program} --help` for the complete flag list'.encode()),
         (['--api-key'], b'MissingValue', b'an option is missing its value'),
         (['--mode', 'acp', 'prompt-text'], b'AcpPromptArguments', b'--mode acp serves ACP over stdin/stdout'),
     ]:
@@ -6127,7 +6128,18 @@ for line in sys.stdin:
                 result = run_cli(recent_args + flags + ['-p', prompt], input='', text=True,
                                         capture_output=True, env=recent_env, timeout=20)
                 assert result.returncode == 0 and result.stdout == prompt + ' complete\n', (result.stderr, server.failures)
-            recent_dir = recent_home / '.zpi/agent/sessions'
+            profile = 'agent'
+            if '-nightly.' in version:
+                profile = 'nightly'
+            elif '-pr.' in version:
+                profile = 'pr-' + version.split('-pr.')[1].split('.')[0]
+            command = "zpi-nightly" if profile == "nightly" else "zpi"
+            for args, path in [([], "models.json"), (["init"], "auth.json"),
+                               (["plugin"], "plugins/"), (["sessions"], "sessions/")]:
+                help_text = run_cli([BINARY, *args, "--help"], text=True, capture_output=True,
+                                    env=recent_env, timeout=5, check=True).stdout
+                assert f"~/.zpi/{profile}/{path}" in help_text and f"{command} " in help_text, help_text
+            recent_dir = recent_home / '.zpi' / profile / 'sessions'
             recent_files = list(recent_dir.glob('*.jsonl'))
             assert len(recent_files) == 1
             recent_file = recent_files[0]

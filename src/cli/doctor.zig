@@ -4,6 +4,7 @@
 //! package metadata are reported.
 const std = @import("std");
 const zpi = @import("zpi");
+const command = @import("build_options").command;
 /// Reported by main, which owns the compile-time TUI option.
 pub var tui_built = true;
 const config = @import("config");
@@ -92,9 +93,9 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
             "not loaded unless explicitly trusted",
     });
     if (warnings == 0) {
-        try writer.writeAll("\nno warnings; start with `zpi` in a terminal or `zpi -p \"hello\"`\n");
+        try writer.writeAll("\nno warnings; start with `" ++ command ++ "` in a terminal or `" ++ command ++ " -p \"hello\"`\n");
     } else {
-        try writer.print("\n{d} warning(s); resolve the relevant ones before the first request (re-check with `zpi doctor --strict`)\n", .{warnings});
+        try writer.print("\n{d} warning(s); resolve the relevant ones before the first request (re-check with `" ++ command ++ " doctor --strict`)\n", .{warnings});
         if (options.strict) {
             try writer.flush();
             return error.DoctorWarnings;
@@ -165,7 +166,7 @@ fn models(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Opt
     try writer.print("  endpoint: configured ({s})\n", .{endpointShape(selection.endpoint)});
     try writer.print("  credential: {s}\n", .{credentialState(options, settings.default_provider)});
     if (selection.api_key.len == 0) {
-        try writer.writeAll("            hint: run `zpi init`, `zpi auth login <provider>`, or `zpi auth set <provider> --stdin`\n");
+        try writer.writeAll("            hint: run `" ++ command ++ " init`, `" ++ command ++ " auth login <provider>`, or `" ++ command ++ " auth set <provider> --stdin`\n");
         warnings.* += 1;
     }
     const configured_thinking = try settings.thinkingFor(arena.allocator(), selection.provider, selection.model);
@@ -209,10 +210,10 @@ fn envState(env: *const std.process.Environ.Map, name: []const u8) []const u8 {
 fn hintFor(err: anyerror) ?[]const u8 {
     const name = @errorName(err);
     inline for (.{
-        .{ "ProviderNotConfigured", "run `zpi init` or set --provider openai, anthropic, or gemini (or add a provider to models.json)" },
+        .{ "ProviderNotConfigured", "run `" ++ command ++ " init` or set --provider openai, anthropic, or gemini (or add a provider to models.json)" },
         .{ "MissingProviderEndpoint", "add baseUrl to the provider entry in models.json" },
         .{ "MissingCredentialEnvironment", "set the environment variable named by the models.json credential reference" },
-        .{ "MissingProviderCredential", "run `zpi init`, `zpi auth login <provider>`, or `zpi auth set <provider> --stdin`" },
+        .{ "MissingProviderCredential", "run `" ++ command ++ " init`, `" ++ command ++ " auth login <provider>`, or `" ++ command ++ " auth set <provider> --stdin`" },
         .{ "InvalidModelsConfig", "models.json must use the supported JSON-with-comments subset" },
         .{ "InvalidModelsUtf8", "models.json must be UTF-8 text" },
         .{ "FileNotFound", "an explicit --models-file or ZPI_MODELS_FILE path does not exist" },
@@ -435,7 +436,7 @@ fn pluginsAndHooksReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Write
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const settings = settings_mod.load(arena.allocator(), io, options.host_cwd, options.environ) catch settings_mod.Settings{};
-    try writer.print("  plugins:  {d} configured in user settings (manage via `zpi plugin list|add|remove|init`)\n", .{settings.plugins.len});
+    try writer.print("  plugins:  {d} configured in user settings (manage via `" ++ command ++ " plugin list|add|remove|init`)\n", .{settings.plugins.len});
     const total_hooks = settings.hooks.pre_tool_use.len + settings.hooks.post_tool_use.len + settings.hooks.stop.len;
     try writer.print("  hooks:    {d} configured in user settings ({d} preToolUse, {d} postToolUse, {d} stop)\n", .{
         total_hooks,

@@ -3,6 +3,10 @@ name: Publish Packages (GHCR & Homebrew)
 on:
   workflow_call:
     inputs:
+      nightly_version:
+        description: Exact version from the verified Nightly bundle
+        required: false
+        type: string
       tag:
         description: Release tag (for example v0.3.5)
         required: true
@@ -21,6 +25,9 @@ permissions:
 jobs:
   ghcr:
     name: Publish multi-arch GHCR image
+    concurrency:
+      group: ghcr-${{ inputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -35,12 +42,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
+          NIGHTLY_VERSION: ${{ inputs.nightly_version }}
         run: |
-          if ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+          ver="${RELEASE_TAG#v}"
+          if [[ "$RELEASE_TAG" == nightly ]]; then
+            ver="$NIGHTLY_VERSION"
+            [[ ${#ver} -le 64 && "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[1-9][0-9]*\.g[0-9a-f]{12}$ ]]
+            test "$(gh release view nightly --json name --jq .name)" = "Zpi Nightly v$ver"
+          elif ! printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
             printf 'Expected a version tag, got %s\n' "$RELEASE_TAG" >&2
             exit 1
           fi
-          ver="${RELEASE_TAG#v}"
           mkdir -p dist
           gh release download "$RELEASE_TAG" -R "${{ github.repository }}" -D dist \
             -p "zpi-${ver}-linux-x64-musl.tar.gz" \
@@ -56,7 +68,8 @@ jobs:
           )
           owner_lower=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           tags="ghcr.io/${owner_lower}/zpi:${ver},ghcr.io/${owner_lower}/zpi:v${ver}"
-          case "$ver" in
+          case "$RELEASE_TAG" in
+            nightly) tags="ghcr.io/${owner_lower}/zpi:nightly" ;;
             *-*) ;;
             *) tags="${tags},ghcr.io/${owner_lower}/zpi:latest" ;;
           esac
@@ -88,6 +101,7 @@ jobs:
             ZPI_VERSION=${{ env.ZPI_VERSION }}
 
   homebrew:
+    if: inputs.tag != 'nightly'
     name: Update Homebrew tap formula
     runs-on: ubuntu-24.04
     timeout-minutes: 5

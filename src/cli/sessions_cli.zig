@@ -3,9 +3,9 @@ const std = @import("std");
 const zpi = @import("zpi");
 const harness = @import("harness");
 
-pub const doctor_help =
+pub const doctor_help = @import("manage").formatHelp(
     \\Usage:
-    \\  zpi doctor [options]
+    \\  {[cmd]s} doctor [options]
     \\
     \\Offline configuration, credential, plugin, MCP, and runtime diagnostic checks.
     \\
@@ -21,12 +21,12 @@ pub const doctor_help =
     \\  --strict                   Exit non-zero if any warning is reported
     \\  -h, --help                 Show this help
     \\
-;
+);
 
-pub const sessions_help =
+pub const sessions_help = @import("manage").formatHelp(
     \\Usage:
-    \\  zpi sessions list [--cwd PATH] [--session-dir PATH] [--limit N]
-    \\  zpi sessions export <session.jsonl> [output.md | -]
+    \\  {[cmd]s} sessions list [--cwd PATH] [--session-dir PATH] [--limit N]
+    \\  {[cmd]s} sessions export <session.jsonl> [output.md | -]
     \\
     \\Commands:
     \\  list     List saved sessions for a workspace directory (newest first)
@@ -35,17 +35,17 @@ pub const sessions_help =
     \\Options:
     \\  --cwd PATH          Workspace directory to filter sessions by (default: current directory)
     \\  --session-dir PATH  Override session directory (default: PI_CODING_AGENT_SESSION_DIR,
-    \\                      settings.json sessionDir, or ~/.zpi/agent/sessions/)
+    \\                      settings.json sessionDir, or ~/.zpi/{[profile]s}/sessions/)
     \\  --limit N           Maximum number of sessions to show (1..500; default: 30)
     \\  output.md | -       Markdown destination path (default: zpi-session-export.md; `-` for stdout)
     \\  -h, --help          Show this help
     \\
     \\Examples:
-    \\  zpi sessions list --limit 10
-    \\  zpi sessions export ~/.zpi/agent/sessions/<id>.jsonl -
-    \\  zpi sessions export ~/.zpi/agent/sessions/<id>.jsonl transcript.md
+    \\  {[cmd]s} sessions list --limit 10
+    \\  {[cmd]s} sessions export ~/.zpi/{[profile]s}/sessions/<id>.jsonl -
+    \\  {[cmd]s} sessions export ~/.zpi/{[profile]s}/sessions/<id>.jsonl transcript.md
     \\
-;
+);
 
 pub fn run(
     init: std.process.Init,
@@ -93,7 +93,7 @@ pub fn run(
         const user_settings = harness.loadSettings(a, init.io, host_cwd, init.environ_map) catch harness.Settings{};
         const env_dir = init.environ_map.get("PI_CODING_AGENT_SESSION_DIR");
         const fallback = if (env_dir != null and env_dir.?.len > 0) env_dir else user_settings.session_dir;
-        const dir = try harness.resolveSessionDirectory(a, host_cwd, init.environ_map.get("HOME"), session_dir_opt, fallback);
+        const dir = try harness.resolveSessionDirectory(a, host_cwd, @import("platform").env.homeDir(init.environ_map), session_dir_opt, fallback);
         const list = try harness.listSessionsInDir(a, init.io, dir, target_cwd, limit);
         defer harness.freeSessionList(a, list);
         if (list.len == 0) {

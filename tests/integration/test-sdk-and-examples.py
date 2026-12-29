@@ -448,11 +448,13 @@ def test_completion_sessions_and_doctor(zpi_bin: Path, tmp: Path):
         d.mkdir(parents=True, exist_ok=True)
     env = base_env(agent_dir, home_dir)
 
+    expected_version = subprocess.check_output([zpi_bin, "--version"], text=True).strip().removeprefix("zpi ")
+    command = "zpi-nightly" if "-nightly." in expected_version else "zpi"
     # 1. `zpi completion bash|zsh|fish`
     for sh, marker in (
-        ("bash", "complete -F _zpi_completions zpi"),
-        ("zsh", "compdef _zpi zpi"),
-        ("fish", "complete -c zpi"),
+        ("bash", f"complete -F _zpi_completions {command}\n"),
+        ("zsh", f"compdef _zpi {command}\n"),
+        ("fish", f"complete -c {command} "),
     ):
         r = subprocess.run([str(zpi_bin), "completion", sh], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
         assert r.returncode == 0 and marker in r.stdout, (sh, r.returncode, r.stderr)
@@ -460,7 +462,8 @@ def test_completion_sessions_and_doctor(zpi_bin: Path, tmp: Path):
     # 2. `zpi doctor` reports plugins, hooks, and the build.zig.zon version
     zon_match = re.search(r'\.version\s*=\s*"([^"]+)"', (ROOT / "build.zig.zon").read_text(encoding="utf-8"))
     assert zon_match, "could not parse version from build.zig.zon"
-    expected_version = zon_match.group(1)
+    if not re.fullmatch(r"\d+\.\d+\.\d+-(nightly|pr)\.\d+\.\d+\.g[0-9a-f]{12}", expected_version):
+        assert expected_version == zon_match.group(1), expected_version
     r = subprocess.run([str(zpi_bin), "doctor"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
     assert r.returncode == 0, r.stderr
     assert f"zpi doctor {expected_version}" in r.stdout, r.stdout
@@ -468,10 +471,10 @@ def test_completion_sessions_and_doctor(zpi_bin: Path, tmp: Path):
 
     # 2b. `zpi sessions --help` and `zpi doctor --help` print real subcommand help (P4)
     for argv, expected_marker in (
-        (["sessions", "--help"], "zpi sessions export <session.jsonl>"),
+        (["sessions", "--help"], f"{command} sessions export <session.jsonl>"),
         (["sessions", "list", "--help"], "Maximum number of sessions"),
         (["sessions", "export", "--help"], "Export a Zpi JSONL session transcript"),
-        (["doctor", "--help"], "zpi doctor [options]"),
+        (["doctor", "--help"], f"{command} doctor [options]"),
     ):
         rh = subprocess.run([str(zpi_bin)] + argv, cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
         assert rh.returncode == 0, (argv, rh.returncode, rh.stderr)
@@ -1145,7 +1148,7 @@ def test_v034_downloads_zig_init_and_self_update(zpi_bin: Path, tmp: Path):
 
     # 4. `zpi update --help`, `--check`, and full `zpi update --plugins` against a mock file:// release archive
     r_uh = subprocess.run([str(zpi_bin), "update", "--help"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
-    assert r_uh.returncode == 0 and "--plugins" in r_uh.stdout and "--only-plugins" in r_uh.stdout, r_uh.stdout
+    assert r_uh.returncode == 0 and "--only-plugins" in r_uh.stdout, r_uh.stdout
 
     if sys_name == "darwin":
         rel_plat = f"macos-{arch_key}"
@@ -1155,7 +1158,22 @@ def test_v034_downloads_zig_init_and_self_update(zpi_bin: Path, tmp: Path):
         libc = "musl" if "musl" in ldd_out else "gnu"
         rel_plat = f"linux-{arch_key}-{libc}"
 
-    fake_ver = "9.9.9"
+    current = subprocess.check_output([zpi_bin, "--version"], text=True).strip()
+    if "-pr." in current:
+        assert "GitHub Actions" in r_uh.stdout and "--version" not in r_uh.stdout
+        check = subprocess.run([zpi_bin, "update", "--check"], env=env, capture_output=True, text=True, timeout=10)
+        assert check.returncode != 0 and "PreviewUpdateUnsupported" in check.stderr, check
+        print("[PASS] preview binary update disabled")
+        return
+    nightly = "-nightly." in current
+    command = "zpi-nightly" if nightly else "zpi"
+    assert f"{command} update --plugins" in r_uh.stdout
+    other = "9.9.9" if nightly else "9.9.9-nightly.20991231.1.g123456789abc"
+    for version, error in ((other, "UpdateChannelMismatch"), ("9.9.9-nightly.foo", "InvalidUpdateVersion")):
+        invalid = subprocess.run([zpi_bin, "update", "--check", "--version", version],
+                                 env=env, capture_output=True, text=True, timeout=10)
+        assert invalid.returncode != 0 and error in invalid.stderr, invalid
+    fake_ver = "9.9.9-nightly.20991231.1.g123456789abc" if nightly else "9.9.9"
     rel_name = f"zpi-{fake_ver}-{rel_plat}"
     archive_name = f"{rel_name}.tar.gz"
     rel_dir = tmp / "mock_release"
@@ -1183,7 +1201,7 @@ def test_v034_downloads_zig_init_and_self_update(zpi_bin: Path, tmp: Path):
     r_up = subprocess.run([str(zpi_bin), "update", "--plugins"], cwd=str(ws), env=upd_env, capture_output=True, text=True, timeout=20)
     assert r_up.returncode == 0, (r_up.stdout, r_up.stderr)
     assert f"-> {fake_ver}" in r_up.stdout and "v0.4.0" in r_up.stdout, r_up.stdout
-    installed_link = install_root / "bin" / "zpi"
+    installed_link = install_root / "bin" / ("zpi-nightly" if nightly else "zpi")
     assert installed_link.is_symlink(), installed_link
     r_new_ver = subprocess.run([str(installed_link), "--version"], capture_output=True, text=True, timeout=10)
     assert r_new_ver.stdout.strip() == f"zpi {fake_ver}", r_new_ver.stdout
@@ -1314,12 +1332,13 @@ def test_v040_init_doctor_strict_and_require_sandbox(zpi_bin: Path, tmp: Path):
 
     # 1. `zpi init --help` prints wizard usage.
     r_init = subprocess.run([str(zpi_bin), "init", "--help"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
-    assert r_init.returncode == 0 and "Usage: zpi init" in r_init.stdout, (r_init.returncode, r_init.stdout, r_init.stderr)
+    command = "zpi-nightly" if "-nightly." in subprocess.check_output([zpi_bin, "--version"], text=True) else "zpi"
+    assert r_init.returncode == 0 and f"Usage: {command} init" in r_init.stdout, (r_init.returncode, r_init.stdout, r_init.stderr)
 
     # 2. `zpi doctor --strict` exits non-zero when credentials are missing and hints `zpi init`.
     r_strict = subprocess.run([str(zpi_bin), "doctor", "--strict"], cwd=str(ws), env=env, capture_output=True, text=True, timeout=15)
     assert r_strict.returncode != 0, (r_strict.returncode, r_strict.stdout, r_strict.stderr)
-    assert "zpi init" in r_strict.stdout, r_strict.stdout
+    assert f"{command} init" in r_strict.stdout, r_strict.stdout
 
     # 3. `--require-sandbox --sandbox off` fails closed (SandboxRequired, exit 2).
     r_req = subprocess.run(

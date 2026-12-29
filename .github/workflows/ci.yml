@@ -7,8 +7,15 @@ on:
     tags:
       - 'v*'
   pull_request:
+  schedule:
+    - cron: '17 18 * * *'
   workflow_dispatch:
     inputs:
+      nightly:
+        description: Build and publish a verified Nightly from main
+        required: false
+        default: false
+        type: boolean
       refresh_release:
         description: Existing release tag to rebuild/refresh archives (for example v0.6.3)
         required: false
@@ -48,7 +55,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       is_release: ${{ steps.plan.outputs.is_release }}
+      channel: ${{ steps.plan.outputs.channel }}
       build_assets: ${{ steps.plan.outputs.build_assets }}
+      retry_image: ${{ steps.plan.outputs.retry_image }}
       is_refresh: ${{ steps.plan.outputs.is_refresh }}
       fast_release_verify: ${{ steps.plan.outputs.fast_release_verify }}
       release_tag: ${{ steps.plan.outputs.release_tag }}
@@ -74,6 +83,8 @@ jobs:
           REPO_FULL: ${{ github.repository }}
           REFRESH_RELEASE: ${{ inputs.refresh_release }}
           DRY_RUN_RELEASE: ${{ inputs.dry_run_release }}
+          NIGHTLY: ${{ inputs.nightly }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           FAST_VERIFY_OVERRIDE: ${{ inputs.fast_release_verify }}
           ZPI_MACOS_ARM64_RUNNER: ${{ vars.ZPI_MACOS_ARM64_RUNNER }}
           MACOS_OVERRIDE: ${{ inputs.macos_arm64_runner }}
@@ -85,11 +96,18 @@ jobs:
           is_release=false
           is_refresh=false
           build_assets=false
+          retry_image=false
           fast_release_verify=false
           release_tag=""
           release_version=""
           source_sha="$(git rev-parse HEAD)"
           skip_ci=false
+          channel=stable
+
+          if [[ "$NIGHTLY" == true && ( "$GITHUB_REF_FULL" != refs/heads/main || "$DRY_RUN_RELEASE" == true || -n "$REFRESH_RELEASE" || "$FAST_VERIFY_OVERRIDE" == true ) ]]; then
+            echo "Nightly requires main and full verification, without refresh or dry run." >&2
+            exit 1
+          fi
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN_RELEASE" == "true" ]]; then
             # Dry-run always suppresses publication regardless of ref or refresh_release.
@@ -183,6 +201,38 @@ jobs:
             fi
           fi
 
+          # Development builds never enter the tag publication path.
+          if [[ "$EVENT_NAME" == pull_request && "$skip_ci" == false ]]; then
+            channel=preview
+            release_tag="pr-$PR_NUMBER"
+          elif [[ "$EVENT_NAME" == schedule || "$NIGHTLY" == true ]]; then
+            if [[ "$REPO_FULL" != syuchua/zpi || "$GITHUB_REF_FULL" != refs/heads/main ]]; then
+              skip_ci=true
+            else
+              channel=nightly
+              release_tag=nightly
+              if [[ "$EVENT_NAME" == schedule ]]; then
+                plan=$(python3 scripts/distribution.py nightly-plan)
+                case "$plan" in
+                  build) ;;
+                  skip) skip_ci=true ;;
+                  *)
+                    # Reuse the exact public bundle after an interrupted GHCR push.
+                    skip_ci=true
+                    retry_image=true
+                    release_version="$plan"
+                    echo "Retrying Nightly image for $release_version"
+                    ;;
+                esac
+              fi
+            fi
+          fi
+          if [[ "$channel" != stable && "$skip_ci" == false ]]; then
+            build_assets=true
+            release_version=$(python3 scripts/distribution.py version)
+            echo "Building $channel $release_version from $source_sha"
+          fi
+
           # Security boundary: untrusted pull_request workflows NEVER run on self-hosted runners.
           macos_arm64_runs_on='["macos-26"]'
           if [[ "$EVENT_NAME" != pull_request && ( "$GITHUB_REF_FULL" == "refs/heads/$DEFAULT_BRANCH" || "$GITHUB_REF_FULL" == refs/tags/v* ) ]]; then
@@ -200,7 +250,9 @@ jobs:
 
           {
             echo "is_release=$is_release"
+            echo "channel=$channel"
             echo "build_assets=$build_assets"
+            echo "retry_image=$retry_image"
             echo "is_refresh=$is_refresh"
             echo "fast_release_verify=$fast_release_verify"
             echo "release_tag=$release_tag"
@@ -326,7 +378,7 @@ jobs:
             inspect_targets="${inspect_targets},${PLATFORM}-headless"
           fi
           if [[ "$BUILD_WASM" == "true" ]]; then
-            zig build wasm --summary all
+            zig build wasm "-Ddistribution-version=$RELEASE_VERSION" --summary all
             cp zig-out/bin/zpi-core.wasm "$out/zpi-core.wasm"
             (cd "$out" && sha256sum zpi-core.wasm > zpi-core.wasm.sha256)
             inspect_targets="${inspect_targets},wasm"
@@ -675,6 +727,11 @@ jobs:
           ref: ${{ needs.preflight.outputs.source_sha }}
           persist-credentials: false
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: needs.preflight.outputs.build_assets == 'true'
+        with:
+          node-version: '24.22.1'
+
       - name: Install pinned Zig 0.17.0
         if: needs.preflight.outputs.fast_release_verify != 'true'
         shell: pwsh
@@ -734,6 +791,7 @@ jobs:
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
         run: |
           $ErrorActionPreference = 'Stop'
           $dist = Join-Path $env:RUNNER_TEMP 'release-assets'
@@ -761,17 +819,38 @@ jobs:
           & $exe doctor
           if ($LASTEXITCODE -ne 0) { throw "zpi doctor failed" }
 
+          function Test-ZpiPluginHost([string]$Binary) {
+            $state = '{"id":"probe","type":"get_state"}' | & $Binary --mode rpc --no-session `
+              --provider openai --model fixture-model --api-key fixture --sandbox off `
+              --plugin examples/zpi-plugin/zpi-plugin.json
+            if ($LASTEXITCODE -ne 0 -or ($state | ConvertFrom-Json).data.tools -notcontains 'zpi_hello__greet') {
+              throw "Installed plugin host failed for $Binary"
+            }
+          }
+          Test-ZpiPluginHost $exe
+
           # Exercise install.ps1 against the local candidate ZIP and checksum.
+          if ($env:CHANNEL -eq 'preview') { exit 0 } # PRs are unpack-and-run only.
           $installRoot = Join-Path $env:RUNNER_TEMP 'win-install-test'
           if (Test-Path $installRoot) { Remove-Item -Recurse -Force $installRoot }
           $env:ZPI_VERSION = $env:RELEASE_VERSION
+          $env:ZPI_CHANNEL = $env:CHANNEL
           $env:ZPI_BASE_URL = "file:///" + ($dist -replace '\\', '/')
           $env:ZPI_INSTALL_ROOT = $installRoot
           & .\install.ps1
-          $installedVer = (& (Join-Path $installRoot 'bin\zpi.exe') --version).Trim()
+          $installed = if ($env:CHANNEL -eq 'nightly') { 'bin\zpi-nightly.exe' } else { 'bin\zpi.exe' }
+          $installedVer = (& (Join-Path $installRoot $installed) --version).Trim()
           if ($installedVer -ne "zpi $($env:RELEASE_VERSION)") {
             throw "install.ps1 version mismatch: $installedVer"
           }
+
+          $binary = Join-Path $installRoot $installed
+          Test-ZpiPluginHost $binary
+          # Reinstall from the candidate with the running EXE locked, offline.
+          $env:ZPI_UPDATE_BASE_URL = "file://" + ($dist -replace '\\', '/')
+          & $binary update --version $env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { throw "Local Windows self-update failed" }
+          Test-ZpiPluginHost $binary
 
       - name: Build and smoke Windows CLI (non-release CI)
         if: needs.preflight.outputs.build_assets != 'true'
@@ -823,12 +902,123 @@ jobs:
           tar -xzf "$dist/zpi-${RELEASE_VERSION}-linux-x64-gnu.tar.gz" -C "$RUNNER_TEMP/wasm-cli"
           cp "$RUNNER_TEMP/wasm-cli/zpi-${RELEASE_VERSION}-linux-x64-gnu/bin/zpi" zig-out/bin/zpi
           cp "$dist/zpi-core.wasm" zig-out/bin/zpi-core.wasm
-          node tests/unit/test-wasm-core.mjs
+          ZPI_EXPECT_VERSION="$RELEASE_VERSION" node tests/unit/test-wasm-core.mjs
+
+  development:
+    name: Verified ${{ needs.preflight.outputs.channel }} binaries and SDKs
+    needs: [preflight, build-release-assets, native, windows, verify-wasm]
+    if: >-
+      needs.preflight.outputs.build_assets == 'true' &&
+      (needs.preflight.outputs.channel == 'preview' || needs.preflight.outputs.channel == 'nightly')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-asset-${{ needs.preflight.outputs.release_tag }}-${{ github.run_id }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - name: Verify the complete set and include matching SDK sources
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/distribution.py assemble --dir "$RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: bundle
+        with:
+          name: zpi-${{ needs.preflight.outputs.channel }}-${{ needs.preflight.outputs.release_version }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+      - name: Link verified download
+        env:
+          BUNDLE: ${{ steps.bundle.outputs.artifact-url }}
+          VERSION: ${{ needs.preflight.outputs.release_version }}
+        run: |
+          echo "[Download Zpi $VERSION and matching SDKs]($BUNDLE) · Source $GITHUB_SHA · 14 days" >> "$GITHUB_STEP_SUMMARY"
+
+  publish-nightly:
+    needs: [preflight, development]
+    if: >-
+      github.repository == 'syuchua/zpi' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) &&
+      needs.preflight.outputs.channel == 'nightly'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-nightly
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zpi-nightly-${{ needs.preflight.outputs.release_version }}
+          path: ${{ runner.temp }}/dist
+      - name: Advance rolling prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+        run: python3 scripts/distribution.py publish --dir "$RUNNER_TEMP/dist"
+
+  nightly-image:
+    needs: [preflight, publish-nightly]
+    if: >-
+      !cancelled() && needs.preflight.result == 'success' &&
+      github.repository == 'syuchua/zpi' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.nightly)) &&
+      needs.preflight.outputs.channel == 'nightly' &&
+      (needs.publish-nightly.result == 'success' ||
+       (needs.publish-nightly.result == 'skipped' && needs.preflight.outputs.retry_image == 'true'))
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-packages.yml
+    with:
+      tag: nightly
+      nightly_version: ${{ needs.preflight.outputs.release_version }}
+
+  confirm-nightly-image:
+    needs: [preflight, nightly-image]
+    if: >-
+      !cancelled() && needs.nightly-image.result == 'success' &&
+      github.repository == 'syuchua/zpi' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.nightly))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-nightly
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          persist-credentials: false
+      - name: Record successful image publication on the matching prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+        run: python3 scripts/distribution.py mark-image
 
   publish:
     name: Publish GitHub Release (atomic)
     needs: [preflight, build-release-assets, native, windows, verify-wasm]
-    if: needs.preflight.outputs.is_release == 'true'
+    if: github.event_name != 'pull_request' && needs.preflight.outputs.is_release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
@@ -915,7 +1105,7 @@ jobs:
   release-packages:
     name: Publish GHCR & Homebrew packages
     needs: [preflight, publish]
-    if: needs.preflight.outputs.is_release == 'true'
+    if: github.event_name != 'pull_request' && needs.preflight.outputs.is_release == 'true'
     permissions:
       contents: read
       packages: write

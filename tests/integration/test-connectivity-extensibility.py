@@ -686,7 +686,9 @@ def main() -> None:
             # 3. Remote MCP Streamable HTTP + MCP OAuth 2.1 + Legacy SSE + Security
             # ------------------------------------------------------------------
             r = run_zpi(["mcp", "login", "--help"], base_env, proj_dir)
-            assert r.returncode == 0 and "zpi mcp login" in r.stdout, (r.returncode, r.stdout, r.stderr)
+            version = run_zpi(["--version"], base_env, proj_dir).stdout
+            command = "zpi-nightly" if "-nightly." in version else "zpi"
+            assert r.returncode == 0 and f"{command} mcp login" in r.stdout, (r.returncode, r.stdout, r.stderr)
 
             r = run_zpi(["mcp", "add", "remote_http", "--url", f"{base}/mcp", "--oauth"], base_env, proj_dir)
             assert r.returncode == 0, r.stderr

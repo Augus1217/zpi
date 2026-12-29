@@ -2,31 +2,41 @@
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const std = @import("std");
+const distribution = @import("distribution.zig");
 const mcp_config = @import("mcp_config");
 const plugin_install = @import("plugin_install.zig");
 
 const repo_url = "https://github.com/syuchua/zpi";
+const nightly_api = "https://api.github.com/repos/syuchua/zpi/releases/tags/nightly";
 const max_archive_bytes: usize = 64 * 1024 * 1024;
 
-pub const update_help =
+pub const update_help = if (std.mem.startsWith(u8, build_options.agent_profile, "pr-"))
     \\Usage:
-    \\  zpi update [options]
+    \\  zpi update --only-plugins [--check]
     \\
-    \\Options:
-    \\  --check            Check whether a newer release is available without modifying files
-    \\  --version VERSION  Install a specific release version (for example v0.3.4 or 0.3.4)
-    \\  --plugins          Also update managed plugins installed via `zpi plugin install`
-    \\  --only-plugins     Update only managed plugins without updating the zpi binary
-    \\  -h, --help         Show this help
+    \\PR previews do not support binary self-update. Download a newer preview
+    \\from the pull request's GitHub Actions run.
     \\
-    \\Examples:
-    \\  zpi update
-    \\  zpi update --check
-    \\  zpi update --plugins
-    \\  zpi update --only-plugins
-    \\  zpi update --version v0.3.4
-    \\
-;
+else
+    std.fmt.comptimePrint(
+        \\Usage:
+        \\  {[cmd]s} update [options]
+        \\
+        \\Options:
+        \\  --check            Check for updates without modifying files
+        \\  --version VERSION  Install a specific version from this channel
+        \\  --plugins          Also update plugins installed via `{[cmd]s} plugin install`
+        \\  --only-plugins     Update only managed plugins
+        \\  -h, --help         Show this help
+        \\
+        \\Examples:
+        \\  {[cmd]s} update
+        \\  {[cmd]s} update --check
+        \\  {[cmd]s} update --plugins
+        \\  {[cmd]s} update --only-plugins
+        \\  {[cmd]s} update --version {[version]s}
+        \\
+    , .{ .cmd = build_options.command, .version = if (std.mem.eql(u8, build_options.agent_profile, "nightly")) "0.6.6-nightly.20261229.42.g123456789abc" else "v0.3.4" });
 
 pub const Options = struct {
     check_only: bool = false,
@@ -100,7 +110,12 @@ pub fn normalizeVersion(raw: []const u8) ![]const u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const stripped = if (std.mem.startsWith(u8, trimmed, "v")) trimmed[1..] else trimmed;
     if (stripped.len == 0 or stripped.len > 64) return error.InvalidUpdateVersion;
-    _ = std.SemanticVersion.parse(stripped) catch return error.InvalidUpdateVersion;
+    const ver = std.SemanticVersion.parse(stripped) catch return error.InvalidUpdateVersion;
+    if (ver.pre) |pre| {
+        if (std.mem.startsWith(u8, pre, "nightly.") or std.mem.eql(u8, pre, "nightly") or
+            std.mem.startsWith(u8, pre, "pr.") or std.mem.eql(u8, pre, "pr"))
+            _ = try distribution.developmentId(stripped);
+    }
     return stripped;
 }
 
@@ -154,11 +169,43 @@ pub fn run(
     }
 }
 
-fn resolveLatestVersion(a: std.mem.Allocator, io: std.Io, launch_cwd: []const u8, env: *const std.process.Environ.Map) ![]const u8 {
+fn updateError(err: anyerror) error{ OutOfMemory, Canceled, UpdateFailed } {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => error.UpdateFailed,
+    };
+}
+
+// The release title switches only after all versioned assets have been uploaded.
+fn nightlyVersion(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const Release = struct { name: []const u8, prerelease: bool, tag_name: []const u8 };
+    const release = std.json.parseFromSliceLeaky(Release, a, raw, .{ .ignore_unknown_fields = true }) catch |err| return updateError(err);
+    const prefix = "Zpi Nightly v";
+    if (!release.prerelease or !std.mem.eql(u8, release.tag_name, "nightly") or
+        !std.mem.startsWith(u8, release.name, prefix)) return error.UpdateFailed;
+    const version = release.name[prefix.len..];
+    if (!std.mem.eql(u8, try distribution.developmentId(version), "nightly")) return error.InvalidUpdateVersion;
+    return version;
+}
+
+fn resolveLatestVersion(a: std.mem.Allocator, io: std.Io, launch_cwd: []const u8, env: *const std.process.Environ.Map, nightly: bool) ![]const u8 {
     if (env.get("ZPI_UPDATE_LATEST_VERSION")) |override| {
         if (override.len > 0) return try normalizeVersion(override);
     }
+    if (nightly) {
+        const result = std.process.run(a, io, .{
+            .argv = &.{ "curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--retry", "2", "--max-time", "30", nightly_api },
+            .cwd = .{ .path = launch_cwd },
+            .environ_map = env,
+            .stdout_limit = .limited(1024 * 1024),
+            .stderr_limit = .limited(4096),
+        }) catch |err| return updateError(err);
+        if (result.term != .exited or result.term.exited != 0) return error.UpdateFailed;
+        return nightlyVersion(a, result.stdout);
+    }
     const latest_url = repo_url ++ "/releases/latest";
+    const null_device = if (builtin.os.tag == .windows) "NUL" else "/dev/null";
     const run_res = std.process.run(a, io, .{
         .argv = &.{
             "curl",             "-q",
@@ -168,14 +215,14 @@ fn resolveLatestVersion(a: std.mem.Allocator, io: std.Io, launch_cwd: []const u8
             "2",                "--connect-timeout",
             "15",               "--max-time",
             "30",               "-o",
-            "/dev/null",        "-w",
+            null_device,        "-w",
             "%{url_effective}", latest_url,
         },
         .cwd = .{ .path = launch_cwd },
         .environ_map = env,
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(4096),
-    }) catch return error.UpdateFailed;
+    }) catch |err| return updateError(err);
     const ok = switch (run_res.term) {
         .exited => |code| code == 0,
         else => false,
@@ -189,7 +236,7 @@ fn resolveLatestVersion(a: std.mem.Allocator, io: std.Io, launch_cwd: []const u8
 
 fn fetchBytes(a: std.mem.Allocator, io: std.Io, launch_cwd: []const u8, env: *const std.process.Environ.Map, url: []const u8, tmp_file: []const u8) ![]u8 {
     if (std.mem.startsWith(u8, url, "file://")) {
-        return std.Io.Dir.cwd().readFileAlloc(io, url["file://".len..], a, .limited(max_archive_bytes + 1)) catch return error.UpdateFailed;
+        return std.Io.Dir.cwd().readFileAlloc(io, url["file://".len..], a, .limited(max_archive_bytes + 1)) catch |err| return updateError(err);
     }
     if (!std.mem.startsWith(u8, url, "https://")) return error.UpdateFailed;
     defer std.Io.Dir.cwd().deleteFile(io, tmp_file) catch {};
@@ -208,13 +255,13 @@ fn fetchBytes(a: std.mem.Allocator, io: std.Io, launch_cwd: []const u8, env: *co
         .environ_map = env,
         .stdout_limit = .limited(16 * 1024),
         .stderr_limit = .limited(16 * 1024),
-    }) catch return error.UpdateFailed;
+    }) catch |err| return updateError(err);
     const ok = switch (run_res.term) {
         .exited => |code| code == 0,
         else => false,
     };
     if (!ok) return error.UpdateFailed;
-    return std.Io.Dir.cwd().readFileAlloc(io, tmp_file, a, .limited(max_archive_bytes + 1)) catch return error.UpdateFailed;
+    return std.Io.Dir.cwd().readFileAlloc(io, tmp_file, a, .limited(max_archive_bytes + 1)) catch |err| return updateError(err);
 }
 
 fn updateBinary(
@@ -227,18 +274,24 @@ fn updateBinary(
     writer: *std.Io.Writer,
 ) !void {
     const platform = try hostReleasePlatform();
+    const current_ver = std.SemanticVersion.parse(try normalizeVersion(current_version)) catch return error.UpdateFailed;
+    const nightly = std.mem.startsWith(u8, current_ver.pre orelse "", "nightly.");
+    if (std.mem.startsWith(u8, current_ver.pre orelse "", "pr.")) return error.PreviewUpdateUnsupported;
     const target_version = if (opts.version_override) |v|
         try normalizeVersion(v)
     else
-        try resolveLatestVersion(a, io, launch_cwd, env);
+        try resolveLatestVersion(a, io, launch_cwd, env, nightly);
 
-    const current_ver = std.SemanticVersion.parse(current_version) catch return error.UpdateFailed;
     const target_ver = std.SemanticVersion.parse(target_version) catch return error.InvalidUpdateVersion;
+    const target_pre = target_ver.pre orelse "";
+    if (std.mem.startsWith(u8, target_pre, "pr.") or
+        nightly != std.mem.startsWith(u8, target_pre, "nightly.")) return error.UpdateChannelMismatch;
+    const command = build_options.command;
     const cmp = target_ver.order(current_ver);
 
     if (opts.check_only) {
         if (cmp == .gt) {
-            try writer.print("Update available: zpi {s} -> {s} ({s})\nRun `zpi update` to install.\n", .{ current_version, target_version, platform });
+            try writer.print("Update available: zpi {s} -> {s} ({s})\nRun `{s} update` to install.\n", .{ current_version, target_version, platform, command });
         } else if (cmp == .eq) {
             try writer.print("zpi {s} is already up to date ({s}).\n", .{ current_version, platform });
         } else {
@@ -247,6 +300,7 @@ fn updateBinary(
         return;
     }
 
+    if (cmp == .lt and nightly and opts.version_override == null) return error.UpdateFailed;
     if (cmp == .eq and opts.version_override == null) {
         try writer.print("zpi {s} is already up to date ({s}).\n", .{ current_version, platform });
         return;
@@ -267,10 +321,11 @@ fn updateBinary(
         }
         break :blk try std.fs.path.join(a, &.{ home, "AppData", "Local", "Programs", "zpi" });
     } else try std.fs.path.join(a, &.{ home, ".local" });
-    const opt_dir = try std.fs.path.join(a, &.{ local_root, "opt", "zpi" });
+    const opt_dir = try std.fs.path.join(a, &.{ local_root, "opt", command });
     const bin_dir = try std.fs.path.join(a, &.{ local_root, "bin" });
     const bin_name = if (is_windows) "zpi.exe" else "zpi";
-    const link_path = try std.fs.path.join(a, &.{ bin_dir, bin_name });
+    const link_name = if (is_windows) try a.print("{s}.exe", .{command}) else command;
+    const link_path = try std.fs.path.join(a, &.{ bin_dir, link_name });
     try std.Io.Dir.cwd().createDirPath(io, opt_dir);
     try std.Io.Dir.cwd().createDirPath(io, bin_dir);
 
@@ -283,10 +338,13 @@ fn updateBinary(
 
     const release_name = try std.fmt.allocPrint(a, "zpi-{s}-{s}", .{ target_version, platform });
     const archive_name = try std.fmt.allocPrint(a, "{s}{s}", .{ release_name, if (is_windows) ".zip" else ".tar.gz" });
-    const base_url = if (env.get("ZPI_UPDATE_BASE_URL")) |u|
-        if (u.len > 0) std.mem.trimEnd(u8, u, "/") else try std.fmt.allocPrint(a, "{s}/releases/download/v{s}", .{ repo_url, target_version })
+    const override = env.get("ZPI_UPDATE_BASE_URL") orelse "";
+    const base_url = if (override.len > 0)
+        std.mem.trimEnd(u8, override, "/")
+    else if (nightly)
+        repo_url ++ "/releases/download/nightly"
     else
-        try std.fmt.allocPrint(a, "{s}/releases/download/v{s}", .{ repo_url, target_version });
+        try a.print("{s}/releases/download/v{s}", .{ repo_url, target_version });
 
     const archive_url = try std.fmt.allocPrint(a, "{s}/{s}", .{ base_url, archive_name });
     const checksum_url = try std.fmt.allocPrint(a, "{s}/{s}.sha256", .{ base_url, archive_name });
@@ -320,7 +378,7 @@ fn updateBinary(
         .environ_map = env,
         .stdout_limit = .limited(16 * 1024),
         .stderr_limit = .limited(16 * 1024),
-    }) catch return error.UpdateFailed;
+    }) catch |err| return updateError(err);
     const tar_ok = switch (tar_res.term) {
         .exited => |code| code == 0,
         else => false,
@@ -329,7 +387,7 @@ fn updateBinary(
 
     const extracted_runtime = try std.fs.path.join(a, &.{ extract_dir, release_name });
     const extracted_bin = try std.fs.path.join(a, &.{ extracted_runtime, "bin", bin_name });
-    const bin_stat = std.Io.Dir.cwd().statFile(io, extracted_bin, .{}) catch return error.UpdateFailed;
+    const bin_stat = std.Io.Dir.cwd().statFile(io, extracted_bin, .{}) catch |err| return updateError(err);
     if (bin_stat.kind != .file) return error.UpdateFailed;
 
     // Verify extracted binary runs and reports the exact expected version.
@@ -339,28 +397,26 @@ fn updateBinary(
         .environ_map = env,
         .stdout_limit = .limited(1024),
         .stderr_limit = .limited(1024),
-    }) catch return error.UpdateFailed;
+    }) catch |err| return updateError(err);
     const expected_ver_line = try std.fmt.allocPrint(a, "zpi {s}", .{target_version});
-    if (!std.mem.eql(u8, std.mem.trim(u8, ver_res.stdout, " \t\r\n"), expected_ver_line)) {
+    if (ver_res.term != .exited or ver_res.term.exited != 0 or
+        !std.mem.eql(u8, std.mem.trim(u8, ver_res.stdout, " \t\r\n"), expected_ver_line))
+    {
         return error.UpdateFailed;
     }
 
-    var rand2: [6]u8 = undefined;
-    io.random(&rand2);
-    const dest_parent = try std.fmt.allocPrint(a, "{s}/{s}-{s}.{x}", .{ opt_dir, target_version, platform, &rand2 });
-    try std.Io.Dir.cwd().createDirPath(io, dest_parent);
-    const dest_runtime = try std.fs.path.join(a, &.{ dest_parent, "runtime" });
-    try std.Io.Dir.rename(std.Io.Dir.cwd(), extracted_runtime, std.Io.Dir.cwd(), dest_runtime, io);
-
-    const target_bin = try std.fs.path.join(a, &.{ dest_runtime, "bin", bin_name });
     if (is_windows) {
-        // Windows locks running .exe files against overwrite, but allows renaming them.
-        const old_path = try std.fs.path.join(a, &.{ bin_dir, "zpi.exe.old" });
-        std.Io.Dir.cwd().deleteFile(io, old_path) catch {};
-        std.Io.Dir.rename(std.Io.Dir.cwd(), link_path, std.Io.Dir.cwd(), old_path, io) catch {};
-        const bin_bytes = try std.Io.Dir.cwd().readFileAlloc(io, target_bin, a, .limited(max_archive_bytes));
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = link_path, .data = bin_bytes });
+        const runtime = try std.fs.path.join(a, &.{ opt_dir, try a.print("{s}-{s}", .{ target_version, platform }) });
+        try installWindowsRuntime(io, a, stage_dir, extracted_runtime, runtime, link_path);
     } else {
+        var rand2: [6]u8 = undefined;
+        io.random(&rand2);
+        const dest_parent = try std.fmt.allocPrint(a, "{s}/{s}-{s}.{x}", .{ opt_dir, target_version, platform, &rand2 });
+        try std.Io.Dir.cwd().createDirPath(io, dest_parent);
+        const dest_runtime = try std.fs.path.join(a, &.{ dest_parent, "runtime" });
+        try std.Io.Dir.rename(std.Io.Dir.cwd(), extracted_runtime, std.Io.Dir.cwd(), dest_runtime, io);
+
+        const target_bin = try std.fs.path.join(a, &.{ dest_runtime, "bin", bin_name });
         const tmp_link = try std.fmt.allocPrint(a, "{s}/.zpi-link-{x}", .{ bin_dir, &rand2 });
         defer std.Io.Dir.cwd().deleteFile(io, tmp_link) catch {};
         try std.Io.Dir.cwd().symLink(io, target_bin, tmp_link, .{});
@@ -370,10 +426,106 @@ fn updateBinary(
     try writer.print("Updated Zpi {s} -> {s} ({s}) at {s}\n", .{ current_version, target_version, platform, link_path });
 }
 
+// Stage everything on the destination volume. Windows allows renaming a
+// running executable but not overwriting it. Restore both paths on failure.
+fn installWindowsRuntime(io: std.Io, a: std.mem.Allocator, stage: []const u8, extracted: []const u8, runtime: []const u8, exe: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    for ([_][]const u8{ "pi-sdk.mjs", "ts-host.mjs", "zpi-plugin-host.mjs" }) |name| {
+        const host = try std.fs.path.join(a, &.{ extracted, "share", "zpi", name });
+        const stat = cwd.statFile(io, host, .{}) catch |err| return updateError(err);
+        if (stat.kind != .file) return error.UpdateFailed;
+    }
+    const source = try std.fs.path.join(a, &.{ extracted, "bin", "zpi.exe" });
+    const staged = try std.fs.path.join(a, &.{ stage, "new.exe" });
+    const previous = try std.fs.path.join(a, &.{ stage, "previous" });
+    const backup = try a.print("{s}.old", .{exe});
+    try cwd.copyFile(source, cwd, staged, io, .{});
+    const replacing = try moveIfPresent(io, runtime, previous);
+    errdefer if (replacing) cwd.rename(previous, cwd, runtime, io) catch {};
+    try cwd.rename(extracted, cwd, runtime, io);
+    errdefer cwd.rename(runtime, cwd, extracted, io) catch {};
+    const had_exe = try moveIfPresent(io, exe, backup);
+    errdefer if (had_exe) cwd.rename(backup, cwd, exe, io) catch {};
+    try cwd.rename(staged, cwd, exe, io);
+}
+
+fn moveIfPresent(io: std.Io, source: []const u8, dest: []const u8) !bool {
+    const cwd = std.Io.Dir.cwd();
+    cwd.rename(source, cwd, dest, io) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+test "Windows runtime switch rejects incomplete installs and rolls back a failed EXE swap" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const stage = try std.fs.path.join(a, &.{ root, "stage" });
+    const extracted = try std.fs.path.join(a, &.{ stage, "candidate" });
+    const runtime = try std.fs.path.join(a, &.{ root, "runtime" });
+    const exe = try std.fs.path.join(a, &.{ root, "zpi-nightly.exe" });
+    try tmp.dir.createDirPath(io, "stage/candidate/bin");
+    try tmp.dir.createDirPath(io, "stage/candidate/share/zpi");
+    try tmp.dir.createDirPath(io, "runtime");
+    try tmp.dir.writeFile(io, .{ .sub_path = "runtime/original", .data = "original" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zpi-nightly.exe", .data = "before" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "stage/candidate/bin/zpi.exe", .data = "after" });
+    try std.testing.expectError(error.UpdateFailed, installWindowsRuntime(io, a, stage, extracted, runtime, exe));
+    for ([_][]const u8{ "pi-sdk.mjs", "ts-host.mjs", "zpi-plugin-host.mjs" }) |name| {
+        const path = try std.fs.path.join(a, &.{ "stage/candidate/share/zpi", name });
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "host" });
+    }
+    // A directory cannot be overwritten with the backup executable.
+    try tmp.dir.createDirPath(io, "zpi-nightly.exe.old");
+    if (installWindowsRuntime(io, a, stage, extracted, runtime, exe)) |_| {
+        return error.ExpectedSwapFailure;
+    } else |_| {}
+    try tmp.dir.access(io, "runtime/original", .{});
+    try std.testing.expectEqualStrings("before", try tmp.dir.readFileAlloc(io, "zpi-nightly.exe", a, .limited(100)));
+    try tmp.dir.deleteDir(io, "zpi-nightly.exe.old");
+    try tmp.dir.deleteFile(io, "stage/new.exe");
+    try installWindowsRuntime(io, a, stage, extracted, runtime, exe);
+    try tmp.dir.access(io, "runtime/share/zpi/zpi-plugin-host.mjs", .{});
+    try std.testing.expectEqualStrings("after", try tmp.dir.readFileAlloc(io, "zpi-nightly.exe", a, .limited(100)));
+    try std.testing.expectEqualStrings("before", try tmp.dir.readFileAlloc(io, "zpi-nightly.exe.old", a, .limited(100)));
+}
+
+test "nightly discovery requires the rolling prerelease" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const name = "\"name\":\"Zpi Nightly v0.6.6-nightly.20261229.1.g123456789abc\"";
+    try std.testing.expectEqualStrings("0.6.6-nightly.20261229.1.g123456789abc", try nightlyVersion(a, "{" ++ name ++ ",\"prerelease\":true,\"tag_name\":\"nightly\",\"assets\":[]}"));
+    try std.testing.expectError(error.UpdateFailed, nightlyVersion(a, "{" ++ name ++ ",\"prerelease\":false,\"tag_name\":\"nightly\"}"));
+    try std.testing.expectError(error.UpdateFailed, nightlyVersion(a, "{}"));
+    try std.testing.expectError(error.UpdateFailed, nightlyVersion(a, "{"));
+    try std.testing.expectError(error.InvalidUpdateVersion, nightlyVersion(a, "{\"name\":\"Zpi Nightly v1.2.3-nightly.foo\",\"prerelease\":true,\"tag_name\":\"nightly\"}"));
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, nightlyVersion(failing.allocator(), "{" ++ name ++ ",\"prerelease\":true,\"tag_name\":\"nightly\"}"));
+    try std.testing.expectEqual(error.Canceled, updateError(error.Canceled));
+}
+
 test "parseChecksumFile and normalizeVersion validate release metadata strictly" {
     try std.testing.expectEqualStrings("0.3.4", try normalizeVersion("v0.3.4"));
     try std.testing.expectEqualStrings("0.3.4-rc.1", try normalizeVersion("0.3.4-rc.1"));
     try std.testing.expectError(error.InvalidUpdateVersion, normalizeVersion("not-a-version"));
+
+    for ([_][]const u8{
+        "1.2.3-nightly.foo",
+        "1.2.3-nightly.2026122.1.g123456789abc",
+        "1.2.3-nightly.20261229.0.g123456789abc",
+        "1.2.3-nightly.20261229.1.g1234567",
+        "1.2.3-nightly.20261229.1.g123456789ABC",
+        "1.2.3-nightly.20261229.1.g123456789abc+extra",
+        "1.2.3-pr.0.1.g123456789abc",
+        "1.2.3-nightly.20261229.123456789012345678901234567890123456789.g123456789abc",
+    }) |bad| try std.testing.expectError(error.InvalidUpdateVersion, normalizeVersion(bad));
 
     const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const valid = hash ++ "  zpi-0.3.4-macos-arm64.tar.gz\n";

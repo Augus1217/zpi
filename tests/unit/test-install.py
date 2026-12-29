@@ -23,6 +23,10 @@ def make_archive(directory, version, platform='macos-arm64', plugin_host=False):
         members.append('share/zpi/zpi-plugin-host.mjs')
         members.extend(f'share/zpi/examples/zpi-plugin/{name}' for name in (
             'zpi-plugin.json', 'typescript.json', 'plugin.mjs', 'plugin.mts', 'zpi-plugin.d.ts'))
+    if '-nightly.' in version:
+        for sdk in ('zpi-plugin-sdk', 'zpi-rpc-sdk', 'zpi-rpc-sdk-py'):
+            members.extend(f'share/zpi/{p.relative_to(ROOT)}' for p in (ROOT / 'packages' / sdk).rglob('*')
+                           if p.is_file() and '__pycache__' not in p.parts)
     for relative in members:
         target = package / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +102,9 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 case $url in
+https://api.github.com/repos/syuchua/zpi/releases/tags/nightly) cat "$ZPI_FIXTURE_RELEASE/nightly" ;;
+https://github.com/syuchua/zpi/releases/download/nightly/*) cp "$ZPI_FIXTURE_RELEASE/${url##*/}" "$output" ;;
+*nightly*) exit 22 ;;
 https://github.com/syuchua/zpi/releases/latest) cat "$ZPI_FIXTURE_RELEASE/latest-url" ;;
 https://github.com/syuchua/zpi/releases/download/*) file=${url##*/}; [ -f "$ZPI_FIXTURE_RELEASE/$file" ] || exit 22
     cp "$ZPI_FIXTURE_RELEASE/$file" "$output" ;;
@@ -129,6 +136,7 @@ exec {shutil.which('mv')} "$@"
             'ZPI_PACKAGE_LOG': str(log),
         })
         env.pop('ZPI_VERSION', None)
+        env.pop('ZPI_CHANNEL', None)
         installer = ROOT / 'install.sh'
         result = subprocess.run(['/bin/sh', str(installer), '--without-search-tools'], env=env, text=True, capture_output=True, timeout=10)
         assert result.returncode == 0, result.stderr
@@ -139,6 +147,32 @@ exec {shutil.which('mv')} "$@"
         worker = 'share/zpi/zpi-plugin-host.mjs'
         assert not (old_target.parents[1] / worker).exists()
         assert not log.exists(), 'skip option must not invoke package managers'
+
+        nightly = '9.8.8-nightly.20261229.42.g123456789abc'
+        archive_name, data = make_archive(fixture, nightly, plugin_host=True)
+        (server / archive_name).write_bytes(data)
+        (server / f'{archive_name}.sha256').write_text(f'{hashlib.sha256(data).hexdigest()}  {archive_name}\n')
+        metadata = '{"tag_name":"nightly","name":"Zpi Nightly v' + nightly + '","prerelease":true}'
+        night_env = dict(env, ZPI_CHANNEL='nightly')
+        command = ['/bin/sh', str(installer), '--without-search-tools']
+        for bad in (metadata.replace('true', 'false'), metadata.replace('"nightly"', '"stable"')):
+            (server / 'nightly').write_text(bad)
+            assert subprocess.run(command, env=night_env, capture_output=True, timeout=10).returncode != 0
+        (server / 'nightly').write_text(metadata)
+        subprocess.run(command, env=night_env, check=True, capture_output=True, timeout=15)
+        night_link = link.with_name('zpi-nightly')
+        assert subprocess.check_output([night_link, '--version'], text=True).strip() == f'zpi {nightly}'
+        assert (night_link.resolve().parents[1] / 'share/zpi/packages/zpi-rpc-sdk/index.mjs').is_file()
+        assert link.resolve() == old_target
+        for invalid_version in (nightly[:-1], nightly.replace('.42.', '.0.'),
+                                nightly.replace('20261229', '2026122'), nightly.replace('abc', 'ABC'), '9.9.9-nightly.foo'):
+            result = subprocess.run(command, env=dict(night_env, ZPI_VERSION=invalid_version),
+                                    capture_output=True, text=True, timeout=10)
+            assert result.returncode != 0 and "Invalid nightly version" in result.stderr, result
+        for invalid in (dict(night_env, ZPI_VERSION='9.8.7'), dict(env, ZPI_VERSION=nightly),
+                        dict(env, ZPI_CHANNEL='preview')):
+            assert subprocess.run(command, env=invalid, capture_output=True, timeout=10).returncode != 0
+        assert link.resolve() == old_target
 
         headless = subprocess.run(['/bin/sh', str(installer)], env=env, text=True, capture_output=True, start_new_session=True, timeout=10)
         assert headless.returncode == 0, headless.stderr
