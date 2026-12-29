@@ -189,7 +189,7 @@ zpi web --workspace /path/to/project --open    # 加 --edit 可手动保存文�
 - **MCP、JSONL RPC v1.1、Zed ACP v1 与可选的 Pi 扩展宿主**：
   - 持久的 **stdio**、**Streamable HTTP** 与 **Legacy SSE** MCP 客户端（`zpi mcp list|add|login|remove`），外加内置的沙箱化 **Streamable HTTP + OAuth 2.1 MCP 服务器**（`zpi mcp serve --http`，已收录于 [Glama MCP Directory](https://glama.ai/mcp/servers/syuchua/zpi)，可用 [MCP Inspector](https://glama.ai/mcp/inspector) 测试：[![syuchua/zpi MCP server](https://glama.ai/mcp/servers/syuchua/zpi/badges/score.svg)](https://glama.ai/mcp/servers/syuchua/zpi)）。
   - 基于 schema 的 `--mode rpc`，附带零依赖 TypeScript（[`packages/zpi-rpc-sdk`](packages/zpi-rpc-sdk/)）与 Python（[`packages/zpi-rpc-sdk-py`](packages/zpi-rpc-sdk-py/)）SDK。
-  - 原生 `--mode acp`（Agent Client Protocol v1），面向 **Zed** 等编辑器，支持模型选择、流式更新、权限提示与 slash 命令。
+  - 原生 `--mode acp`（Agent Client Protocol v1），面向 **Zed** 等编辑器，支持模型选择、流式更新、权限提示与 slash 命令。用 `zpi --mode acp --plugin /插件绝对路径` 显式加载可信本地插件，可重复传入 `--plugin`。ACP 忽略设置中的插件列表。嵌入式宿主可使用 [Zig ACP 协议 SDK](packages/zpi-acp-sdk/README.md)，本地命令使用 [Zig Worker 助手](packages/zpi-plugin-sdk/README.md#zig-executable-workers)。
   - 实验性的可选 **pi TypeScript/Node 扩展宿主**（`--pi-sdk` + `-e`），由你已安装的 `@earendil-works/pi-coding-agent` SDK + `pi-ai` 校验器驱动，外加离线 **pi v3 会话导入**（`--import-pi-session`）。
 - **原子自更新器**：`zpi update [--check] [--version vX.Y.Z] [--plugins] [--only-plugins]` 会校验 SHA-256 校验和、冒烟测试 `--version`，并原子切换 `~/.local/bin/zpi`。
 

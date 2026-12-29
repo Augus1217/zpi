@@ -441,13 +441,41 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const worker_tests = b.addTest(.{ .name = "plugin-worker-tests", .root_module = plugin_worker });
-    const acp = b.createModule(.{
+    const acp_sdk = b.addModule("acp_sdk", .{
+        .root_source_file = b.path("packages/zpi-acp-sdk/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const acp_sdk_tests = b.addTest(.{ .name = "acp-sdk-tests", .root_module = acp_sdk });
+    const acp = b.addModule("acp", .{
         .root_source_file = b.path("src/protocol/acp.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "harness", .module = harness } },
+        .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "harness", .module = harness }, .{ .name = "platform", .module = platform }, .{ .name = "acp_sdk", .module = acp_sdk } },
     });
     const acp_tests = b.addTest(.{ .name = "acp-tests", .root_module = acp });
+    const acp_example = b.addExecutable(.{
+        .name = "zpi-acp-example",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/zpi-acp-plugin.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{.{ .name = "zpi_plugin_worker", .module = plugin_worker }},
+        }),
+    });
+    const example_dir = "plugins/acp-example";
+    const manifest = std.json.Stringify.valueAlloc(b.allocator, .{
+        .manifestVersion = 1,
+        .apiMajor = 1,
+        .id = "acp-example",
+        .version = "0.1.0",
+        .runtime = "executable",
+        .entry = acp_example.out_filename,
+    }, .{ .whitespace = .indent_2 }) catch @panic("cannot generate example manifest");
+    const example_step = b.step("acp-example", "Build an executable Worker for zpi --mode acp --plugin");
+    example_step.dependOn(&b.addInstallArtifact(acp_example, .{ .dest_dir = .{ .override = .{ .custom = example_dir } } }).step);
+    example_step.dependOn(&b.addInstallFile(b.addWriteFiles().add("zpi-plugin.json", manifest), example_dir ++ "/zpi-plugin.json").step);
     const mcp_server = b.createModule(.{
         .root_source_file = b.path("src/mcp/mcp_server.zig"),
         .target = target,
@@ -819,6 +847,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(context_files_tests).step);
     test_step.dependOn(&b.addRunArtifact(error_hint_tests).step);
     test_step.dependOn(&b.addRunArtifact(worker_tests).step);
+    test_step.dependOn(&b.addRunArtifact(acp_sdk_tests).step);
     test_step.dependOn(&b.addRunArtifact(acp_tests).step);
     test_step.dependOn(&b.addRunArtifact(audit_tests).step);
     if (tui_mode == .native) test_step.dependOn(&b.addRunArtifact(tui_tests).step);

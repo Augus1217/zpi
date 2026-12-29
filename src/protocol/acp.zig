@@ -1,15 +1,31 @@
-//! ACP v1 JSON-RPC stdio frontend. Zpi owns filesystem and tool execution.
-//! Client-side filesystem, terminal, images and MCP overrides are not advertised.
+//! Zpi's ACP v1 runtime adapter. The CLI supplies stdio. Embedders can use
+//! their own streams, Worker plugins and stricter interactive approval limits.
 const std = @import("std");
 const harness = @import("harness");
 const zpi = @import("zpi");
 
-const max_frame_bytes = 1024 * 1024;
-const max_json_tokens = 8192;
-const max_pending_permissions = 32;
-const default_permission_timeout_ms: i64 = 5 * 60 * 1000;
+pub const sdk = @import("acp_sdk");
+const schema = sdk.schema;
+const permissions = sdk.permissions;
 const unsandboxed_command_preview_max: usize = 4096;
-const empty_object: std.json.Value = .{ .object = .empty };
+
+pub const Options = struct {
+    agent_name: []const u8 = "zpi",
+    permissions: enum { client, once_only, deny } = .client,
+    permission_timeout_ms: u32 = 5 * 60 * 1000,
+
+    fn capabilityOptions(self: Options) []const sdk.permissions.Option {
+        return switch (self.permissions) {
+            .client => &capability_options,
+            .once_only => &once_options,
+            .deny => &.{},
+        };
+    }
+
+    fn validate(self: Options) !void {
+        if (self.agent_name.len == 0 or !std.unicode.utf8ValidateSlice(self.agent_name)) return error.InvalidAgentName;
+    }
+};
 
 /// Return the longest valid UTF-8 prefix of `bytes` whose byte length is <= `max_bytes`.
 fn utf8Prefix(bytes: []const u8, max_bytes: usize) []const u8 {
@@ -27,90 +43,14 @@ const PermissionToolCall = struct {
     raw_input_truncated: bool = false,
 };
 
-const PermissionOption = enum {
-    pending,
-    allow_once,
-    allow_always,
-    reject_once,
-    reject_always,
-    cancelled,
+const capability_options = [_]permissions.Option{
+    .{ .optionId = "allow_once", .name = "Allow once", .kind = .allow_once },
+    .{ .optionId = "allow_always", .name = "Allow this capability for this session", .kind = .allow_always },
+    .{ .optionId = "reject_once", .name = "Reject", .kind = .reject_once },
 };
+const once_options = [_]permissions.Option{ capability_options[0], capability_options[2] };
 
-const AllowedOptions = packed struct {
-    allow_once: bool = true,
-    allow_always: bool = false,
-    reject_once: bool = true,
-    reject_always: bool = false,
-
-    fn permits(self: AllowedOptions, opt: PermissionOption) bool {
-        return switch (opt) {
-            .allow_once => self.allow_once,
-            .allow_always => self.allow_always,
-            .reject_once => self.reject_once,
-            .reject_always => self.reject_always,
-            .cancelled => true,
-            .pending => false,
-        };
-    }
-};
-
-const Permission = struct {
-    expected_id: []const u8 = "",
-    session_seq: u64 = 0,
-    allowed: AllowedOptions = .{},
-    option: PermissionOption = .pending,
-};
-
-/// Bounded registry of in-flight ACP `session/request_permission` requests.
-/// Callers must hold the owning mutex for all methods.
-const PermissionRegistry = struct {
-    slots: [max_pending_permissions]?*Permission = @splat(null),
-
-    fn registerLocked(self: *PermissionRegistry, entry: *Permission) !void {
-        for (&self.slots) |*slot| {
-            if (slot.* == null) {
-                slot.* = entry;
-                return;
-            }
-        }
-        return error.TooManyPendingPermissions;
-    }
-
-    fn unregisterLocked(self: *PermissionRegistry, entry: *Permission) void {
-        for (&self.slots) |*slot| {
-            if (slot.* == entry) {
-                slot.* = null;
-                return;
-            }
-        }
-    }
-
-    /// Resolve a matching pending entry at most once.
-    /// Options not permitted by `entry.allowed` fail closed to `.reject_once`.
-    fn resolveLocked(self: *PermissionRegistry, request_id: []const u8, candidate: PermissionOption) bool {
-        if (request_id.len == 0) return false;
-        for (self.slots) |maybe_entry| {
-            const entry = maybe_entry orelse continue;
-            if (!std.mem.eql(u8, entry.expected_id, request_id)) continue;
-            if (entry.option != .pending) return false;
-            entry.option = if (entry.allowed.permits(candidate)) candidate else .reject_once;
-            return true;
-        }
-        return false;
-    }
-
-    fn cancelAllLocked(self: *PermissionRegistry, session_seq_filter: ?u64) void {
-        for (self.slots) |maybe_entry| {
-            const entry = maybe_entry orelse continue;
-            if (session_seq_filter) |seq| {
-                if (entry.session_seq != seq) continue;
-            }
-            if (entry.option == .pending) entry.option = .cancelled;
-        }
-    }
-};
-
-const JobId = union(enum) { text: []u8, number: []u8 };
+const JobId = union(enum) { text: []u8, number: []u8, null };
 
 const PromptJob = struct {
     id: JobId,
@@ -120,12 +60,14 @@ const PromptJob = struct {
         return switch (self.id) {
             .text => |v| .{ .string = v },
             .number => |v| .{ .number_string = v },
+            .null => .null,
         };
     }
     fn deinit(self: *PromptJob, a: std.mem.Allocator) void {
         switch (self.id) {
             .text => |v| a.free(v),
             .number => |v| a.free(v),
+            .null => {},
         }
         a.free(self.session_id);
         a.free(self.text);
@@ -139,99 +81,51 @@ const Server = struct {
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     worker: ?std.Thread = null,
-    permissions: PermissionRegistry = .{},
-    permission_timeout_ms: i64 = default_permission_timeout_ms,
+    conn: sdk.Connection,
+    options: Options,
+    pending: permissions.Registry = .{},
     busy: bool = false,
-    initialized: bool = false,
     eof: bool = false,
     session_id: ?[]u8 = null,
     // Serialized non-empty `mcpServers` JSON array from session/new or session/load
     // waiting to attach in secure mode until the first non-local prompt installs the
     // approval callback. Non-null iff deferred attachment is pending; null otherwise.
     pending_mcp_servers: ?[]u8 = null,
+    published_plugin_commands: usize = 0,
+    command_seq: u64 = 0,
+    last_plan_hash: ?u64 = null,
     session_seq: u64 = 0,
     request_seq: u64 = 0,
     stop_reason: ?zpi.model.StopReason = null,
-    turn_usage: zpi.model.Usage = .{},
+    turn_usage: harness.SessionUsageTracker = .{},
+    // Historical prices are not persisted. Unknown totals stay unknown.
+    session_usd: ?f64 = 0,
 
-    fn writeLocked(self: *Server, value: anytype) !void {
-        const encoded = try std.json.Stringify.valueAlloc(self.h.gpa, value, .{ .emit_null_optional_fields = false });
-        defer self.h.gpa.free(encoded);
-        try std.Io.File.stdout().writeStreamingAll(self.h.io, encoded);
-        try std.Io.File.stdout().writeStreamingAll(self.h.io, "\n");
-    }
-    fn write(self: *Server, value: anytype) !void {
-        self.mutex.lockUncancelable(self.h.io);
-        defer self.mutex.unlock(self.h.io);
-        try self.writeLocked(value);
-    }
-    fn response(self: *Server, id: std.json.Value, result: anytype) !void {
-        try self.write(.{ .jsonrpc = "2.0", .id = id, .result = result });
-    }
-    fn rpcError(self: *Server, id: std.json.Value, code: i32, message: []const u8) !void {
-        try self.write(.{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } });
-    }
-    fn notify(self: *Server, method: []const u8, params: anytype) !void {
-        try self.write(.{ .jsonrpc = "2.0", .method = method, .params = params });
-    }
-    fn update(self: *Server, session_id: []const u8, value: anytype) !void {
-        try self.notify("session/update", .{ .sessionId = session_id, .update = value });
-    }
-
-    fn dispatch(self: *Server, frame: []const u8) !void {
-        const parsed = parseFrame(self.h.gpa, frame) catch |err| return self.rpcError(.null, -32700, @errorName(err));
-        defer parsed.deinit();
-        if (parsed.value != .object) return self.rpcError(.null, -32600, "Expected request object");
-        const obj = parsed.value.object;
-        const method_value = obj.get("method") orelse {
-            if (obj.get("id")) |resp_id| {
-                if (obj.get("result") != null or obj.get("error") != null) {
-                    return self.handleClientResponse(resp_id, obj.get("result"), obj.get("error"));
-                }
-            }
-            return self.rpcError(.null, -32600, "Missing method");
-        };
-        if (method_value != .string) return self.rpcError(.null, -32600, "Method must be a string");
-        const id = obj.get("id") orelse .null;
-        const params = obj.get("params") orelse empty_object;
-        if (params != .object) return if (id == .null) {} else self.rpcError(id, -32602, "params must be an object");
-        const method = method_value.string;
-        if (std.mem.eql(u8, method, "initialize")) return self.initialize(id, params.object);
-        if (!self.initialized) return if (id == .null) {} else self.rpcError(id, -32002, "Initialize must be called first");
-        if (std.mem.eql(u8, method, "session/new")) return self.newSession(id, params.object);
-        if (std.mem.eql(u8, method, "session/load")) return self.loadSession(id, params.object);
-        if (std.mem.eql(u8, method, "session/set_config_option")) return self.setConfigOption(id, params.object);
-        if (std.mem.eql(u8, method, "session/set_mode")) return self.setMode(id, params.object);
-        if (std.mem.eql(u8, method, "session/prompt")) return self.prompt(id, params.object);
-        if (std.mem.eql(u8, method, "session/cancel")) return self.cancel(params.object);
-        if (std.mem.eql(u8, method, "session/request_permission")) return self.permissionResponse(id, params.object);
-        if (id == .null) return;
-        return self.rpcError(id, -32601, "Method not found");
-    }
-
-    fn initialize(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
-        const requested = params.get("protocolVersion") orelse return self.rpcError(id, -32602, "Missing protocolVersion");
-        const version = switch (requested) {
-            .integer => |n| n,
-            .number_string => |text| std.fmt.parseInt(i64, text, 10) catch return self.rpcError(id, -32602, "Only ACP protocol version 1 is supported"),
-            else => return self.rpcError(id, -32602, "Only ACP protocol version 1 is supported"),
-        };
-        if (version != 1) return self.rpcError(id, -32602, "Only ACP protocol version 1 is supported");
-        if (self.initialized) return self.rpcError(id, -32600, "Already initialized");
-        self.initialized = true;
-        return self.response(id, .{
-            .protocolVersion = @as(u32, 1),
-            .agentInfo = .{
-                .name = "zpi",
-                .version = zpi.VERSION,
+    pub fn onMessage(self: *Server, conn: *sdk.Connection, message: sdk.Message) !void {
+        switch (message) {
+            .notification => |msg| switch (msg.method) {
+                .@"session/cancel" => try self.cancel(msg.params),
+                .@"session/request_permission" => self.resolvePermission(msg.params.get("requestId") orelse return, permissions.selectedOption(msg.params)),
+                else => {},
             },
-            .agentCapabilities = .{
-                .loadSession = self.h.session_enabled,
-                .promptCapabilities = .{ .audio = false, .embeddedContext = false, .image = false },
-                .mcpCapabilities = .{ .http = true, .sse = true },
+            .response => |res| {
+                const selected = if (res.err == null and res.result != null and res.result.? == .object)
+                    permissions.selectedOption(res.result.?.object)
+                else
+                    null;
+                self.resolvePermission(res.id, selected);
             },
-            .authMethods = [_][]const u8{},
-        });
+            .request => |req| switch (req.method) {
+                .@"session/new" => try self.newSession(req.id, req.params),
+                .@"session/load" => try self.loadSession(req.id, req.params),
+                .@"session/set_config_option" => try self.setConfigOption(req.id, req.params),
+                .@"session/set_mode" => try self.setMode(req.id, req.params),
+                .@"session/prompt" => try self.prompt(req.id, req.params),
+                // Legacy clients reply by method. Still require an exact request ID.
+                .@"session/request_permission" => self.resolvePermission(req.params.get("requestId") orelse req.id, permissions.selectedOption(req.params)),
+                .@"session/cancel", .unknown => try conn.rpcError(req.id, -32601, "Method not found"),
+            },
+        }
     }
 
     fn isBusy(self: *Server) bool {
@@ -240,30 +134,10 @@ const Server = struct {
         return self.busy;
     }
 
-    const ConfigSelectOption = struct {
-        value: []const u8,
-        name: []const u8,
-    };
-
-    const ConfigOption = struct {
-        id: []const u8,
-        name: []const u8,
-        category: []const u8,
-        type: []const u8,
-        currentValue: []const u8,
-        options: []const ConfigSelectOption,
-    };
-
-    const SessionMode = struct {
-        id: []const u8,
-        name: []const u8,
-        description: []const u8,
-    };
-
-    const SessionModeState = struct {
-        currentModeId: []const u8,
-        availableModes: []const SessionMode,
-    };
+    const ConfigSelectOption = sdk.ConfigSelectOption;
+    const ConfigOption = sdk.ConfigOption;
+    const SessionMode = sdk.SessionMode;
+    const SessionModeState = sdk.SessionModeState;
 
     const available_modes = [_]SessionMode{
         .{ .id = "default", .name = "Default", .description = "Full workspace tool set (subject to active security policy)" },
@@ -336,23 +210,35 @@ const Server = struct {
         return config_options;
     }
 
+    fn publishConfig(self: *Server, a: std.mem.Allocator) !void {
+        try self.conn.update(self.session_id.?, schema.ConfigUpdate{ .configOptions = try self.configOptions(a) });
+    }
+
+    fn publishMode(self: *Server) !void {
+        try self.conn.update(self.session_id.?, .{
+            .sessionUpdate = "current_mode_update",
+            .currentModeId = self.modeState().currentModeId,
+        });
+        try self.refreshPluginCommands();
+    }
+
     fn setConfigOption(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
-        const session = params.get("sessionId") orelse return self.rpcError(id, -32602, "Missing sessionId");
+        const session = params.get("sessionId") orelse return self.conn.rpcError(id, -32602, "Missing sessionId");
         if (session != .string or self.session_id == null or !std.mem.eql(u8, session.string, self.session_id.?))
-            return self.rpcError(id, -32602, "Unknown sessionId");
-        if (self.isBusy()) return self.rpcError(id, -32603, "Cannot change settings while a prompt is in progress");
-        const config_id = params.get("configId") orelse return self.rpcError(id, -32602, "Missing configId");
-        if (config_id != .string) return self.rpcError(id, -32602, "configId must be a string");
+            return self.conn.rpcError(id, -32602, "Unknown sessionId");
+        if (self.isBusy()) return self.conn.rpcError(id, -32603, "Cannot change settings while a prompt is in progress");
+        const config_id = params.get("configId") orelse return self.conn.rpcError(id, -32602, "Missing configId");
+        if (config_id != .string) return self.conn.rpcError(id, -32602, "configId must be a string");
         const is_model = std.mem.eql(u8, config_id.string, "model");
         const is_thought = std.mem.eql(u8, config_id.string, "thought_level");
         const is_mode = std.mem.eql(u8, config_id.string, "mode");
-        if (!is_model and !is_thought and !is_mode) return self.rpcError(id, -32602, "Unknown config option");
-        const value = params.get("value") orelse return self.rpcError(id, -32602, "Missing value");
-        if (value != .string or value.string.len == 0) return self.rpcError(id, -32602, "Config value must be a nonempty string");
+        if (!is_model and !is_thought and !is_mode) return self.conn.rpcError(id, -32602, "Unknown config option");
+        const value = params.get("value") orelse return self.conn.rpcError(id, -32602, "Missing value");
+        if (value != .string or value.string.len == 0) return self.conn.rpcError(id, -32602, "Config value must be a nonempty string");
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
         defer arena.deinit();
         const allocator = arena.allocator();
-        const before = self.configOptions(allocator) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        const before = self.configOptions(allocator) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
         const index: usize = if (is_model) 0 else if (is_thought) 1 else 2;
         var valid = false;
         for (before[index].options) |option| {
@@ -361,38 +247,37 @@ const Server = struct {
                 break;
             }
         }
-        if (!valid) return self.rpcError(id, -32602, "Value is not an available option");
+        if (!valid) return self.conn.rpcError(id, -32602, "Value is not an available option");
         if (is_model) {
-            _ = self.h.switchModel(value.string) catch |err| return self.rpcError(id, -32602, @errorName(err));
+            _ = self.h.switchModel(value.string) catch |err| return self.conn.rpcError(id, -32602, @errorName(err));
         } else if (is_thought) {
-            _ = self.h.setThinking(value.string) catch |err| return self.rpcError(id, -32602, @errorName(err));
+            _ = self.h.setThinking(value.string) catch |err| return self.conn.rpcError(id, -32602, @errorName(err));
         } else {
             self.h.setPlanMode(std.mem.eql(u8, value.string, "plan"));
-            try self.update(self.session_id.?, .{
-                .sessionUpdate = "current_mode_update",
-                .currentModeId = if (self.h.plan_mode) "plan" else "default",
-            });
+            try self.publishMode();
         }
-        const options = self.configOptions(allocator) catch |err| return self.rpcError(id, -32603, @errorName(err));
-        return self.response(id, .{ .configOptions = options });
+        const options = self.configOptions(allocator) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
+        return self.conn.respond(id, .{ .configOptions = options });
     }
 
     fn setMode(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
-        const session = params.get("sessionId") orelse return self.rpcError(id, -32602, "Missing sessionId");
+        const session = params.get("sessionId") orelse return self.conn.rpcError(id, -32602, "Missing sessionId");
         if (session != .string or self.session_id == null or !std.mem.eql(u8, session.string, self.session_id.?))
-            return self.rpcError(id, -32602, "Unknown sessionId");
-        if (self.isBusy()) return self.rpcError(id, -32603, "Cannot change settings while a prompt is in progress");
-        const mode_val = params.get("modeId") orelse return self.rpcError(id, -32602, "Missing modeId");
-        if (mode_val != .string) return self.rpcError(id, -32602, "modeId must be a string");
+            return self.conn.rpcError(id, -32602, "Unknown sessionId");
+        if (self.isBusy()) return self.conn.rpcError(id, -32603, "Cannot change settings while a prompt is in progress");
+        const mode_val = params.get("modeId") orelse return self.conn.rpcError(id, -32602, "Missing modeId");
+        if (mode_val != .string) return self.conn.rpcError(id, -32602, "modeId must be a string");
         const is_default = std.mem.eql(u8, mode_val.string, "default");
         const is_plan = std.mem.eql(u8, mode_val.string, "plan");
-        if (!is_default and !is_plan) return self.rpcError(id, -32602, "Unknown modeId");
+        if (!is_default and !is_plan) return self.conn.rpcError(id, -32602, "Unknown modeId");
         self.h.setPlanMode(is_plan);
-        try self.response(id, .{});
-        try self.update(self.session_id.?, .{
-            .sessionUpdate = "current_mode_update",
-            .currentModeId = mode_val.string,
-        });
+        try self.conn.respond(id, struct {}{});
+        try self.publishMode();
+        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
+        defer arena.deinit();
+        // The mode is already committed and acknowledged. A broken model
+        // catalog must not disconnect the editor or cause a second reply.
+        self.publishConfig(arena.allocator()) catch {};
     }
 
     /// Validate and (in secure mode) serialize non-empty `mcpServers` BEFORE
@@ -409,21 +294,26 @@ const Server = struct {
     /// Unblock any lingering background-subagent approval waits, join running
     /// background subagents cleanly, and reset stale turn cancellation before
     /// attaching a new session's MCP servers.
-    fn resetSessionBoundary(self: *Server) void {
+    fn resetSessionBoundary(self: *Server, reason: harness.Harness.PluginSessionStart) void {
         self.interrupt.trigger();
         self.mutex.lockUncancelable(self.h.io);
-        self.permissions.cancelAllLocked(null);
+        self.pending.cancelAllLocked(null);
         self.condition.broadcast(self.h.io);
         self.mutex.unlock(self.h.io);
         self.h.subagent_manager.stopAll(self.h.gpa, self.h.io);
         self.interrupt.reset();
+        self.h.endExternalPluginSession(reason);
+        self.session_seq += 1;
+        self.last_plan_hash = null;
+        self.session_usd = if (reason == .new) 0 else null;
+        if (self.session_id) |old| self.h.gpa.free(old);
+        self.session_id = null;
     }
 
     /// Apply previously staged `mcpServers` after a session switch succeeds.
     /// Always tears down the prior session's MCP servers immediately so no
     /// tools or prompt commands leak across sessions.
     fn applySessionMcpServers(self: *Server, servers_val: ?std.json.Value, staged_json: ?[]u8) !void {
-        self.resetSessionBoundary();
         if (self.pending_mcp_servers) |old| {
             self.h.gpa.free(old);
             self.pending_mcp_servers = null;
@@ -535,16 +425,26 @@ const Server = struct {
         try self.h.setSessionMcpServers(specs.items);
     }
 
+    fn openPluginSession(self: *Server, reason: harness.Harness.PluginSessionStart) void {
+        const client = self.conn.client.?;
+        self.h.beginAcpPluginSession(reason, .{
+            .readTextFile = client.read_text_file,
+            .writeTextFile = client.write_text_file,
+            .terminal = client.terminal,
+            .planUpdates = client.plan_updates,
+        });
+    }
+
     fn newSession(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
-        if (self.isBusy()) return self.rpcError(id, -32603, "Agent is busy");
+        if (self.isBusy()) return self.conn.rpcError(id, -32603, "Agent is busy");
         if (self.worker) |thread| {
             thread.join();
             self.worker = null;
         }
-        const cwd = params.get("cwd") orelse return self.rpcError(id, -32602, "Missing cwd");
-        if (cwd != .string or !std.fs.path.isAbsolute(cwd.string)) return self.rpcError(id, -32602, "cwd must be an absolute path");
+        const cwd = params.get("cwd") orelse return self.conn.rpcError(id, -32602, "Missing cwd");
+        if (cwd != .string or !std.fs.path.isAbsolute(cwd.string)) return self.conn.rpcError(id, -32602, "cwd must be an absolute path");
         if (params.get("mcpServers")) |servers| {
-            if (servers != .array) return self.rpcError(id, -32602, "mcpServers must be an array");
+            if (servers != .array) return self.conn.rpcError(id, -32602, "mcpServers must be an array");
         }
         const requested = try std.fs.path.resolveAlloc(self.h.gpa, &.{cwd.string});
         defer self.h.gpa.free(requested);
@@ -553,39 +453,31 @@ const Server = struct {
         if (!std.mem.eql(u8, requested, active)) {
             const message = try self.h.gpa.print("ACP session cwd {s} does not match the zpi working directory {s}; start zpi with --cwd pointing at the project", .{ requested, active });
             defer self.h.gpa.free(message);
-            return self.rpcError(id, -32602, message);
+            return self.conn.rpcError(id, -32602, message);
         }
-        const staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        const staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
         var staged_owned = true;
         errdefer if (staged_owned) if (staged_mcp) |s| self.h.gpa.free(s);
         _ = self.h.newSession() catch |err| {
             if (staged_mcp) |s| self.h.gpa.free(s);
             staged_owned = false;
-            return self.rpcError(id, -32603, @errorName(err));
+            return self.conn.rpcError(id, -32603, @errorName(err));
         };
         staged_owned = false;
-        self.applySessionMcpServers(params.get("mcpServers"), staged_mcp) catch |err| {
-            if (self.session_id) |old| self.h.gpa.free(old);
-            self.session_id = null;
-            return self.rpcError(id, -32603, @errorName(err));
-        };
-        const next_id = if (self.h.store.file_path) |path| blk: {
-            self.h.store.ensureMaterialized() catch |err| {
-                if (self.session_id) |old| self.h.gpa.free(old);
-                self.session_id = null;
-                return self.rpcError(id, -32603, @errorName(err));
-            };
-            break :blk try self.h.gpa.dupe(u8, path);
-        } else blk: {
-            self.session_seq += 1;
-            break :blk try self.h.gpa.print("zpi-{d}", .{self.session_seq});
-        };
-        if (self.session_id) |old| self.h.gpa.free(old);
-        self.session_id = next_id;
+        self.resetSessionBoundary(.new);
+        self.applySessionMcpServers(params.get("mcpServers"), staged_mcp) catch |err|
+            return self.conn.rpcError(id, -32603, @errorName(err));
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
         defer arena.deinit();
-        const options = self.configOptions(arena.allocator()) catch |err| return self.rpcError(id, -32603, @errorName(err));
-        try self.response(id, .{
+        const options = self.configOptions(arena.allocator()) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
+        self.session_id = if (self.h.store.file_path) |path| blk: {
+            self.h.store.ensureMaterialized() catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
+            break :blk try self.h.gpa.dupe(u8, path);
+        } else blk: {
+            break :blk try self.h.gpa.print("zpi-{d}", .{self.session_seq});
+        };
+        self.openPluginSession(.new);
+        try self.conn.respond(id, .{
             .sessionId = self.session_id.?,
             .modes = self.modeState(),
             .configOptions = options,
@@ -596,90 +488,80 @@ const Server = struct {
     /// `session/load` restores a previous Zpi session and replays its transcript
     /// as `session/update` notifications, as ACP clients expect after a reconnect.
     fn loadSession(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
-        if (!self.h.session_enabled) return self.rpcError(id, -32002, "Session loading is disabled");
-        if (self.isBusy()) return self.rpcError(id, -32603, "Agent is busy");
+        if (!self.h.session_enabled) return self.conn.rpcError(id, -32002, "Session loading is disabled");
+        if (self.isBusy()) return self.conn.rpcError(id, -32603, "Agent is busy");
         if (self.worker) |thread| {
             thread.join();
             self.worker = null;
         }
-        const session_value = params.get("sessionId") orelse return self.rpcError(id, -32602, "Missing sessionId");
+        const session_value = params.get("sessionId") orelse return self.conn.rpcError(id, -32602, "Missing sessionId");
         if (params.get("mcpServers")) |servers| {
-            if (servers != .array) return self.rpcError(id, -32602, "mcpServers must be an array");
+            if (servers != .array) return self.conn.rpcError(id, -32602, "mcpServers must be an array");
         }
-        if (session_value != .string) return self.rpcError(id, -32602, "sessionId must be a string");
+        if (session_value != .string) return self.conn.rpcError(id, -32602, "sessionId must be a string");
         const path = session_value.string;
-        if (std.mem.startsWith(u8, path, "zpi-")) return self.rpcError(id, -32002, "This session ID was issued without persistent history. Start a new Zpi thread.");
+        if (std.mem.startsWith(u8, path, "zpi-")) return self.conn.rpcError(id, -32002, "This session ID was issued without persistent history. Start a new Zpi thread.");
         const directory = try self.h.sessionDirectory(self.h.gpa);
         defer self.h.gpa.free(directory);
         const filename = std.fs.path.basename(path);
         if (!std.mem.endsWith(u8, filename, ".jsonl") or std.mem.indexOfScalar(u8, path, 0) != null)
-            return self.rpcError(id, -32002, "Unknown sessionId");
+            return self.conn.rpcError(id, -32002, "Unknown sessionId");
         const expected = try std.fs.path.join(self.h.gpa, &.{ directory, filename });
         defer self.h.gpa.free(expected);
-        if (!std.mem.eql(u8, expected, path)) return self.rpcError(id, -32002, "Unknown sessionId");
+        if (!std.mem.eql(u8, expected, path)) return self.conn.rpcError(id, -32002, "Unknown sessionId");
 
-        const cwd = params.get("cwd") orelse return self.rpcError(id, -32602, "Missing cwd");
+        const cwd = params.get("cwd") orelse return self.conn.rpcError(id, -32602, "Missing cwd");
         if (cwd != .string or !std.fs.path.isAbsolute(cwd.string) or std.mem.indexOfScalar(u8, cwd.string, 0) != null)
-            return self.rpcError(id, -32602, "cwd must be an absolute path");
+            return self.conn.rpcError(id, -32602, "cwd must be an absolute path");
         const requested_cwd = try std.fs.path.resolveAlloc(self.h.gpa, &.{cwd.string});
         defer self.h.gpa.free(requested_cwd);
         const active_cwd = try std.fs.path.resolveAlloc(self.h.gpa, &.{self.h.runtime.cwd});
         defer self.h.gpa.free(active_cwd);
-        if (!std.mem.eql(u8, requested_cwd, active_cwd)) return self.rpcError(id, -32602, "session cwd does not match the zpi working directory");
-        const staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        if (!std.mem.eql(u8, requested_cwd, active_cwd)) return self.conn.rpcError(id, -32602, "session cwd does not match the zpi working directory");
+        const staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
         var staged_owned = true;
         errdefer if (staged_owned) if (staged_mcp) |s| self.h.gpa.free(s);
-        const next_id = try self.h.gpa.dupe(u8, path);
         _ = self.h.resumeSessionForWorkspace(path, requested_cwd) catch |err| {
-            self.h.gpa.free(next_id);
             if (staged_mcp) |s| self.h.gpa.free(s);
             staged_owned = false;
-            return self.rpcError(id, -32002, @errorName(err));
+            return self.conn.rpcError(id, -32002, @errorName(err));
         };
         staged_owned = false;
-        self.applySessionMcpServers(params.get("mcpServers"), staged_mcp) catch |err| {
-            self.h.gpa.free(next_id);
-            if (self.session_id) |old| self.h.gpa.free(old);
-            self.session_id = null;
-            return self.rpcError(id, -32603, @errorName(err));
-        };
-        if (self.session_id) |old| self.h.gpa.free(old);
-        self.session_id = next_id;
+        self.resetSessionBoundary(.@"resume");
+        self.applySessionMcpServers(params.get("mcpServers"), staged_mcp) catch |err|
+            return self.conn.rpcError(id, -32603, @errorName(err));
         // Replay the active branch so the editor can render prior turns.
-        const entries = self.h.store.activePath(self.h.gpa) catch |err| return self.rpcError(id, -32603, @errorName(err));
+        const entries = self.h.store.activePath(self.h.gpa) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
         defer self.h.gpa.free(entries);
         for (entries) |entry| {
             const message = entry.message;
             switch (message.role) {
-                .user => for (message.content) |part| if (part == .text) try self.update(self.session_id.?, .{
-                    .sessionUpdate = "user_message_chunk",
-                    .content = .{ .type = "text", .text = part.text, .annotations = null },
+                .user => for (message.content) |part| if (part == .text) try self.conn.update(path, schema.Chunk{
+                    .sessionUpdate = .user_message_chunk,
+                    .content = .{ .text = part.text },
                     .messageId = entry.id,
                 }),
                 .assistant => for (message.content) |part| switch (part) {
-                    .text => |text| try self.update(self.session_id.?, .{
-                        .sessionUpdate = "agent_message_chunk",
-                        .content = .{ .type = "text", .text = text, .annotations = null },
+                    .text => |text| try self.conn.update(path, schema.Chunk{
+                        .sessionUpdate = .agent_message_chunk,
+                        .content = .{ .text = text },
                         .messageId = entry.id,
                     }),
-                    .tool_call => |call| try self.update(self.session_id.?, .{
-                        .sessionUpdate = "tool_call",
+                    .tool_call => |call| try self.conn.update(path, schema.ToolCall{
                         .toolCallId = call.id,
                         .title = call.name,
                         .name = call.name,
                         .kind = toolKind(call.name),
-                        .status = "pending",
                         .rawInput = call.arguments,
                     }),
                     else => {},
                 },
                 .tool_result => if (message.tool_call_id) |call_id| {
                     for (message.content) |part| if (part == .text) {
-                        try self.update(self.session_id.?, .{
-                            .sessionUpdate = "tool_call_update",
+                        try self.conn.update(path, schema.ToolUpdate{
                             .toolCallId = call_id,
-                            .status = if (message.is_error) "failed" else "completed",
-                            .content = &.{.{ .type = "content", .content = .{ .type = "text", .text = part.text } }},
+                            .status = if (message.is_error) .failed else .completed,
+                            .content = &.{.{ .content = .{ .text = part.text } }},
                         });
                     };
                 },
@@ -688,15 +570,12 @@ const Server = struct {
         }
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
         defer arena.deinit();
-        const options = self.configOptions(arena.allocator()) catch |err| return self.rpcError(id, -32603, @errorName(err));
-        try self.response(id, .{ .modes = self.modeState(), .configOptions = options });
+        const options = self.configOptions(arena.allocator()) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
+        self.session_id = try self.h.gpa.dupe(u8, path);
+        self.openPluginSession(.@"resume");
+        try self.conn.respond(id, .{ .modes = self.modeState(), .configOptions = options });
         try self.sendAvailableCommands(self.session_id.?);
     }
-
-    const AvailableCommand = struct {
-        name: []const u8,
-        description: []const u8,
-    };
 
     /// ACP v1 advertises slash commands through a session notification. Built-in
     /// TUI-only commands are omitted: they change editor state, not the agent.
@@ -704,7 +583,7 @@ const Server = struct {
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        var commands: std.ArrayList(AvailableCommand) = .empty;
+        var commands: std.ArrayList(sdk.AvailableCommand) = .empty;
         try commands.append(a, .{
             .name = "reload",
             .description = "Reload active model and credentials (/reload [models|status])",
@@ -733,6 +612,12 @@ const Server = struct {
             .name = "rewind",
             .description = "List, diff, or undo persisted file edit checkpoints (/rewind [list|diff|last|#id] [--branch [--summary]])",
         });
+        var plugin_count: usize = 0;
+        var plugins = self.h.pluginCommands();
+        while (plugins.next()) |command| {
+            try commands.append(a, .{ .name = command.name[1..], .description = command.description });
+            plugin_count += 1;
+        }
         for (self.h.discovered_skills) |skill| {
             if (!skill.user_invocable) continue;
             try commands.append(a, .{
@@ -741,6 +626,7 @@ const Server = struct {
             });
         }
         for (self.h.discovered_templates) |template| {
+            if (std.mem.startsWith(u8, template.name, "plugin:")) continue;
             try commands.append(a, .{ .name = try a.dupe(u8, template.name), .description = "Prompt template" });
         }
         for (self.h.discovered_mcp_prompts) |mcp_prompt| {
@@ -749,25 +635,74 @@ const Server = struct {
                 .description = if (mcp_prompt.description.len > 0) mcp_prompt.description else "MCP prompt",
             });
         }
-        try self.update(session_id, .{
+        try self.conn.update(session_id, .{
             .sessionUpdate = "available_commands_update",
             .availableCommands = commands.items,
         });
+        self.published_plugin_commands = plugin_count;
     }
+
+    // Registrations are fixed for this process. A change in count signals
+    // quarantine or a switch into/out of Plan mode.
+    fn refreshPluginCommands(self: *Server) !void {
+        if (self.h.plugin_count == 0) return;
+        var count: usize = 0;
+        var it = self.h.pluginCommands();
+        while (it.next() != null) count += 1;
+        if (count != self.published_plugin_commands) try self.sendAvailableCommands(self.session_id.?);
+    }
+
+    // Only commands that actually report progress need an editor tool card.
+    // The command and its progress callbacks run on the same prompt thread.
+    const CommandProgress = struct {
+        server: *Server,
+        id: []const u8,
+        name: []const u8,
+        opened: bool = false,
+        completed: bool = false,
+
+        fn emit(context: ?*anyopaque, result: zpi.agent.ToolResult) !void {
+            const progress: *CommandProgress = @ptrCast(@alignCast(context.?));
+            const server = progress.server;
+            if (server.interrupt.isCanceled()) return error.Canceled;
+            if (!progress.opened) {
+                try server.conn.update(server.session_id.?, schema.ToolCall{
+                    .toolCallId = progress.id,
+                    .title = progress.name,
+                    .kind = "other",
+                    .status = .in_progress,
+                });
+                progress.opened = true;
+            }
+            try server.conn.update(server.session_id.?, schema.ToolUpdate{
+                .toolCallId = progress.id,
+                .status = .in_progress,
+                .content = &.{.{ .content = .{ .text = result.text } }},
+            });
+        }
+
+        fn close(self: CommandProgress) void {
+            if (!self.opened) return;
+            self.server.conn.update(self.server.session_id.?, schema.ToolUpdate{
+                .toolCallId = self.id,
+                .status = if (self.completed) .completed else .failed,
+            }) catch {};
+        }
+    };
 
     /// Expand a registered slash command before the prompt reaches the model.
     /// Harness expansion covers the agent-facing commands; commands that only
     /// exist in the TUI are answered inline so they are not sent as text.
     fn resolveCommand(self: *Server, scratch: std.mem.Allocator, text: []const u8) !?[]const u8 {
-        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
         if (trimmed.len == 0 or trimmed[0] != '/') return text;
         const token_end = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
         const token = trimmed[0..token_end];
         const local_reply = try self.runSessionCommand(scratch, trimmed, token, token_end);
         if (local_reply) |reply| {
-            try self.update(self.session_id orelse "", .{
-                .sessionUpdate = "agent_message_chunk",
-                .content = .{ .type = "text", .text = reply, .annotations = null },
+            try self.conn.update(self.session_id orelse "", schema.Chunk{
+                .sessionUpdate = .agent_message_chunk,
+                .content = .{ .text = reply },
             });
             return null;
         }
@@ -778,16 +713,37 @@ const Server = struct {
     /// to the model. The reply is emitted as an agent message chunk.
     fn runSessionCommand(self: *Server, scratch: std.mem.Allocator, trimmed: []const u8, token: []const u8, token_end: usize) !?[]const u8 {
         const arg = std.mem.trim(u8, trimmed[token_end..], " \t\r\n");
+        // Reserve the namespace even when no workers are loaded. Mistyped
+        // commands and their arguments must never become provider prompts.
+        if (std.mem.startsWith(u8, token, "/plugin:")) {
+            if (self.h.plan_mode) return "Plugin commands are disabled in Plan Mode.";
+            const args = std.mem.trimStart(u8, trimmed[token_end..], " \t\r\n");
+            self.command_seq += 1;
+            var progress: CommandProgress = .{
+                .server = self,
+                .id = try scratch.print("zpi-command-{d}", .{self.command_seq}),
+                .name = token,
+            };
+            defer progress.close();
+            const result = self.h.runPluginCommand(scratch, token, args, self.h.runtime.cancel, .{
+                .context = &progress,
+                .emit = CommandProgress.emit,
+            }) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.UnknownPluginCommand => return "Unknown plugin command.",
+                else => return try scratch.print("Plugin command failed: {s}", .{@errorName(err)}),
+            };
+            if (self.interrupt.isCanceled()) return error.Canceled;
+            progress.completed = true;
+            return result.text;
+        }
         if (std.mem.eql(u8, token, "/reload")) {
             const command = harness.ReloadCommand.parse(arg) orelse return harness.ReloadCommand.usage;
             if (command == .status) return try self.h.reloadStatusAlloc(scratch, false);
             const summary = self.h.reloadModels() catch |err|
                 return try scratch.print("Reload failed (active configuration unchanged): {s}", .{@errorName(err)});
-            if (self.configOptions(scratch)) |options| {
-                try self.update(self.session_id.?, .{ .sessionUpdate = "config_option_update", .configOptions = options });
-            } else |err| {
+            self.publishConfig(scratch) catch |err|
                 return try scratch.print("Reloaded {s}/{s}. Cannot refresh the model list: {s}", .{ summary.provider, summary.model, @errorName(err) });
-            }
             return try scratch.print("Reloaded model and credentials: {s}/{s}.", .{ summary.provider, summary.model });
         }
         if (std.mem.eql(u8, token, "/thinking")) {
@@ -795,14 +751,22 @@ const Server = struct {
                 self.h.statusSummary().thinking_level
             else
                 self.h.setThinking(arg) catch return error.InvalidThinkingLevel;
+            if (arg.len != 0) try self.publishConfig(scratch);
             return try scratch.print("Thinking level is {s}.", .{@tagName(level)});
         }
         if (std.mem.eql(u8, token, "/model")) {
             const summary = if (arg.len == 0)
                 self.h.statusSummary()
             else switch (self.h.switchModel(arg) catch return error.InvalidModelReference) {
-                .switched => |status| status,
-                .listed => self.h.statusSummary(),
+                .switched => |status| blk: {
+                    try self.publishConfig(scratch);
+                    break :blk status;
+                },
+                .listed => |list| blk: {
+                    var owned = list;
+                    owned.deinit();
+                    break :blk self.h.statusSummary();
+                },
             };
             return try scratch.print("Model is {s}/{s}.", .{ summary.provider, summary.model });
         }
@@ -832,12 +796,8 @@ const Server = struct {
             else
                 return try scratch.dupe(u8, "Usage: /plan [on|off|toggle|status]");
             self.h.setPlanMode(next_state);
-            if (self.session_id) |sid| {
-                self.update(sid, .{
-                    .sessionUpdate = "current_mode_update",
-                    .currentModeId = if (next_state) "plan" else "default",
-                }) catch {};
-            }
+            try self.publishMode();
+            try self.publishConfig(scratch);
             return try scratch.dupe(u8, if (next_state) "Plan Mode enabled (read-only tools only)." else "Plan Mode disabled (full tool set restored).");
         }
         if (std.mem.eql(u8, token, "/todo")) {
@@ -865,11 +825,11 @@ const Server = struct {
     }
 
     fn prompt(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
-        const session = params.get("sessionId") orelse return self.rpcError(id, -32602, "Missing sessionId");
-        if (session != .string or self.session_id == null or !std.mem.eql(u8, session.string, self.session_id.?)) return self.rpcError(id, -32602, "Unknown sessionId");
-        const blocks = params.get("prompt") orelse return self.rpcError(id, -32602, "Missing prompt");
-        if (blocks != .array) return self.rpcError(id, -32602, "prompt must be an array");
-        if (self.isBusy()) return self.rpcError(id, -32603, "Prompt already in progress");
+        const session = params.get("sessionId") orelse return self.conn.rpcError(id, -32602, "Missing sessionId");
+        if (session != .string or self.session_id == null or !std.mem.eql(u8, session.string, self.session_id.?)) return self.conn.rpcError(id, -32602, "Unknown sessionId");
+        const blocks = params.get("prompt") orelse return self.conn.rpcError(id, -32602, "Missing prompt");
+        if (blocks != .array) return self.conn.rpcError(id, -32602, "prompt must be an array");
+        if (self.isBusy()) return self.conn.rpcError(id, -32603, "Prompt already in progress");
         if (self.worker) |thread| {
             thread.join();
             self.worker = null;
@@ -877,28 +837,47 @@ const Server = struct {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(self.h.gpa);
         for (blocks.array.items) |block| {
-            if (block != .object) return self.rpcError(id, -32602, "Invalid content block");
-            const kind = block.object.get("type") orelse return self.rpcError(id, -32602, "Missing content type");
-            if (kind != .string) return self.rpcError(id, -32602, "Invalid content type");
-            if (!std.mem.eql(u8, kind.string, "text")) return self.rpcError(id, -32602, "Only text content is supported");
-            const value = block.object.get("text") orelse return self.rpcError(id, -32602, "Missing text");
-            if (value != .string) return self.rpcError(id, -32602, "text must be a string");
+            if (block != .object) return self.conn.rpcError(id, -32602, "Invalid content block");
+            const kind = block.object.get("type") orelse return self.conn.rpcError(id, -32602, "Missing content type");
+            if (kind != .string) return self.conn.rpcError(id, -32602, "Invalid content type");
             if (text.items.len > 0) try text.append(self.h.gpa, '\n');
-            try text.appendSlice(self.h.gpa, value.string);
+            if (std.mem.eql(u8, kind.string, "text")) {
+                const value = block.object.get("text") orelse return self.conn.rpcError(id, -32602, "Missing text");
+                if (value != .string) return self.conn.rpcError(id, -32602, "text must be a string");
+                try text.appendSlice(self.h.gpa, value.string);
+            } else if (std.mem.eql(u8, kind.string, "resource_link")) {
+                const name = block.object.get("name") orelse return self.conn.rpcError(id, -32602, "Missing resource name");
+                const uri = block.object.get("uri") orelse return self.conn.rpcError(id, -32602, "Missing resource URI");
+                if (name != .string or uri != .string or uri.string.len == 0)
+                    return self.conn.rpcError(id, -32602, "Invalid resource link");
+                // Represent the reference as inert data, never dereference it or
+                // expand a slash command or @git: macro from its display name.
+                const ref = try std.json.Stringify.valueAlloc(self.h.gpa, .{
+                    .type = "resource_link",
+                    .name = name.string,
+                    .uri = uri.string,
+                }, .{});
+                defer self.h.gpa.free(ref);
+                var parts = std.mem.splitSequence(u8, ref, "@git:");
+                try text.appendSlice(self.h.gpa, parts.first());
+                while (parts.next()) |part| {
+                    try text.appendSlice(self.h.gpa, "\\u0040git:");
+                    try text.appendSlice(self.h.gpa, part);
+                }
+            } else return self.conn.rpcError(id, -32602, "Unsupported prompt content");
         }
-        if (std.mem.trim(u8, text.items, " \t\r\n").len == 0) return self.rpcError(id, -32602, "Empty prompt");
-        if (id != .string and id != .number_string and id != .integer)
-            return self.rpcError(id, -32600, "session/prompt requires a string or integer id");
+        if (std.mem.trim(u8, text.items, " \t\r\n").len == 0) return self.conn.rpcError(id, -32602, "Empty prompt");
         const job = try self.h.gpa.create(PromptJob);
         errdefer self.h.gpa.destroy(job);
         const job_id: JobId = switch (id) {
             .string => |v| .{ .text = try self.h.gpa.dupe(u8, v) },
             .number_string => |v| .{ .number = try self.h.gpa.dupe(u8, v) },
-            .integer => |v| .{ .number = try self.h.gpa.print("{d}", .{v}) },
+            .null => .null,
             else => unreachable,
         };
         errdefer switch (job_id) {
             .text, .number => |value| self.h.gpa.free(value),
+            .null => {},
         };
         const session_id = try self.h.gpa.dupe(u8, self.session_id.?);
         errdefer self.h.gpa.free(session_id);
@@ -918,7 +897,7 @@ const Server = struct {
             self.busy = false;
             self.mutex.unlock(self.h.io);
             defer job.deinit(self.h.gpa);
-            self.rpcError(id, -32603, @errorName(err)) catch {};
+            self.conn.rpcError(id, -32603, @errorName(err)) catch {};
             return;
         };
     }
@@ -928,72 +907,16 @@ const Server = struct {
         if (session != .string or self.session_id == null or !std.mem.eql(u8, session.string, self.session_id.?)) return;
         self.interrupt.trigger();
         self.mutex.lockUncancelable(self.h.io);
-        self.permissions.cancelAllLocked(null);
+        self.pending.cancelAllLocked(null);
         self.condition.broadcast(self.h.io);
         self.mutex.unlock(self.h.io);
     }
 
-    fn jsonIdSlice(value: std.json.Value) ?[]const u8 {
-        return switch (value) {
-            .string => |s| s,
-            .number_string => |s| s,
-            else => null,
-        };
-    }
-
-    fn parsePermissionOption(container: std.json.ObjectMap) PermissionOption {
-        const outcome = container.get("outcome") orelse return .reject_once;
-        if (outcome != .object) return .reject_once;
-        const kind_value = outcome.object.get("outcome") orelse return .reject_once;
-        if (kind_value != .string) return .reject_once;
-        if (std.mem.eql(u8, kind_value.string, "cancelled")) {
-            return .cancelled;
-        }
-        if (std.mem.eql(u8, kind_value.string, "selected")) {
-            const option = outcome.object.get("optionId") orelse return .reject_once;
-            if (option != .string) return .reject_once;
-            if (std.mem.eql(u8, option.string, "allow_once")) return .allow_once;
-            if (std.mem.eql(u8, option.string, "allow_always")) return .allow_always;
-            if (std.mem.eql(u8, option.string, "reject_once")) return .reject_once;
-            if (std.mem.eql(u8, option.string, "reject_always")) return .reject_always;
-            return .reject_once;
-        }
-        return .reject_once;
-    }
-
-    fn handleClientResponse(self: *Server, id: std.json.Value, result: ?std.json.Value, rpc_err: ?std.json.Value) !void {
-        const id_slice = jsonIdSlice(id) orelse return;
-        const parsed: PermissionOption = if (rpc_err != null)
-            .cancelled
-        else if (result) |res|
-            if (res == .object) parsePermissionOption(res.object) else .reject_once
-        else
-            .reject_once;
-
+    fn resolvePermission(self: *Server, id: std.json.Value, selected: ?[]const u8) void {
+        if (id != .string) return;
         self.mutex.lockUncancelable(self.h.io);
         defer self.mutex.unlock(self.h.io);
-        if (self.permissions.resolveLocked(id_slice, parsed)) {
-            self.condition.broadcast(self.h.io);
-        }
-    }
-
-    /// Legacy compatibility path for clients sending a `session/request_permission`
-    /// method frame as a reply. Requires an explicit correlation ID (`params.requestId`
-    /// or top-level `id`) matching an active pending request; uncorrelatable replies
-    /// are ignored and never grant permission.
-    fn permissionResponse(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
-        const req_id = if (params.get("requestId")) |rid|
-            jsonIdSlice(rid)
-        else
-            jsonIdSlice(id);
-        const id_slice = req_id orelse return;
-        const parsed = parsePermissionOption(params);
-
-        self.mutex.lockUncancelable(self.h.io);
-        defer self.mutex.unlock(self.h.io);
-        if (self.permissions.resolveLocked(id_slice, parsed)) {
-            self.condition.broadcast(self.h.io);
-        }
+        if (self.pending.resolveLocked(id.string, selected)) self.condition.broadcast(self.h.io);
     }
 
     fn runPrompt(self: *Server, job: *PromptJob) void {
@@ -1071,81 +994,68 @@ const Server = struct {
     /// client that promptly starts the next turn can observe this response as
     /// the answer to the newer request id.
     fn finishPrompt(self: *Server, job: *PromptJob, result: anyerror!harness.SubmitResult) void {
+        self.refreshPluginCommands() catch {};
         const stats_est: u64 = if (self.h.sessionStats()) |st| @intCast(st.context_tokens_estimate) else |_| 0;
         const ctx_window: u64 = self.h.selection.context_window;
-        const cost_cfg = self.h.selection.cost;
+        const child = self.h.subagentUsageSummary();
+        const compaction = self.h.compactionUsageSummary();
 
         self.mutex.lockUncancelable(self.h.io);
         defer self.mutex.unlock(self.h.io);
         const aborted = self.interrupt.isCanceled();
         const reason: ?zpi.model.StopReason = self.stop_reason;
-        const u = self.turn_usage;
-        const used_tokens: u64 = if (stats_est > 0) stats_est else u.input_tokens +| u.cache_read_tokens +| u.cache_write_tokens;
-        const usd: ?f64 = if (cost_cfg) |cc|
-            (@as(f64, @floatFromInt(u.input_tokens)) * cc.input +
-                @as(f64, @floatFromInt(u.output_tokens)) * cc.output +
-                @as(f64, @floatFromInt(u.cache_read_tokens)) * cc.cache_read +
-                @as(f64, @floatFromInt(u.cache_write_tokens)) * cc.cache_write) / 1_000_000.0
-        else
-            null;
-
-        if (used_tokens > 0 or u.output_tokens > 0 or ctx_window > 0) {
-            if (usd) |amount| {
-                self.writeLocked(.{
-                    .jsonrpc = "2.0",
-                    .method = "session/update",
-                    .params = .{
-                        .sessionId = job.session_id,
-                        .update = .{
-                            .sessionUpdate = "usage_update",
-                            .used = used_tokens,
-                            .size = ctx_window,
-                            .cost = .{ .amount = amount, .currency = "USD" },
-                        },
-                    },
-                }) catch {};
-            } else {
-                self.writeLocked(.{
-                    .jsonrpc = "2.0",
-                    .method = "session/update",
-                    .params = .{
-                        .sessionId = job.session_id,
-                        .update = .{
-                            .sessionUpdate = "usage_update",
-                            .used = used_tokens,
-                            .size = ctx_window,
-                        },
-                    },
-                }) catch {};
-            }
+        self.turn_usage.flushActive();
+        const primary = self.turn_usage.primary;
+        const fallback = self.turn_usage.fallback;
+        const p = primary.usage;
+        const f = fallback.usage;
+        const input = p.input_tokens +| f.input_tokens;
+        const output = p.output_tokens +| f.output_tokens;
+        const cached = p.cache_read_tokens +| f.cache_read_tokens;
+        const written = p.cache_write_tokens +| f.cache_write_tokens;
+        const used = if (stats_est > 0) stats_est else input +| cached +| written;
+        if (self.session_usd) |prior| {
+            self.session_usd = if (primary.has_unpriced or fallback.has_unpriced or child.has_unpriced or compaction.has_unpriced)
+                null
+            else
+                prior + primary.estimated_usd + fallback.estimated_usd;
+        }
+        if (used > 0 or output > 0 or ctx_window > 0) {
+            self.conn.update(job.session_id, schema.UsageUpdate{
+                .used = used,
+                .size = ctx_window,
+                .cost = if (self.session_usd) |total| .{
+                    .amount = total + child.estimated_usd + compaction.estimated_usd,
+                    .currency = "USD",
+                } else null,
+            }) catch {};
         }
 
-        const prompt_usage = .{
-            .inputTokens = u.input_tokens,
-            .outputTokens = u.output_tokens,
-            .thoughtTokens = @as(u64, 0),
-            .cachedReadTokens = u.cache_read_tokens,
-            .cachedWriteTokens = u.cache_write_tokens,
+        const stop: schema.StopReason = if (result) |_| switch (reason orelse .stop) {
+            .length => .max_tokens,
+            .error_response => .refusal,
+            .aborted => .cancelled,
+            else => .end_turn,
+        } else |err| blk: {
+            if (err == error.Canceled or aborted) break :blk .cancelled;
+            const message = self.h.gpa.print("Turn failed: {s}", .{@errorName(err)}) catch null;
+            defer if (message) |text| self.h.gpa.free(text);
+            self.conn.update(job.session_id, schema.Chunk{
+                .sessionUpdate = .agent_message_chunk,
+                .content = .{ .text = message orelse "Turn failed" },
+            }) catch {};
+            break :blk .refusal;
         };
-        if (result) |_| {
-            const stop: []const u8 = if (aborted) "cancelled" else switch (reason orelse .stop) {
-                .length => "max_tokens",
-                .error_response => "refusal",
-                else => "end_turn",
-            };
-            self.writeLocked(.{ .jsonrpc = "2.0", .id = job.idValue(), .result = .{ .stopReason = stop, .usage = prompt_usage } }) catch {};
-        } else |err| {
-            const stop: []const u8 = if (err == error.Canceled or aborted) "cancelled" else "refusal";
-            if (err != error.Canceled and !aborted) {
-                const message = std.fmt.allocPrint(self.h.gpa, "Turn failed: {s}", .{@errorName(err)}) catch null;
-                defer if (message) |text| self.h.gpa.free(text);
-                self.writeLocked(.{ .jsonrpc = "2.0", .method = "session/update", .params = .{
-                    .sessionId = job.session_id,
-                    .update = .{ .sessionUpdate = "agent_message_chunk", .content = .{ .type = "text", .text = message orelse "Turn failed" } },
-                } }) catch {};
-            }
-            self.writeLocked(.{ .jsonrpc = "2.0", .id = job.idValue(), .result = .{ .stopReason = stop, .usage = prompt_usage } }) catch {};
-        }
+        self.conn.respond(job.idValue(), .{
+            .stopReason = if (aborted) schema.StopReason.cancelled else stop,
+            ._meta = .{ .@"zpiagent.com/usage" = .{
+                .inputTokens = input,
+                .outputTokens = output,
+                .thoughtTokens = @as(u64, 0),
+                .cachedReadTokens = cached,
+                .cachedWriteTokens = written,
+            } },
+        }) catch {};
         self.busy = false;
     }
 
@@ -1156,12 +1066,11 @@ const Server = struct {
 
     fn waitPermission(
         self: *Server,
-        allowed: AllowedOptions,
         cancel_token: ?zpi.model.Cancel,
         tool_call: PermissionToolCall,
-        options: anytype,
-    ) PermissionOption {
-        var pending: Permission = .{ .allowed = allowed };
+        options: []const permissions.Option,
+    ) permissions.Decision {
+        if (self.options.permissions == .deny or self.options.permission_timeout_ms == 0) return .reject_once;
         self.mutex.lockUncancelable(self.h.io);
         if (self.eof or self.interrupt.isCanceled() or (if (cancel_token) |c| c.isCanceled() else false)) {
             self.mutex.unlock(self.h.io);
@@ -1174,84 +1083,57 @@ const Server = struct {
         };
         defer self.h.gpa.free(request_id);
 
-        pending.expected_id = request_id;
-        pending.session_seq = self.session_seq;
-        self.permissions.registerLocked(&pending) catch {
+        var pending: permissions.Pending = .{
+            .options = options,
+            .expected_id = request_id,
+            .session_seq = self.session_seq,
+        };
+        self.pending.registerLocked(&pending) catch {
             self.mutex.unlock(self.h.io);
             return .reject_once;
         };
         defer {
-            self.permissions.unregisterLocked(&pending);
+            self.pending.unregisterLocked(&pending);
             self.mutex.unlock(self.h.io);
         }
 
-        const write_res = if (tool_call.raw_input_command) |cmd_preview|
-            self.writeLocked(.{
-                .jsonrpc = "2.0",
-                .id = request_id,
-                .method = "session/request_permission",
-                .params = .{
-                    .sessionId = self.session_id orelse "",
-                    .toolCall = .{
-                        .toolCallId = request_id,
-                        .title = tool_call.title,
-                        .kind = tool_call.kind,
-                        .status = tool_call.status,
-                        .rawInput = .{
-                            .command = cmd_preview,
-                            .truncated = tool_call.raw_input_truncated,
-                            .unsandboxed = true,
-                            .scope = "one_shot",
-                        },
-                    },
-                    .options = options,
-                },
-            })
-        else
-            self.writeLocked(.{
-                .jsonrpc = "2.0",
-                .id = request_id,
-                .method = "session/request_permission",
-                .params = .{
-                    .sessionId = self.session_id orelse "",
-                    .toolCall = .{
-                        .toolCallId = request_id,
-                        .title = tool_call.title,
-                        .kind = tool_call.kind,
-                        .status = tool_call.status,
-                    },
-                    .options = options,
-                },
-            });
-        write_res catch {
-            return .reject_once;
-        };
+        self.conn.request(request_id, "session/request_permission", .{
+            .sessionId = self.session_id orelse "",
+            .toolCall = .{
+                .toolCallId = request_id,
+                .title = tool_call.title,
+                .kind = tool_call.kind,
+                .status = tool_call.status,
+                .rawInput = if (tool_call.raw_input_command) |cmd| .{
+                    .command = cmd,
+                    .truncated = tool_call.raw_input_truncated,
+                    .unsandboxed = true,
+                    .scope = "one_shot",
+                } else null,
+            },
+            .options = options,
+        }) catch return .reject_once;
 
         const started_ms = std.Io.Timestamp.now(self.h.io, .awake).toMilliseconds();
-        while (pending.option == .pending and !self.eof and !self.interrupt.isCanceled() and self.session_seq == pending.session_seq) {
+        while (pending.decision == null and !self.eof and !self.interrupt.isCanceled() and self.session_seq == pending.session_seq) {
             if (cancel_token) |c| if (c.isCanceled()) break;
             const elapsed_ms = std.Io.Timestamp.now(self.h.io, .awake).toMilliseconds() - started_ms;
-            if (elapsed_ms >= self.permission_timeout_ms) break;
-            const remaining_ms = @min(@as(i64, 50), self.permission_timeout_ms - elapsed_ms);
+            if (elapsed_ms >= self.options.permission_timeout_ms) break;
+            const remaining_ms = @min(@as(i64, 50), self.options.permission_timeout_ms - elapsed_ms);
             self.condition.waitTimeout(self.h.io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(@max(@as(i64, 1), remaining_ms)), .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => {},
                 error.Canceled => break,
             };
         }
-        return pending.option;
+        return pending.decision orelse .cancelled;
     }
 
     fn approve(self: *Server, request: zpi.security.Request) !zpi.security.ApprovalOutcome {
         if (self.h.unattended) return .unavailable;
         const outcome = self.waitPermission(
-            .{ .allow_once = true, .allow_always = true, .reject_once = true, .reject_always = true },
             null,
             .{ .title = @tagName(request.capability) },
-            .{
-                .{ .optionId = "allow_once", .name = "Allow once", .kind = "allow_once" },
-                .{ .optionId = "allow_always", .name = "Allow this capability for this session", .kind = "allow_always" },
-                .{ .optionId = "reject_once", .name = "Reject", .kind = "reject_once" },
-            },
+            self.options.capabilityOptions(),
         );
         return switch (outcome) {
             .allow_once => .approved,
@@ -1285,7 +1167,6 @@ const Server = struct {
         defer a.free(title);
 
         const outcome = self.waitPermission(
-            .{ .allow_once = true, .allow_always = false, .reject_once = true, .reject_always = false },
             cancel_token,
             .{
                 .title = title,
@@ -1293,12 +1174,54 @@ const Server = struct {
                 .raw_input_command = preview,
                 .raw_input_truncated = truncated,
             },
-            .{
-                .{ .optionId = "allow_once", .name = "Allow once outside OS sandbox", .kind = "allow_once" },
-                .{ .optionId = "reject_once", .name = "Reject (keep sandboxed)", .kind = "reject_once" },
+            &.{
+                .{ .optionId = "allow_once", .name = "Allow once outside OS sandbox", .kind = .allow_once },
+                .{ .optionId = "reject_once", .name = "Reject (keep sandboxed)", .kind = .reject_once },
             },
         );
         return outcome == .allow_once;
+    }
+
+    // One checklist per session. A client that omits plan still receives
+    // full legacy snapshots. Only the ID-based operations require negotiation.
+    fn publishPlan(self: *Server, session: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const items = try self.h.todoSnapshots(a);
+        const entries = try a.alloc(schema.PlanEntry, items.len);
+        var count: usize = 0;
+        for (items) |item| {
+            if (std.mem.eql(u8, item.status, "cancelled")) continue;
+            entries[count] = .{
+                .content = item.content,
+                .status = std.meta.stringToEnum(@FieldType(schema.PlanEntry, "status"), item.status) orelse continue,
+            };
+            count += 1;
+        }
+        const plan_id = "zpi-todos";
+        const identified = self.conn.client.?.plan_updates;
+        if (count == 0) {
+            if (self.last_plan_hash == null) return;
+            if (identified) {
+                try self.conn.update(session, schema.PlanRemoved{ .planId = plan_id });
+            } else {
+                try self.conn.update(session, schema.Plan{ .entries = &.{} });
+            }
+            self.last_plan_hash = null;
+            return;
+        }
+        const visible = entries[0..count];
+        var hash = std.hash.Wyhash.init(0);
+        std.hash.autoHashStrat(&hash, visible, .DeepRecursive);
+        const digest = hash.final();
+        if (self.last_plan_hash == digest) return;
+        if (identified) {
+            try self.conn.update(session, schema.PlanUpdate{ .plan = .{ .planId = plan_id, .entries = visible } });
+        } else {
+            try self.conn.update(session, schema.Plan{ .entries = visible });
+        }
+        self.last_plan_hash = digest;
     }
 
     fn emitErased(context: ?*anyopaque, event: harness.Event) anyerror!void {
@@ -1311,16 +1234,19 @@ const Server = struct {
         switch (event) {
             .agent => |ev| switch (ev) {
                 .provider => |provider| switch (provider) {
-                    .text_delta => |text| try self.update(session, .{ .sessionUpdate = "agent_message_chunk", .content = .{ .type = "text", .text = text, .annotations = null } }),
-                    .thinking_delta => |text| try self.update(session, .{ .sessionUpdate = "agent_thought_chunk", .content = .{ .type = "text", .text = text, .annotations = null } }),
+                    .text_delta => |text| try self.conn.update(session, schema.Chunk{ .sessionUpdate = .agent_message_chunk, .content = .{ .text = text } }),
+                    .thinking_delta => |text| try self.conn.update(session, schema.Chunk{ .sessionUpdate = .agent_thought_chunk, .content = .{ .text = text } }),
+                    .start => {
+                        const primary = self.h.statusSummary();
+                        const serving = self.h.activeServingStatus();
+                        self.mutex.lockUncancelable(self.h.io);
+                        defer self.mutex.unlock(self.h.io);
+                        self.turn_usage.beginRequest(primary.provider, primary.model, serving.provider, serving.model, serving.api, serving.cost);
+                    },
                     .usage => |u| {
                         self.mutex.lockUncancelable(self.h.io);
-                        self.turn_usage.input_tokens +|= u.input_tokens;
-                        self.turn_usage.output_tokens +|= u.output_tokens;
-                        self.turn_usage.total_tokens +|= u.total_tokens;
-                        self.turn_usage.cache_read_tokens +|= u.cache_read_tokens;
-                        self.turn_usage.cache_write_tokens +|= u.cache_write_tokens;
-                        self.mutex.unlock(self.h.io);
+                        defer self.mutex.unlock(self.h.io);
+                        self.turn_usage.updateActiveUsage(u);
                     },
                     .done => |reason| {
                         self.mutex.lockUncancelable(self.h.io);
@@ -1329,15 +1255,27 @@ const Server = struct {
                     },
                     else => {},
                 },
-                .tool_start => |call| try self.update(session, .{ .sessionUpdate = "tool_call", .toolCallId = call.id, .title = call.name, .name = call.name, .kind = toolKind(call.name), .status = "pending", .rawInput = call.arguments }),
-                .tool_update => |progress| try self.update(session, .{ .sessionUpdate = "tool_call_update", .toolCallId = progress.call.id, .status = "in_progress" }),
-                .tool_end => |ended| try self.update(session, .{
-                    .sessionUpdate = "tool_call_update",
-                    .toolCallId = ended.call.id,
-                    .status = if (ended.result.is_error) "failed" else "completed",
-                    .rawOutput = ended.result.text,
-                    .content = &.{.{ .type = "content", .content = .{ .type = "text", .text = ended.result.text, .annotations = null } }},
+                .tool_start => |call| try self.conn.update(session, schema.ToolCall{
+                    .toolCallId = call.id,
+                    .title = call.name,
+                    .name = call.name,
+                    .kind = toolKind(call.name),
+                    .rawInput = call.arguments,
                 }),
+                .tool_update => |progress| try self.conn.update(session, schema.ToolUpdate{
+                    .toolCallId = progress.call.id,
+                    .status = .in_progress,
+                }),
+                .tool_end => |ended| {
+                    try self.conn.update(session, schema.ToolUpdate{
+                        .toolCallId = ended.call.id,
+                        .status = if (ended.result.is_error) .failed else .completed,
+                        .rawOutput = ended.result.text,
+                        .content = &.{.{ .content = .{ .text = ended.result.text } }},
+                    });
+                    if (!ended.result.is_error and std.mem.eql(u8, ended.call.name, "todo"))
+                        try self.publishPlan(session);
+                },
                 else => {},
             },
             else => {},
@@ -1361,137 +1299,95 @@ fn toolKind(name: []const u8) []const u8 {
     return "other";
 }
 
-fn parseFrame(allocator: std.mem.Allocator, frame: []const u8) !std.json.Parsed(std.json.Value) {
-    if (!std.unicode.utf8ValidateSlice(frame)) return error.InvalidUtf8;
-    var scanner = std.json.Scanner.initCompleteInput(allocator, frame);
-    defer scanner.deinit();
-    for (0..max_json_tokens) |_| {
-        const token = try scanner.next();
-        if (scanner.stackHeight() > 32) return error.TooDeep;
-        if (token == .end_of_document) return std.json.parseFromSlice(std.json.Value, allocator, frame, .{ .parse_numbers = false });
-    }
-    return error.TooComplex;
-}
-
-pub fn run(h: *harness.Harness, interrupt: *zpi.model.Interrupt) !void {
-    var server: Server = .{ .h = h, .interrupt = interrupt };
+/// Serve a dedicated Harness for one connection. The caller owns the idle
+/// Harness (created with interrupt.cancel()), interrupt, streams and options.
+/// On return the interrupt is triggered and all ACP workers have joined.
+/// Set external_plugin_sessions when using Workers. Destroy the Harness before releasing the interrupt.
+pub fn serve(h: *harness.Harness, interrupt: *zpi.model.Interrupt, reader: *std.Io.Reader, writer: *std.Io.Writer, options: Options) !void {
+    try options.validate();
+    if (h.plugin_count > 0 and !h.external_plugin_sessions) return error.ExpectedExternalPluginSessions;
+    var server: Server = .{
+        .h = h,
+        .interrupt = interrupt,
+        .options = options,
+        .conn = .{
+            .allocator = h.gpa,
+            .io = h.io,
+            .writer = writer,
+            .agent = .{
+                .name = options.agent_name,
+                .version = zpi.VERSION,
+                .capabilities = .{
+                    .loadSession = h.session_enabled,
+                    .mcpCapabilities = .{ .http = true, .sse = true },
+                },
+            },
+        },
+    };
+    const previous_sink = h.sink;
     h.setSink(.{ .context = &server, .emit = Server.emitErased });
-    defer h.setSink(null);
+    defer h.setSink(previous_sink);
     defer {
         server.mutex.lockUncancelable(h.io);
         server.eof = true;
         server.interrupt.trigger();
-        server.permissions.cancelAllLocked(null);
+        server.pending.cancelAllLocked(null);
         server.condition.broadcast(h.io);
         server.mutex.unlock(h.io);
         server.joinWorker();
+        h.subagent_manager.stopAll(h.gpa, h.io);
+        h.endExternalPluginSession(null);
         if (server.session_id) |session_id| h.gpa.free(session_id);
         if (server.pending_mcp_servers) |pending| h.gpa.free(pending);
     }
-    const buffer = try h.gpa.alloc(u8, max_frame_bytes + 2);
-    defer h.gpa.free(buffer);
-    var stdin = std.Io.File.stdin().readerStreaming(h.io, buffer);
-    const reader = &stdin.interface;
-    while (true) {
-        const line = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.StreamTooLong => {
-                _ = reader.discardDelimiterInclusive('\n') catch {};
-                try server.rpcError(.null, -32001, "Frame too large");
-                continue;
-            },
-            else => |e| return e,
-        };
-        const raw = std.mem.trimEnd(u8, line[0 .. line.len - 1], "\r");
-        if (raw.len == 0) continue;
-        if (raw.len > max_frame_bytes) {
-            try server.rpcError(.null, -32001, "Frame too large");
-            continue;
-        }
-        try server.dispatch(raw);
-    }
+    try server.conn.serve(reader, &server);
 }
 
-test "ACP kinds, frames and protocol version rejection are bounded" {
-    const a = std.testing.allocator;
+// The CLI installs a SIGTERM handler for Workers. A blocking stdio read
+// would otherwise strand them when the editor terminates an idle connection.
+// Poll at the read boundary, including partial and oversized input frames.
+const ShutdownReader = struct {
+    interface: std.Io.Reader,
+    io: std.Io,
+    cancel: zpi.model.Cancel,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ShutdownReader = @fieldParentPtr("interface", r);
+        const stdin = std.Io.File.stdin();
+        while (!self.cancel.isShutdown()) {
+            if (!(@import("platform").process.readable(stdin, 200) catch return error.ReadFailed)) continue;
+            const dst = limit.slice(try w.writableSliceGreedy(1));
+            const n = stdin.readStreaming(self.io, &.{dst}) catch |err| switch (err) {
+                error.EndOfStream => return error.EndOfStream,
+                else => return error.ReadFailed,
+            };
+            w.advance(n);
+            return n;
+        }
+        return error.EndOfStream;
+    }
+};
+
+pub fn run(h: *harness.Harness, interrupt: *zpi.model.Interrupt) !void {
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [4096]u8 = undefined;
+    var stdin = std.Io.File.stdin().readerStreaming(h.io, &in_buf);
+    var stdout = std.Io.File.stdout().writerStreaming(h.io, &out_buf);
+    if (@import("builtin").os.tag != .windows and h.plugin_count != 0) {
+        var reader: ShutdownReader = .{
+            .interface = .{ .vtable = &.{ .stream = ShutdownReader.stream }, .buffer = &in_buf, .seek = 0, .end = 0 },
+            .io = h.io,
+            .cancel = h.runtime.cancel orelse interrupt.cancel(),
+        };
+        return serve(h, interrupt, &reader.interface, &stdout.interface, .{});
+    }
+    try serve(h, interrupt, &stdin.interface, &stdout.interface, .{});
+}
+
+test "ACP tool kinds" {
     try std.testing.expectEqualStrings("edit", toolKind("edit"));
     try std.testing.expectEqualStrings("execute", toolKind("bash"));
     try std.testing.expectEqualStrings("other", toolKind("subagent"));
-    const parsed = try parseFrame(a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("1", parsed.value.object.get("id").?.number_string);
-    try std.testing.expectError(error.InvalidUtf8, parseFrame(a, "\"\xff\""));
-}
-
-test "ACP PermissionRegistry resolves concurrent out-of-order requests, enforces allowed options, and isolates sessions" {
-    const io = std.testing.io;
-    var reg: PermissionRegistry = .{};
-    var mutex: std.Io.Mutex = .init;
-    var cond: std.Io.Condition = .init;
-
-    const WaiterCtx = struct {
-        io: std.Io,
-        reg: *PermissionRegistry,
-        mutex: *std.Io.Mutex,
-        cond: *std.Io.Condition,
-        entry: *Permission,
-        registered: *std.atomic.Value(u32),
-        outcome: PermissionOption = .pending,
-        fn run(ctx: *@This()) void {
-            ctx.mutex.lockUncancelable(ctx.io);
-            defer ctx.mutex.unlock(ctx.io);
-            ctx.reg.registerLocked(ctx.entry) catch unreachable;
-            defer ctx.reg.unregisterLocked(ctx.entry);
-            _ = ctx.registered.fetchAdd(1, .release);
-            ctx.cond.broadcast(ctx.io);
-            while (ctx.entry.option == .pending) {
-                ctx.cond.waitTimeout(ctx.io, ctx.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
-            }
-            ctx.outcome = ctx.entry.option;
-        }
-    };
-
-    var e1: Permission = .{ .expected_id = "perm-1", .session_seq = 1, .allowed = .{ .allow_once = true, .allow_always = true, .reject_once = true } };
-    var e2: Permission = .{ .expected_id = "perm-2", .session_seq = 1, .allowed = .{ .allow_once = true, .allow_always = false, .reject_once = true } };
-    var registered = std.atomic.Value(u32).init(0);
-    var w1: WaiterCtx = .{ .io = io, .reg = &reg, .mutex = &mutex, .cond = &cond, .entry = &e1, .registered = &registered };
-    var w2: WaiterCtx = .{ .io = io, .reg = &reg, .mutex = &mutex, .cond = &cond, .entry = &e2, .registered = &registered };
-
-    const t1 = try std.Thread.spawn(.{}, WaiterCtx.run, .{&w1});
-    const t2 = try std.Thread.spawn(.{}, WaiterCtx.run, .{&w2});
-
-    mutex.lockUncancelable(io);
-    while (registered.load(.acquire) < 2) {
-        cond.waitTimeout(io, &mutex, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch {};
-    }
-    // Unknown ID does nothing.
-    try std.testing.expect(!reg.resolveLocked("perm-999", .allow_once));
-    // Resolve out-of-order: perm-2 with disallowed allow_always -> fails closed to reject_once.
-    try std.testing.expect(reg.resolveLocked("perm-2", .allow_always));
-    // Duplicate reply to perm-2 is ignored.
-    try std.testing.expect(!reg.resolveLocked("perm-2", .allow_once));
-    // Resolve perm-1 with allow_always (allowed).
-    try std.testing.expect(reg.resolveLocked("perm-1", .allow_always));
-    cond.broadcast(io);
-    mutex.unlock(io);
-
-    t1.join();
-    t2.join();
-    try std.testing.expectEqual(PermissionOption.allow_always, w1.outcome);
-    try std.testing.expectEqual(PermissionOption.reject_once, w2.outcome);
-
-    // Session-scoped cancellation leaves newer sessions intact.
-    var s1: Permission = .{ .expected_id = "perm-s1", .session_seq = 1 };
-    var s2: Permission = .{ .expected_id = "perm-s2", .session_seq = 2 };
-    try reg.registerLocked(&s1);
-    try reg.registerLocked(&s2);
-    reg.cancelAllLocked(1);
-    try std.testing.expectEqual(PermissionOption.cancelled, s1.option);
-    try std.testing.expectEqual(PermissionOption.pending, s2.option);
-    reg.cancelAllLocked(null);
-    try std.testing.expectEqual(PermissionOption.cancelled, s2.option);
-    reg.unregisterLocked(&s1);
-    reg.unregisterLocked(&s2);
 }
 
 test "ACP utf8Prefix never splits multibyte UTF-8 characters" {
@@ -1506,4 +1402,55 @@ test "ACP utf8Prefix never splits multibyte UTF-8 characters" {
     try std.testing.expectEqualStrings("a中文", utf8Prefix(s, 7));
     try std.testing.expectEqualStrings(s, utf8Prefix(s, 8));
     try std.testing.expect(std.unicode.utf8ValidateSlice(utf8Prefix(s, 5)));
+}
+
+test "embedded ACP identity and permission limits" {
+    try std.testing.expectError(error.InvalidAgentName, (Options{ .agent_name = "" }).validate());
+    const options: Options = .{ .permissions = .once_only };
+    try std.testing.expectEqual(2, options.capabilityOptions().len);
+    for (options.capabilityOptions()) |option| try std.testing.expect(option.kind == .allow_once or option.kind == .reject_once);
+    try std.testing.expectEqual(0, (Options{ .permissions = .deny }).capabilityOptions().len);
+}
+
+test "embedded ACP server reserves plugin commands without a worker" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    var interrupt = try zpi.model.Interrupt.init();
+    defer interrupt.deinit(io);
+    const cwd = try std.process.currentPathAlloc(io, a);
+    defer a.free(cwd);
+    const h = try harness.Harness.create(a, io, &env, .{
+        .host_cwd = cwd,
+        .no_session = true,
+        .no_skills = true,
+        .no_tools = true,
+        .no_prompt_templates = true,
+        .cancel_token = interrupt.cancel(),
+    }, null);
+    defer h.deinit();
+    var input = std.Io.Writer.Allocating.init(a);
+    defer input.deinit();
+    var peer: sdk.Connection = .{ .allocator = a, .io = io, .writer = &input.writer, .agent = .{ .name = "fixture", .version = "1" } };
+    try peer.request("init", "initialize", .{ .protocolVersion = 1, .clientCapabilities = .{ .plan = struct {}{} } });
+    try peer.request("new", "session/new", .{ .cwd = cwd, .mcpServers = [_]std.json.Value{} });
+    try peer.request("local", "session/prompt", .{
+        .sessionId = "zpi-1",
+        .prompt = &.{.{ .type = "text", .text = "/plugin:missing:info demo" }},
+    });
+    var reader = std.Io.Reader.fixed(input.written());
+    var output = std.Io.Writer.Allocating.init(a);
+    defer output.deinit();
+    try serve(h, &interrupt, &reader, &output.writer, .{
+        .agent_name = "test-host",
+    });
+    try std.testing.expect(h.sink == null);
+    try std.testing.expect(interrupt.isCanceled());
+    for ([_][]const u8{ "test-host", "Unknown plugin command.", "\"id\":\"local\"" }) |part| {
+        if (std.mem.indexOf(u8, output.written(), part) == null) {
+            std.debug.print("Missing {s} in ACP transcript\n", .{part});
+            return error.MissingAcpOutput;
+        }
+    }
 }

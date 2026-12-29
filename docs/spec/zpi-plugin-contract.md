@@ -9,14 +9,14 @@ Explicitly selected local JS/TS plugins expose model tools, interactive commands
 | Surface | v1.0 Committed | Deferred / External |
 | --- | --- | --- |
 | Distribution | Local manifest ([schema](zpi-plugin-manifest.schema.json)), `zpi plugin init\|add\|install\|list\|remove` CLI, user `settings.json` `"plugins"` array, `@zpi/plugin-sdk` types/helpers, runnable `.mjs`/`.mts` examples (`examples/zpi-plugin`, `examples/zpi-memory-plugin`); Node **20.0.0+** for `.mjs` and Node **22.18+ / 24+** for `.mts` | Package registry, automatic project discovery |
-| Contributions | Typed tools with bounded JSON Schema; TUI `/plugin:<id>:<cmd>` slash commands; lifecycle hooks (`session_open`, `session_close`, `turn_end`, `tool_result` with optional bounded `{ appendNote }`, `context_snippet` with optional bounded `{ text }`, and `render_block` for optional rich TUI rendering of `mermaid`, `latex`, and `code` blocks returning bounded SGR-sanitized `{ text }`) | Arbitrary prompt mutations, authorization hooks, provider/MCP registration, custom UI, dynamic registration |
-| Modes | Tools in native TUI (regular/fullscreen), `-p`, `--mode json`, and `--mode rpc`; commands in TUI (rejected in `--mode acp` and `--unattended`) | ACP/unattended plugin execution, background jobs, nested tool/model calls, hot reload |
+| Contributions | Typed tools with bounded JSON Schema; TUI and ACP `/plugin:<id>:<cmd>` slash commands; lifecycle hooks (`session_open`, `session_close`, `turn_end`, `tool_result` with optional bounded `{ appendNote }`, `context_snippet` with optional bounded `{ text }`, and `render_block` for optional rich TUI rendering of `mermaid`, `latex`, and `code` blocks returning bounded SGR-sanitized `{ text }`) | Arbitrary prompt mutations, authorization hooks, provider/MCP registration, custom UI, dynamic registration |
+| Modes | Tools in native TUI (regular/fullscreen), `-p`, `--mode json`, `--mode rpc`, and `--mode acp`. Commands in TUI and ACP | Unattended plugin execution, background jobs, nested tool/model calls, hot reload |
 | ABI | Experimental C/Zig tool ABI (`include/zpi_plugin.h`, `include/zpi_plugin_runtime.h`) with standalone C & Zig examples (`examples/zpi-native-plugin`) | Frozen native ABI v1, Rust compatibility claim, parity of JS and native surfaces, shared memory |
 
 ## Architecture and ownership
 
 ```text
-CLI / TUI ──→ Zig plugin manager ──→ versioned JSONL ──→ one Node worker per plugin
+CLI / TUI / ACP → Zig plugin manager → versioned JSONL → executable or Node worker
 Agent ──────→ normal tool registry ──→ plugin tool adapter ──┘
 Agent ──────→ existing native tool adapter ──→ experimental C ABI (unchanged)
 ```
@@ -25,7 +25,7 @@ The manager belongs to the CLI invocation, not the current session store. It own
 
 ## Selection, manifest, and catalog
 
-`zpi --plugin PATH` (repeatable) or the `"plugins"` array in user `~/.zpi/agent/settings.json` (managed via `zpi plugin add|remove|list|init`; bypassed per invocation with `--no-plugins`) selects local `zpi-plugin.json` manifests or directories containing them. Validated plugin catalogs (tools, commands, subscribed hooks) are cached in user-private `~/.zpi/agent/plugin-cache.json` keyed by manifest/entry `(mtime, size)`, allowing unchanged plugins without a `session_open` hook to publish their catalog immediately and spawn their Node worker lazily on first tool, command, or hook demand. Plugin commands are invoked through TUI completion as `/plugin:<id>:<command>`. CLI paths resolve from launch CWD, not `--cwd`. No plugin starts when none are configured; the core works without Node or the pi SDK. Project-local plugins are never auto-loaded, even with `--trust-project`. Mixing `--plugin` with `-e` or `--native-plugin` in the same invocation is rejected. `--no-tools` and `--tools` affect model exposure and dispatch, not whether an explicitly selected plugin loads or exposes its TUI commands.
+`zpi --plugin PATH` (repeatable) or the `"plugins"` array in user `~/.zpi/agent/settings.json` (managed via `zpi plugin add|remove|list|init`; bypassed per invocation with `--no-plugins`) selects local `zpi-plugin.json` manifests or directories containing them. Validated plugin catalogs (tools, commands, subscribed hooks) are cached in user-private `~/.zpi/agent/plugin-cache.json` keyed by manifest/entry `(mtime, size)`, allowing unchanged plugins without a `session_open` hook to publish their catalog immediately and spawn their Node worker lazily on first tool, command, or hook demand. TUI completion and ACP command updates expose `/plugin:<id>:<command>`. CLI paths resolve from launch CWD, not `--cwd`. No plugin starts when none are configured; the core works without Node or the pi SDK. Project-local plugins are never auto-loaded, even with `--trust-project`. Mixing `--plugin` with `-e` or `--native-plugin` in the same invocation is rejected. `--no-tools` and `--tools` affect model exposure and dispatch, not whether an explicitly selected plugin loads or exposes its local commands.
 
 ```json
 {
@@ -40,6 +40,14 @@ The manager belongs to the CLI invocation, not the current session store. It own
 Require all five fields, with integer values of `1` for `manifestVersion` and `apiMajor`. Reject unknown or duplicate keys. The manifest is a regular UTF-8 JSON file, at most 32 KiB. IDs and local tool/command names match `[a-z][a-z0-9-]{0,23}`. `version` is a strict three-component SemVer string (optional prerelease/build suffix, max 64 UTF-8 bytes), used only for diagnostics, not negotiation. Reject percent-encoded path separators and control characters in the entry. The entry is a relative `.mjs` or `.mts` path, at most 1 KiB, resolving to a regular file under the canonical manifest directory. Reject absolute paths, `..` segments, symlink escapes, malformed paths, and duplicate plugin IDs after resolving manifests. This checks the selected entry, not transitive Node imports or sandbox containment. Validate all manifests, mode combinations and required host/runtime availability before any plugin code runs. Activate in CLI order. Allow at most eight manifests per invocation and up to 32 tools and 32 commands per manifest.
 
 Public names are `zpi_<id>__<tool>` and `/plugin:<id>:<command>`. Reject collisions, including with another tool source; never replace a built-in or silently rename a contribution. Registrations become visible as a single registry update only after all explicitly selected plugins are ready and the complete contributed catalog is valid. If any setup, schema, or catalog validation fails, dispose responsive workers in reverse start order, terminate and reap the rest, publish no contributions, and fail startup before the first provider turn. Registration rollback does **not** undo effects executed by plugin module imports or setup code.
+
+### ACP selection and sessions
+
+`zpi --mode acp` ignores the settings list. Each `--plugin PATH` explicitly selects a trusted Worker. Both Node and native executable Workers use the same names and permissions. For an executable, set `"runtime":"executable"` and supply a relative executable `entry` or a platform map in `entries`. See the [ACP SDK](../../packages/zpi-acp-sdk/README.md) and [manifest schema](zpi-plugin-manifest.schema.json).
+
+An editor can invoke these commands by sending text. Connect only trusted clients. The adapter reserves `/plugin:` locally even if no plugin is loaded. Disabled or unknown commands never become model prompts. The adapter advertises active commands without the initial slash, hides them in Plan mode, and refreshes the list when a Worker fails. The first progress notification opens an editor tool card. Subsequent progress updates the same card. Cancellation closes it as failed and ends the turn as `cancelled`. A successful command returns its final result as plain text. Plugin tool calls use the normal model tool path.
+
+The first ACP session opens on a successful `session/new` or `session/load`, with reason `new` or `resume`. Each replacement opens a new opaque scope. `/reload` preserves it. EOF closes the session before process disposal. Only command handlers can receive optional `ctx.acp` client flags, as defined in the [Worker protocol](zpi-plugin-protocol.md).
 
 ## Author API major 1
 
@@ -85,7 +93,7 @@ Start workers in CLI order. Allow only one solicited plugin callback in flight a
 
 | Boundary | Rules |
 | --- | --- |
-| First session | `session_open {reason:"startup"}` is attempted once before any tool/command can run, including for no-session mode. |
+| First session outside ACP | `session_open {reason:"startup"}` is attempted once before any tool/command can run, including for no-session mode. |
 | `/new`, `/resume` | Stop dispatch through the old session scope. After the core commits the replacement, attempt all old `session_close` callbacks with the old session snapshot, then all new `session_open` callbacks with the new snapshot. Both receive `"new"` or `"resume"`, as appropriate. On failure, keep the old scope and emit neither event. A core no-op such as `/new` on an already empty deferred session also keeps its scope and emits neither event. Session hooks run in load order on open and reverse order on close. Observer results have no effect on the transition, and old-scope operations cannot update the new session. |
 | Normal exit / SIGTERM | Stop admitting calls, request cancellation of any active operation, drain within the deadline, attempt `session_close {reason:"exit"}` for opened instances, then `onDispose` in reverse activation order, and reap children. TUI `/exit`, `/quit` and input EOF enter this cleanup path. In print and JSON modes, EOF while reading the initial prompt is not a shutdown request. Ctrl+C that cancels only a turn does not close the session. No cleanup guarantee on forced termination of Zpi itself. |
 | Setup failure | If the worker responds to the failed setup, send `dispose` so it can run any previously registered disposal callback once. If it cannot drain, terminate and reap it instead. No session hook is emitted before registry publication. |

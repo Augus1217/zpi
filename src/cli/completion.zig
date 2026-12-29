@@ -120,7 +120,7 @@ const zsh_script =
     \\      '-c[Continue newest session]' \
     \\      '--continue[Continue newest session]' \
     \\      '--no-session[Keep conversation in memory]' \
-    \\      '--plugin[Load local JS/TS plugin]:path:_files' \
+    \\      '--plugin[Load a local Worker plugin]:path:_files' \
     \\      '--native-plugin[Load native plugin]:path:_files' \
     \\      '--security[Security mode]:mode:(compatibility secure)' \
     \\      '--sandbox[Sandbox mode]:mode:(off read-only workspace-write)' \

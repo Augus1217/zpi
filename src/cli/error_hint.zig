@@ -64,7 +64,7 @@ const rules = [_]Rule{
     .{ .name = "PluginNodeMissing", .text = "install Node.js 20+ (22.18+/24+ for .mts plugins), or remove --plugin", .exit_code = 2 },
     .{ .name = "PluginHostMissing", .text = "reinstall Zpi with the packaged share/zpi/zpi-plugin-host.mjs runtime file", .exit_code = 2 },
     .{ .name = "PluginRequiresConfinement", .text = "plugins in secure mode require an active OS sandbox and strict child environment isolation", .exit_code = 2 },
-    .{ .name = "PluginUnsupportedMode", .text = "first-party --plugin workers are supported in native TUI, print, JSON, and RPC modes", .exit_code = 2 },
+    .{ .name = "PluginUnsupportedMode", .text = "--plugin requires a Worker plugin in ACP and is unavailable with --unattended", .exit_code = 2 },
     .{ .name = "PluginModeConflict", .text = "do not combine --plugin with pi extensions or --native-plugin in one invocation", .exit_code = 2 },
     .{ .name = "DuplicatePluginId", .text = "each explicitly selected plugin must have a unique manifest ID", .exit_code = 2 },
     .{ .name = "UnsupportedPluginVersion", .text = "the selected plugin requires an unsupported Zpi plugin API version", .exit_code = 2 },

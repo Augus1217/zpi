@@ -29,6 +29,7 @@ def build_unit_suites() -> list[tuple[str, list[str]]]:
 def build_integration_suites(zpi: Path, pi_sdk: str) -> list[tuple[str, list[str]]]:
     py = sys.executable
     zpi_str = str(zpi)
+    example = ROOT / "zig-out/plugins/acp-example"
     # Schedule heavier suites first (LPT) to minimize parallel tail latency.
     suites: list[tuple[str, list[str]]] = [
         ("integration/test-cli.py", [py, "tests/integration/test-cli.py"]),
@@ -45,6 +46,8 @@ def build_integration_suites(zpi: Path, pi_sdk: str) -> list[tuple[str, list[str
         ("integration/test-connectivity-extensibility.py", [py, "tests/integration/test-connectivity-extensibility.py"]),
         ("integration/test-context-budget.py", [py, "tests/integration/test-context-budget.py"]),
         ("integration/test-acp.py", [py, "tests/integration/test-acp.py", zpi_str]),
+        ("integration/test-acp-plugins.py", [py, "tests/integration/test-acp-plugins.py", zpi_str]
+         + ([str(example)] if (example / "zpi-plugin.json").exists() else [])),
         ("integration/test-acp-controls.py", [py, "tests/integration/test-acp-controls.py", zpi_str]),
         ("integration/test-rpc-client.mjs", ["node", "tests/integration/test-rpc-client.mjs", zpi_str]),
         ("integration/test-zpi-plugin-host.py", [py, "tests/integration/test-zpi-plugin-host.py"]),

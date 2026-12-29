@@ -17,6 +17,7 @@ function supportsNativeTypeScript() {
 const MAX_STRING = 256 * 1024;
 const NAME = /^[a-z][a-z0-9-]{0,23}$/;
 const CAPABILITIES = ['tools', 'commands', 'session_hooks', 'cancel', 'progress'];
+let acpContext = false;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const exit = process.exit.bind(process);
 const abort = AbortController.prototype.abort;
@@ -202,9 +203,10 @@ function sameSession(value) {
   const current = sessionView(value);
   requireValue(session && session.id === current.id && session.cwd === current.cwd);
 }
-function ctx(call, withProgress) {
+function ctx(call, withProgress, acp) {
   const signal = call.controller.signal;
   const context = { signal, session };
+  if (acp) context.acp = Object.freeze(acp);
   if (withProgress) context.progress = value => {
     requireValue(active === call && !call.settled && !call.canceled);
     text(value, 8 * 1024);
@@ -274,7 +276,12 @@ function validateRequest(op, p) {
       sameSession(p.session);
       return;
     case 'command_execute':
-      shape(p, ['name', 'arguments', 'session']);
+      shape(p, ['name', 'arguments', 'session'], acpContext ? ['acp'] : []);
+      if (Object.hasOwn(p, 'acp')) {
+        const flags = ['readTextFile', 'writeTextFile', 'terminal', 'planUpdates'];
+        shape(p.acp, flags);
+        requireValue(flags.every(key => typeof p.acp[key] === 'boolean'));
+      }
       requireValue(commands.has(p.name));
       text(p.arguments, 8192);
       sameSession(p.session);
@@ -370,7 +377,7 @@ async function invoke(call, op, p) {
     default: {
       const tool = op === 'tool_execute';
       const { run } = (tool ? tools : commands).get(p.name);
-      const returned = await run(p.arguments, ctx(call, true));
+      const returned = await run(p.arguments, ctx(call, true, p.acp));
       try {
         const result = snapshot(returned);
         shape(result, ['text'], tool ? ['details'] : []);
@@ -401,8 +408,9 @@ function accept(frame) {
   requireValue(isRecord(frame));
   if (!ready) {
     shape(frame, ['type', 'protocolMajor', 'protocolMinor', 'pluginId', 'capabilities']);
+    acpContext = Array.isArray(frame.capabilities) && frame.capabilities.includes('acp_context');
     requireValue(frame.type === 'hello_ok' && frame.pluginId === pluginId && frame.protocolMajor === 1 && frame.protocolMinor === 0 &&
-      Array.isArray(frame.capabilities) && frame.capabilities.length === CAPABILITIES.length &&
+      Array.isArray(frame.capabilities) && frame.capabilities.length === CAPABILITIES.length + Number(acpContext) &&
       CAPABILITIES.every(cap => frame.capabilities.includes(cap)));
     ready = true;
     return;
@@ -429,7 +437,7 @@ function accept(frame) {
 
 const pending = Buffer.allocUnsafe(MAX_FRAME);
 let length = 0;
-send({ type: 'hello', protocolMajor: 1, protocolMinor: 0, pluginApiMajor: 1, pluginId, capabilities: CAPABILITIES, requires: ['cancel'] });
+send({ type: 'hello', protocolMajor: 1, protocolMinor: 0, pluginApiMajor: 1, pluginId, capabilities: [...CAPABILITIES, 'acp_context'], requires: ['cancel'] });
 process.stdin.on('data', chunk => {
   try {
     let offset = 0;

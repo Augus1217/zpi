@@ -2,14 +2,14 @@
 """Exercise ACP v1 settings, local slash commands and model reload during background work."""
 import json
 import os
-import select
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from acp_client import call, read_until, send, spawn
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -39,67 +39,14 @@ class Provider(BaseHTTPRequestHandler):
             else:
                 self.server.child_followup.set()
         reason = "tool_calls" if "tool_calls" in delta else "stop"
-        chunk = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+        chunk = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+                 "usage": {"prompt_tokens": 42, "completion_tokens": 11, "total_tokens": 53}}
         body = b"data: " + json.dumps(chunk).encode() + b"\n\ndata: [DONE]\n\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
-
-
-def spawn(command, env, cwd):
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, env=env, cwd=cwd, bufsize=0)
-    os.set_blocking(process.stdout.fileno(), False)
-    return process
-
-
-def send(process, payload):
-    process.stdin.write((json.dumps(payload) + "\n").encode())
-    process.stdin.flush()
-
-
-def read_until(process, timeout=20.0):
-    deadline = time.monotonic() + timeout
-    buffer = getattr(process, "_buffer", None)
-    if buffer is None:
-        buffer = bytearray()
-        process._buffer = buffer
-    while True:
-        newline = buffer.find(b"\n")
-        if newline >= 0:
-            line = bytes(buffer[:newline])
-            del buffer[:newline + 1]
-            return json.loads(line)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise AssertionError(f"timed out; process={process.poll()} stderr={process.stderr.read()}")
-        if not select.select([process.stdout], [], [], remaining)[0]:
-            continue
-        try:
-            chunk = os.read(process.stdout.fileno(), 65536)
-        except BlockingIOError:
-            continue
-        if not chunk:
-            raise AssertionError(f"ACP process exited: {process.poll()} stderr={process.stderr.read()}")
-        buffer.extend(chunk)
-
-
-def call(process, rid, method, params):
-    send(process, {"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-    while True:
-        message = read_until(process)
-        if message.get("id") == rid and ("result" in message or "error" in message):
-            return message
-        if message.get("method") == "session/update":
-            update = message.get("params", {}).get("update", {})
-            if update.get("sessionUpdate") == "agent_message_chunk":
-                process.last_text = update["content"]["text"]
-            if update.get("sessionUpdate") == "config_option_update":
-                process.updated_config = update["configOptions"]
-            if update.get("sessionUpdate") == "available_commands_update":
-                process.commands = update.get("availableCommands")
 
 
 def main():
@@ -119,7 +66,8 @@ def main():
             "api": "openai-completions",
             "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
             "apiKey": "fixture",
-            "models": [{"id": "ctl-model", "maxTokens": 512}],
+            "models": [{"id": "ctl-model", "maxTokens": 512,
+                        "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}}],
         }}}))
         skills = root / ".zpi" / "agent" / "skills" / "demo"
         skills.mkdir(parents=True)
@@ -132,8 +80,14 @@ def main():
         process = spawn([str(binary), "--mode", "acp", "--no-proxy", "--models-file", str(models),
                          "--provider", "acpctl", "--model", "ctl-model", "--cwd", str(root)], env, root)
         try:
-            init = call(process, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            send(process, {"jsonrpc": "2.0", "method": "initialize", "params": {"protocolVersion": 1}})
+            init = call(process, 1, "initialize", {"protocolVersion": 2, "clientCapabilities": {}})
             assert init["result"]["protocolVersion"] == 1, init
+            send(process, {"jsonrpc": "2.0", "method": "session/new", "params": {"cwd": str(root)}})
+            send(process, {"jsonrpc": "2.0", "method": "_test/unknown", "params": {}})
+            send(process, {"jsonrpc": "2.0", "id": None, "method": "_test/unknown", "params": {}})
+            unknown = read_until(process)
+            assert unknown["id"] is None and unknown["error"]["code"] == -32601, unknown
             created = call(process, 2, "session/new", {"cwd": str(root), "mcpServers": []})
             assert "result" in created, created
             session_id = created["result"]["sessionId"]
@@ -196,7 +150,43 @@ def main():
                 assert expected in process.last_text, process.last_text
                 assert len(server.requests) == before, server.requests
 
+            def check_config(key, value):
+                updates = [u["configOptions"] for u in process.updates if u["sessionUpdate"] == "config_option_update"]
+                assert len(updates) == 1 and len(updates[0]) == 3, updates
+                assert {o["id"]: o["currentValue"] for o in updates[0]}[key] == value, updates
+
+            def check_cost(value):
+                usage = [u for u in process.updates if u["sessionUpdate"] == "usage_update"]
+                assert len(usage) == 1 and abs(usage[0]["cost"]["amount"] - value) < 1e-12, usage
+
+            local_command(None, "/plan on", "enabled")
+            check_config("mode", "plan")
+            local_command(21, "/plan off", "disabled")
+            check_config("mode", "default")
+            local_command(22, "/thinking low", "low")
+            check_config("thought_level", "low")
+            local_command(23, "/thinking high", "high")
+            check_config("thought_level", "high")
+
+            def link_prompt(rid, blocks):
+                return call(process, rid, "session/prompt", {"sessionId": session_id, "prompt": blocks})
+
+            link = {"type": "resource_link", "uri": (root / "note.txt").as_uri(),
+                    "name": "/reload status @git:diff sample"}
+            assert link_prompt(24, [dict(link, uri=1)])["error"]["code"] == -32602
+            assert link_prompt(25, [link])["result"]["stopReason"] == "end_turn"
+            assert json.loads(server.routes[-1][0]) == link
+            check_cost(0.000064)
+            assert link_prompt(26, [{"type": "text", "text": "before"}, link,
+                                    {"type": "text", "text": "after"}])["result"]["stopReason"] == "end_turn"
+            start, data, end = server.routes[-1][0].splitlines()
+            assert (start, json.loads(data), end) == ("before", link, "after")
+            check_cost(0.000128)
+            local_command(27, "/reload status", "Models source")
+            check_cost(0.000128)
+
             updated = json.loads(models.read_text())
+            updated["providers"]["acpctl"]["models"][0]["cost"]["input"] = 2
             updated["providers"]["acpctl"]["models"].append({"id": "second"})
             models.write_text(json.dumps(updated))
             local_command(10, "/reload status", "Models source: --models-file")
@@ -204,6 +194,13 @@ def main():
             after = {option["id"]: option for option in process.updated_config}
             assert after["thought_level"]["currentValue"] == "high", after
             assert "acpctl/second" in {v["value"] for v in after["model"]["options"]}, after
+            check_cost(0.000128)
+            prompt(28, "new price")
+            check_cost(0.000234)
+            local_command(29, "/model acpctl/second", "acpctl/second")
+            check_config("model", "acpctl/second")
+            local_command(30, "/model acpctl/ctl-model", "acpctl/ctl-model")
+            check_config("model", "acpctl/ctl-model")
             models.write_text("{")
             local_command(12, "/reload", "Reload failed (active configuration unchanged)")
             local_command(13, "/reload plugins", "Usage: /reload")
@@ -241,7 +238,24 @@ def main():
             prompt(16, "next")
             assert ("hold", "tool", "/v1/chat/completions", "Bearer fixture") in server.routes, server.routes
             assert ("next", "user", "/v2/chat/completions", "Bearer rotated") in server.routes, server.routes
-            print("Zpi ACP controls passed: thinking, slash commands, reload and background model lifetime")
+            # Resumed sessions cannot reconstruct historic prices. Never present
+            # the partial total as the complete cost, even after a priced turn.
+            saved = session_id
+            session_id = call(process, 31, "session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            prompt(32, "fresh session")
+            check_cost(0.000106)
+            local_command(33, "/model acpctl/second", "acpctl/second")
+            prompt(34, "no known price")
+            update, = [u for u in process.updates if u["sessionUpdate"] == "usage_update"]
+            assert "cost" not in update, update
+            assert "result" in call(process, 35, "session/load", {
+                "cwd": str(root), "sessionId": saved, "mcpServers": [],
+            })
+            session_id = saved
+            prompt(36, "resumed")
+            update, = [u for u in process.updates if u["sessionUpdate"] == "usage_update"]
+            assert "cost" not in update, update
+            print("Zpi ACP controls passed: negotiation, resources, config, session costs and reload")
         finally:
             server.release_child.set()
             process.stdin.close()

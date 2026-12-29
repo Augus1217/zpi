@@ -103,6 +103,8 @@ pub const Options = struct {
     mcp_servers: []const McpServer = &.{},
     native_plugins: []const []const u8 = &.{},
     plugin_paths: []const []const u8 = &.{},
+    /// A protocol adapter will explicitly open the scope after its session commits.
+    external_plugin_sessions: bool = false,
     extensions: []const []const u8 = &.{},
     pi_sdk: ?[]const u8 = null,
     extension_host: ?[]const u8 = null,
@@ -504,6 +506,8 @@ pub const Harness = struct {
     extension_host: ?zpi.extensions.Host,
     plugin_workers: []plugins.Worker = &.{},
     plugin_count: usize = 0,
+    external_plugin_sessions: bool = false,
+    plugin_acp_context: ?plugins.AcpContext = null,
     plugin_epoch: u64 = 0,
     plugin_scope: plugins.Session = .{ .id = "", .cwd = "" },
     plugin_scope_id: [32]u8 = undefined,
@@ -586,6 +590,7 @@ pub const Harness = struct {
             .home = null,
             .session_dir_override = null,
             .session_enabled = !options.no_session,
+            .external_plugin_sessions = options.external_plugin_sessions,
             .cwd = "",
             .settings = .{},
             .model_storage = try ModelStorage.create(gpa),
@@ -637,6 +642,7 @@ pub const Harness = struct {
         const all_manifests = try plugin_manifest.loadAllWithHome(a, io, options.host_cwd, @import("platform").env.homeDir(environ), options.plugin_paths);
         var worker_manifests: std.ArrayList(plugin_manifest.Manifest) = .empty;
         for (all_manifests) |m| {
+            if (options.external_plugin_sessions and m.kind != .worker) return error.PluginUnsupportedMode;
             if (m.kind == .worker) try worker_manifests.append(a, m);
         }
         const manifests = worker_manifests.items;
@@ -998,7 +1004,7 @@ pub const Harness = struct {
         try self.attachSkills(&self.runtime);
 
         if (options.cancel_token) |token| if (token.isShutdown()) return error.Canceled;
-        self.openPluginScope("startup");
+        if (!self.external_plugin_sessions) self.openPluginScope("startup");
         arena_active = false;
         return self;
     }
@@ -1734,6 +1740,41 @@ pub const Harness = struct {
         self.openPluginScope(reason);
     }
 
+    pub fn endExternalPluginSession(self: *Harness, reason: ?PluginSessionStart) void {
+        if (!self.external_plugin_sessions) return;
+        self.closePluginScope(if (reason) |r| @tagName(r) else "exit");
+        self.plugin_acp_context = null;
+    }
+
+    pub const PluginSessionStart = enum { new, @"resume" };
+
+    pub fn beginAcpPluginSession(self: *Harness, reason: PluginSessionStart, client: plugins.AcpContext) void {
+        if (self.plugin_count == 0) return;
+        std.debug.assert(self.external_plugin_sessions and self.plugin_scope.id.len == 0);
+        self.plugin_acp_context = client;
+        self.openPluginScope(@tagName(reason));
+    }
+
+    /// Borrow only the validated public metadata. Workers and routing stay private.
+    pub const PluginCommandInfo = struct { name: []const u8, description: []const u8 };
+    pub const PluginCommandIterator = struct {
+        remaining: []const plugins.Command,
+
+        pub fn next(self: *PluginCommandIterator) ?PluginCommandInfo {
+            while (self.remaining.len != 0) {
+                const cmd = self.remaining[0];
+                self.remaining = self.remaining[1..];
+                if (!cmd.worker.faulted) return .{ .name = cmd.name, .description = cmd.description };
+            }
+            return null;
+        }
+    };
+
+    pub fn pluginCommands(self: *const Harness) PluginCommandIterator {
+        const enabled = self.plugin_scope.id.len != 0 and !(self.plan_mode and self.plugin_acp_context != null);
+        return .{ .remaining = if (enabled) self.plugin_commands.items else &.{} };
+    }
+
     fn closePlugins(self: *Harness) void {
         self.closePluginScope("exit");
         while (self.plugin_count > 0) {
@@ -1747,10 +1788,11 @@ pub const Harness = struct {
     pub fn runPluginCommand(self: *Harness, a: std.mem.Allocator, name: []const u8, args: []const u8, cancel: ?zpi.model.Cancel, progress: ?plugins.Worker.Progress) !agent.ToolResult {
         for (self.plugin_commands.items) |command| {
             if (!std.mem.eql(u8, command.name, name)) continue;
-            if (command.worker.faulted) return error.PluginUnavailable;
+            if (self.plugin_scope.id.len == 0 or command.worker.faulted) return error.PluginUnavailable;
+            if (self.plugin_acp_context != null and self.plan_mode) return error.CapabilityDenied;
             const auth = try self.authorizeWithoutPrompt(.{ .capability = .extension_load, .source = .typescript, .target = .{ .kind = .plugin, .value = command.worker.id } }, null);
             if (!auth.result.allowed()) return error.CapabilityDenied;
-            const result = command.run(a, self.plugin_scope, args, cancel, progress) catch |err| {
+            const result = command.run(a, self.plugin_scope, args, self.plugin_acp_context, cancel, progress) catch |err| {
                 try self.auditOutcome(switch (err) {
                     error.Canceled => .cancelled,
                     error.PluginTimeout, error.PluginProtocolFault => .unknown,
@@ -2021,9 +2063,8 @@ pub const Harness = struct {
         for (self.discovered_mcp_prompts) |p| {
             try list.append(allocator, try std.fmt.allocPrint(allocator, "/{s}", .{p.command_name}));
         }
-        for (self.plugin_commands.items) |command| {
-            if (!command.worker.faulted) try list.append(allocator, try allocator.dupe(u8, command.name));
-        }
+        var commands = self.pluginCommands();
+        while (commands.next()) |command| try list.append(allocator, try allocator.dupe(u8, command.name));
         return list.toOwnedSlice(allocator);
     }
 
@@ -2253,7 +2294,7 @@ pub const Harness = struct {
         for (self.steering_queue.items) |item| self.gpa.free(item.text);
         self.steering_queue.clearRetainingCapacity();
         self.steering_mutex.unlock(self.io);
-        self.replacePluginScope("new");
+        if (!self.external_plugin_sessions) self.replacePluginScope("new");
         self.goal_mutex.lockUncancelable(self.io);
         self.goal_record.deinit(self.gpa);
         self.goal_mutex.unlock(self.io);
@@ -2381,7 +2422,7 @@ pub const Harness = struct {
         self.session_generation +%= 1;
         self.subagent_usage_mutex.unlock(self.io);
         installed = true;
-        self.replacePluginScope("resume");
+        if (!self.external_plugin_sessions) self.replacePluginScope("resume");
         try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
         perf_trace.report(self.io, self.trace_perf, "resume.plugin_reconcile", phase_started);
         return self.statusSummary();

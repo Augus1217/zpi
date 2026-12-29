@@ -146,7 +146,7 @@ Example with OpenRouter upstream pinning and reasoning-effort aliases:
 | --- | --- | --- | --- |
 | `defaultTools` | `string[]` | `null` | Tool selection patterns/deltas applied before CLI `--tools` / `--exclude-tools` (e.g. `["-subagent"]` or `["read", "grep", "find"]`). |
 | `shell` | `string` | `"auto"` | Windows agent shell selection. `"auto"` prefers PowerShell 7 and then Git Bash. `"pwsh"` and `"git-bash"` require that shell. Overridden by `--shell`. Windows PowerShell 5.1 and CMD are excluded as agent shells. |
-| `plugins` | `string[]` | `[]` | Up to 8 local plugin manifest/directory paths (`~/` and paths relative to `settings.json` are supported). Managed by `zpi plugin install\|add\|remove`; skipped per run with `--no-plugins`. |
+| `plugins` | `string[]` | `[]` | Up to 8 local plugin manifest/directory paths (`~/` and paths relative to `settings.json` are supported). Managed by `zpi plugin install\|add\|remove`; skipped per run with `--no-plugins`. ACP always ignores this list. Use [`--mode acp --plugin PATH`](../packages/zpi-acp-sdk/README.md) for each trusted Worker. |
 | `skillPaths` | `string[]` | `[]` | Up to 32 additional `SKILL.md` directories or files (`~/` and paths relative to `settings.json` are supported), loaded alongside `~/.agents/skills`, `~/.zpi/agent/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.opencode/skills`. Skipped with `--no-skills`. |
 | `hooks` | `object` | `{}` | Local shell lifecycle hooks with optional arrays `preToolUse`, `postToolUse`, and `stop` (max 16 rules per event). Each rule accepts `{ "command": "...", "matcher": "*", "timeoutMs": 10000, "validate": false }` (`timeoutMs`: `100`–`60000`). `hooks.maxStopRetries` (`0`–`3`, default `1`) bounds opt-in `stop` validation retries. |
 

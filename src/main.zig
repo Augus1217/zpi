@@ -97,7 +97,7 @@ const help = @import("manage").formatHelp(
     \\  -e, --extension PATH   Explicit trusted pi extension (repeatable)
     \\  --pi-sdk DIRECTORY     User-installed pi SDK (1.5.2 or 1.6.0) for extensions
     \\  --extension-host PATH  Override installed ts-host.mjs path
-    \\  --plugin PATH          Explicit local Zpi JS/TS plugin manifest (repeatable)
+    \\  --plugin PATH          Local Worker plugin (repeatable, explicit only in ACP)
     \\  --no-plugins           Ignore configured plugins from ~/.zpi/{[profile]s}/settings.json
     \\  --native-plugin PATH   Explicit trusted native library (repeatable)
     \\  --security MODE        Policy: compatibility (default) or secure
@@ -532,6 +532,7 @@ fn run(init: std.process.Init) !void {
         .mcp_servers = mcp_servers,
         .native_plugins = options.native_plugins.items,
         .plugin_paths = effective_plugin_paths,
+        .external_plugin_sessions = options.mode == .acp,
         .extensions = options.extensions.items,
         .pi_sdk = options.pi_sdk,
         .extension_host = options.extension_host,

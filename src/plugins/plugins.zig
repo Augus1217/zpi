@@ -11,6 +11,16 @@ const max_frame = 4 * 1024 * 1024;
 const max_id = 9007199254740991;
 const capabilities = [_][]const u8{ "tools", "commands", "session_hooks", "cancel", "progress" };
 
+const with_acp_context = capabilities ++ [_][]const u8{"acp_context"};
+
+/// Optional read-only command metadata, never an authorization decision.
+pub const AcpContext = struct {
+    readTextFile: bool,
+    writeTextFile: bool,
+    terminal: bool,
+    planUpdates: bool,
+};
+
 pub const Hooks = struct {
     session_open: bool = true,
     session_close: bool = true,
@@ -96,6 +106,7 @@ pub const Worker = struct {
     id: []const u8,
     started: bool = false,
     started_setup: bool = false,
+    acp_context: bool = false,
     session_opened: bool = false,
     faulted: bool = false,
     stopped_cleanly: bool = false,
@@ -176,6 +187,7 @@ pub const Worker = struct {
         };
         defer live.deinit();
         self.child = live.child;
+        self.acp_context = live.acp_context;
         live.child = null;
         self.pending.deinit(self.a);
         self.pending = live.pending;
@@ -224,10 +236,14 @@ pub const Worker = struct {
             }
             if (!found) return error.PluginHandshakeFailed;
         }
+        for (offered.array.items) |item| {
+            if (item == .string and eql(item.string, "acp_context")) self.acp_context = true;
+        }
+        const negotiated: []const []const u8 = if (self.acp_context) &with_acp_context else &capabilities;
         for (required.array.items) |item| {
             if (item != .string) return error.PluginHandshakeFailed;
             var found = false;
-            for (capabilities) |cap| {
+            for (negotiated) |cap| {
                 if (eql(item.string, cap)) {
                     found = true;
                     break;
@@ -235,7 +251,7 @@ pub const Worker = struct {
             }
             if (!found) return error.PluginHandshakeFailed;
         }
-        const ack = try encode(self.a, .{ .type = "hello_ok", .protocolMajor = 1, .protocolMinor = 0, .pluginId = id, .capabilities = capabilities });
+        const ack = try encode(self.a, .{ .type = "hello_ok", .protocolMajor = 1, .protocolMinor = 0, .pluginId = id, .capabilities = negotiated });
         defer self.a.free(ack);
         if (isCanceled(cancel)) return error.Canceled;
         self.writeFrame(ack, deadline, cancel) catch |err| return if (err == error.Canceled) err else error.PluginHandshakeFailed;
@@ -556,13 +572,18 @@ pub const Worker = struct {
 
 pub const Command = struct {
     name: []const u8,
+    description: []const u8,
     local: []const u8,
     worker: *Worker,
 
-    pub fn run(self: Command, a: std.mem.Allocator, view: Session, args: []const u8, cancel: ?agent.model.Cancel, progress: ?Worker.Progress) !agent.ToolResult {
+    pub fn run(self: Command, a: std.mem.Allocator, view: Session, args: []const u8, acp: ?AcpContext, cancel: ?agent.model.Cancel, progress: ?Worker.Progress) !agent.ToolResult {
         if (args.len > 8192 or !std.unicode.utf8ValidateSlice(args)) return error.PluginInvalidArguments;
         if (!self.worker.started) try self.worker.ensureStarted(view, cancel);
-        const reply = try self.worker.request("command_execute", .{ .name = self.local, .arguments = args, .session = view }, 60000, cancel, progress);
+        const payload = .{ .name = self.local, .arguments = args, .session = view };
+        const reply = if (self.worker.acp_context and acp != null)
+            try self.worker.request("command_execute", .{ .name = self.local, .arguments = args, .session = view, .acp = acp.? }, 60000, cancel, progress)
+        else
+            try self.worker.request("command_execute", payload, 60000, cancel, progress);
         defer reply.deinit();
         const result = reply.result();
         if (result != .object or result.object.count() != 1) return error.PluginInvalidResult;
@@ -666,11 +687,11 @@ pub fn combine(a: std.mem.Allocator, worker: *Worker, session: *const Session, m
     for (commands.array.items, 0..) |item, i| {
         if (item != .object or item.object.count() != 2) return error.PluginInvalidCatalog;
         const name = try catalogName(item.object);
-        _ = try catalogDescription(item.object);
+        const description = try catalogDescription(item.object);
         for (commands.array.items[0..i]) |other| if (match(other.object, "name", name)) return error.PluginInvalidCatalog;
         const public_name = try std.fmt.allocPrint(a, "/plugin:{s}:{s}", .{ manifest.id, name });
         for (catalog.items) |prior| if (eql(prior.name, public_name)) return error.PluginCommandCollision;
-        try catalog.append(a, .{ .name = public_name, .local = try a.dupe(u8, name), .worker = worker });
+        try catalog.append(a, .{ .name = public_name, .description = try a.dupe(u8, description), .local = try a.dupe(u8, name), .worker = worker });
     }
     const out = try a.alloc(agent.Tool, existing.len + tools.array.items.len);
     @memcpy(out[0..existing.len], existing);

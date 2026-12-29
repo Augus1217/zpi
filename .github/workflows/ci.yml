@@ -686,7 +686,7 @@ jobs:
           mkdir -p .zig-cache/tmp
           zig build test -Ddebug --summary all
           # Measure the same stripped executable format shipped in release archives.
-          zig build install native-fixtures -Dstrip --summary all
+          zig build install native-fixtures acp-example -Dstrip --summary all
           zig build wasm --summary all
           node tests/unit/test-wasm-core.mjs
           rm -rf .zig-cache/tmp/*

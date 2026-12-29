@@ -1,6 +1,6 @@
 # Zpi plugin worker protocol v1
 
-**Status: v1.0 wire specification (active).** The transport serves the first-party Zpi JS/TS API in [plugin contract](zpi-plugin-contract.md), not pi SDK wire compatibility. It is a local child-process protocol, not a sandbox. Plain `.mjs` plugins require Node **20.0.0+**; native `.mts` TypeScript plugins require Node **22.18+ / 24+** (checked during `setup`). Use standard input and output only for protocol frames; child stderr is separately drained and never forwarded verbatim to users.
+**Status: v1.0 wire specification (active).** Native executable Workers and the first-party JS/TS host share this transport. See the [plugin contract](zpi-plugin-contract.md). It is a local child-process protocol, not a sandbox. Plain `.mjs` plugins require Node **20.0.0+**; native `.mts` TypeScript plugins require Node **22.18+ / 24+** (checked during `setup`). Use standard input and output only for protocol frames; child stderr is separately drained and never forwarded verbatim to users.
 
 ## Negotiation and framing
 
@@ -14,6 +14,16 @@ The parent launches one worker per plugin directly in its own process group. Its
 The shipped bootstrap sends `hello` before importing the plugin. The parent verifies the ID and API major against its validated manifest. Both endpoints require protocol major 1 and support minor versions from zero through their respective maxima. The parent selects the smaller maximum and returns the capability intersection, ignoring unrecognized optional IDs. It rejects missing capabilities from `requires` or from the five capabilities required by the v1.0 parent. The worker checks `hello_ok` before accepting `setup` and imports the canonical entry from that request. Handshake mismatch, stdout noise, invalid framing or a missed 5 s startup deadline fails before import.
 
 Every record is a JSON object with a required `type`. Frame types, operation names, required fields and field types must match the negotiated protocol. Unknown fields may be ignored only where they are optional additions; unknown frame types and operations are protocol faults. The parent assigns strictly increasing positive safe-integer request IDs per worker; `callId` is the provider's opaque tool call ID and is not used for wire routing. Responses and notifications echo the associated request ID. Protocol v1 serializes calls: at most one host request is active per worker, and requests are never reentrant. `progress` notifications carry the active tool or command request ID. Any duplicate/late response, unknown request ID, unsolicited registration, or out-of-order terminal response is a protocol fault. After catalog publication, a child fault disables that plugin, not its peers. Before publication, it fails startup and discards the whole catalog. Do not restart the worker or replay the call.
+
+### Optional ACP command context
+
+Workers may add `acp_context` to `hello.capabilities`. The host acknowledges it only when offered. The original five capabilities remain sufficient. Only a negotiated ACP command may add the following field to the `command_execute` payload.
+
+```json
+{"acp":{"readTextFile":true,"writeTextFile":false,"terminal":false,"planUpdates":true}}
+```
+
+All four flags are booleans derived from the client handshake. `planUpdates` refers to ID-based `plan_update` and `plan_removed` operations. Basic `plan` checklists need no flag. These flags convey no permission. The JS host exposes the frozen object as `ctx.acp`. The [Zig helper](../../packages/zpi-plugin-sdk/zig/worker.zig) exposes `input.acp`. Hosts omit the entire field for tools, non-ACP invocations and Workers without the extension. The existing `session.id` remains opaque.
 
 ## Core records
 

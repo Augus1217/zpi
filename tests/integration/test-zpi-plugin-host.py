@@ -98,7 +98,7 @@ def main():
         try:
             assert worker.wait_frame() == {'type': 'hello', 'protocolMajor': 1, 'protocolMinor': 0,
                 'pluginApiMajor': 1, 'pluginId': 'example',
-                'capabilities': ['tools', 'commands', 'session_hooks', 'cancel', 'progress'], 'requires': ['cancel']}
+                'capabilities': ['tools', 'commands', 'session_hooks', 'cancel', 'progress', 'acp_context'], 'requires': ['cancel']}
             entry = str((plugin / 'plugin.mjs').resolve())
             setup = worker.request('setup', {'entry': entry, 'pluginId': 'example', 'version': '1.0.0', 'apiMajor': 1})
             assert setup['ok'] and [t['name'] for t in setup['result']['tools']] == ['echo']

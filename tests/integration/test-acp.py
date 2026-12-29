@@ -200,6 +200,8 @@ def main():
             assert "result" in set_plan, set_plan
             mode_notif = acp.wait_notification(lambda m: m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "current_mode_update")
             assert mode_notif["params"]["update"]["currentModeId"] == "plan", mode_notif
+            mode_config = acp.wait_notification(lambda m: m["params"]["update"]["sessionUpdate"] == "config_option_update")
+            assert mode_config["params"]["update"]["configOptions"][2]["currentValue"] == "plan"
             set_default = acp.call("session/set_mode", {"sessionId": session_id, "modeId": "default"})
             assert "result" in set_default, set_default
             mode_notif2 = acp.wait_notification(lambda m: m.get("method") == "session/update" and m["params"]["update"].get("sessionUpdate") == "current_mode_update")
@@ -251,7 +253,9 @@ def main():
                 elif kind == "usage_update":
                     usage_updates.append(update)
             assert final["stopReason"] == "end_turn", final
-            assert final["usage"]["inputTokens"] >= 42 and final["usage"]["outputTokens"] >= 11, final
+            assert "usage" not in final, final
+            usage = final["_meta"]["zpiagent.com/usage"]
+            assert usage["inputTokens"] == 84 and usage["outputTokens"] == 22, final
             assert usage_updates and usage_updates[-1]["used"] > 0 and usage_updates[-1]["size"] > 0, usage_updates
             assert "file says " in "".join(texts), texts
             assert any(t.get("name") == "read" for t in tools), tools

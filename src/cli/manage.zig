@@ -2087,10 +2087,13 @@ const plugin_dts_template =
     \\  parameters: JsonSchema & { type: 'object' };
     \\  run(args: Args, context: OperationContext): ToolResult | Promise<ToolResult>;
     \\}
+    \\export interface CommandContext extends OperationContext {
+    \\  readonly acp?: { readonly readTextFile: boolean; readonly writeTextFile: boolean; readonly terminal: boolean; readonly planUpdates: boolean };
+    \\}
     \\export interface CommandDefinition {
     \\  name: string;
     \\  description: string;
-    \\  run(argumentsText: string, context: OperationContext): CommandResult | Promise<CommandResult>;
+    \\  run(argumentsText: string, context: CommandContext): CommandResult | Promise<CommandResult>;
     \\}
     \\export interface TurnEndEvent { readonly reason: string; readonly hasToolCalls: boolean; }
     \\export interface ToolResultEvent { readonly tool: string; readonly isError: boolean; readonly summary: string; readonly path?: string; }

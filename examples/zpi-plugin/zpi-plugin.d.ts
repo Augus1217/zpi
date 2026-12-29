@@ -32,10 +32,20 @@ export interface ToolDefinition<Args extends Record<string, JsonValue> = Record<
   run(args: Args, context: OperationContext): ToolResult | Promise<ToolResult>;
 }
 
+export interface CommandContext extends OperationContext {
+  /** Advertised client features for an ACP command. Never grants access. */
+  readonly acp?: {
+    readonly readTextFile: boolean;
+    readonly writeTextFile: boolean;
+    readonly terminal: boolean;
+    readonly planUpdates: boolean;
+  };
+}
+
 export interface CommandDefinition {
   name: string;
   description: string;
-  run(argumentsText: string, context: OperationContext): CommandResult | Promise<CommandResult>;
+  run(argumentsText: string, context: CommandContext): CommandResult | Promise<CommandResult>;
 }
 
 export interface TurnEndEvent {
