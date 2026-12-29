@@ -27,6 +27,7 @@ const rt = await ZpiWasmRuntime.load(wasmMod);
 const ver = rt.version();
 assert.equal(ver.target, 'wasm32-freestanding');
 assert.ok(ver.version.length > 0);
+if (process.env.ZPI_EXPECT_VERSION) assert.equal(ver.version, process.env.ZPI_EXPECT_VERSION);
 console.log(`[ok] version: zpi ${ver.version} (${ver.target})`);
 
 // 2. OpenAI multi-turn loop + bulky BM25 Context Mode + export/import state + manual compaction.

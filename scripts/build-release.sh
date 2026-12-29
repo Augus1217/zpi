@@ -42,6 +42,9 @@ case "$release_tui" in
     *) printf 'Unsupported ZPI_RELEASE_TUI: %s\n' "$release_tui" >&2; exit 2 ;;
 esac
 set -- "-Doptimize=$release_optimize" -Dcpu=baseline -Dstrip "-Dtui=$release_tui" --prefix "$stage/prefix" --summary all
+case "${ZPI_RELEASE_VERSION:-}" in
+    *-nightly.*|*-pr.*) set -- "$@" "-Ddistribution-version=$ZPI_RELEASE_VERSION" ;;
+esac
 if [ -n "${ZPI_RELEASE_TARGET:-}" ]; then
     set -- "$@" "-Dtarget=$ZPI_RELEASE_TARGET"
 fi

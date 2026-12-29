@@ -20,7 +20,16 @@ pub fn build(b: *std.Build) void {
     // Debug symbols are stripped when requested. Release archives set this to
     // keep ELF binaries from embedding tens of megabytes of DWARF.
     const strip = b.option(bool, "strip", "Omit debug symbols from the installed executable") orelse false;
+    const version_str = @import("build.zig.zon").version;
+    const dist_version = b.option([]const u8, "distribution-version", "Override the version for nightly and PR builds") orelse version_str;
+    const profile = if (std.mem.eql(u8, dist_version, version_str)) "agent" else blk: {
+        const id = @import("src/cli/distribution.zig").developmentId(dist_version) catch
+            @panic("Expected the package version or a valid Nightly or PR version");
+        break :blk if (std.mem.eql(u8, id, "nightly")) id else b.fmt("pr-{s}", .{id});
+    };
     const build_options = b.addOptions();
+    build_options.addOption([]const u8, "agent_profile", profile);
+    build_options.addOption([]const u8, "command", if (std.mem.eql(u8, profile, "nightly")) "zpi-nightly" else "zpi");
     build_options.addOption(bool, "enable_tui", tui_mode == .native);
     const build_options_mod = build_options.createModule();
     const text_mod = b.addModule("text", .{
@@ -234,9 +243,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "model", .module = model }},
     });
-    const version_str = @import("build.zig.zon").version;
     const version_options = b.addOptions();
-    version_options.addOption([]const u8, "VERSION", version_str);
+    version_options.addOption([]const u8, "VERSION", dist_version);
+    version_options.addOption(bool, "development", !std.mem.eql(u8, profile, "agent"));
     const version = version_options.createModule();
     const mcp = b.addModule("mcp", .{
         .root_source_file = b.path("src/mcp/mcp.zig"),
@@ -366,6 +375,7 @@ pub fn build(b: *std.Build) void {
     });
     manage.addImport("build_options", build_options_mod);
     const error_hint = b.createModule(.{ .root_source_file = b.path("src/cli/error_hint.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "zpi", .module = core }} });
+    error_hint.addImport("build_options", build_options_mod);
     const plugins = b.createModule(.{
         .root_source_file = b.path("src/plugins/plugins.zig"),
         .target = target,
@@ -379,6 +389,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{ .{ .name = "platform", .module = platform }, .{ .name = "sort", .module = sort_mod } },
     });
+    recent_session.addImport("build_options", build_options_mod);
     const harness = b.addModule("harness", .{
         .root_source_file = b.path("src/runtime/harness.zig"),
         .target = target,
@@ -402,12 +413,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plan_tools", .module = b.createModule(.{ .root_source_file = b.path("src/tools/plan_tools.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "text", .module = text_mod } } }) },
         },
     });
+    harness.addImport("build_options", build_options_mod);
     const doctor = b.createModule(.{
         .root_source_file = b.path("src/cli/doctor.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "config", .module = config }, .{ .name = "settings", .module = settings }, .{ .name = "context_files", .module = context_files }, .{ .name = "error_hint", .module = error_hint }, .{ .name = "skills", .module = skills }, .{ .name = "prompt_templates", .module = prompt_templates }, .{ .name = "mcp_config", .module = mcp_config } },
     });
+    doctor.addImport("build_options", build_options_mod);
     const pi_session = b.createModule(.{
         .root_source_file = b.path("src/runtime/pi_session.zig"),
         .target = target,

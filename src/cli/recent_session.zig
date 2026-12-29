@@ -2,6 +2,7 @@
 //! after discovery; a corrupt or locked newest file must fail closed.
 const std = @import("std");
 const files = @import("platform").filesystem;
+const profile = @import("build_options").agent_profile;
 const max_entries = 10000;
 const header_limit = 64 * 1024;
 
@@ -21,7 +22,7 @@ pub fn resolveDirectory(a: std.mem.Allocator, launch_cwd: []const u8, home: ?[]c
         }
         return std.fs.path.resolveAlloc(a, &.{ launch_cwd, raw });
     }
-    return std.fs.path.resolveAlloc(a, &.{ launch_cwd, home orelse return error.MissingHome, ".zpi", "agent", "sessions" });
+    return std.fs.path.resolveAlloc(a, &.{ launch_cwd, home orelse return error.MissingHome, ".zpi", profile, "sessions" });
 }
 
 test "session directory follows CLI, environment and default precedence" {
@@ -43,7 +44,7 @@ test "session directory follows CLI, environment and default precedence" {
 
     const empty_env = try resolveDirectory(a, cwd, home, null, "");
     defer a.free(empty_env);
-    try std.testing.expectEqualStrings("/home/test/.zpi/agent/sessions", empty_env);
+    try std.testing.expectEqualStrings("/home/test/.zpi/" ++ profile ++ "/sessions", empty_env);
 
     const home_only = try resolveDirectory(a, cwd, home, "~", null);
     defer a.free(home_only);

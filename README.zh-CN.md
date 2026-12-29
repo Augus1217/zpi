@@ -45,6 +45,8 @@
 
 ### 安装预构建版本
 
+想提前试用新功能和配套 SDK，可以选择 [main 分支的 Nightly 或单个 PR 的预览包](docs/install.md#development-builds)。两者默认使用独立的用户配置和会话目录。
+
 支持 **macOS（`arm64` / `x64`）**、**Linux（`x64` / `arm64`，`glibc` 与 `musl` 均可）**，以及 **Windows x64 预览版**。
 
 ```sh

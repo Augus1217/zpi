@@ -26,31 +26,31 @@ const context_files = @import("context_files");
 const tui = if (build_options.enable_tui) @import("tui") else struct {};
 const agent = zpi.agent;
 
-const help =
-    \\zpi - Zig coding agent (experimental)
+const help = @import("manage").formatHelp(
+    \\{[cmd]s} - Zig coding agent (experimental)
     \\
-    \\Usage: zpi [options] [--] [@files...] PROMPT...
-    \\       zpi [options] --image PATH    Analyze an image with a text prompt
-    \\       zpi [options]                 Interactive full-screen terminal UI
-    \\       zpi init                      Interactive first-run setup wizard
-    \\       zpi doctor [--strict]         Offline configuration and runtime checks
-    \\       zpi auth status|login|logout|set|remove  Manage OAuth & API credentials (0600)
-    \\       zpi models list|sync|set-default         Browse/sync model catalog or set default
-    \\       zpi mcp list|add|login|remove|serve      Manage or serve stdio/HTTP MCP servers
-    \\       zpi plugin list|add|install|update|remove|run|init  Manage Zpi plugins (Node & executable)
-    \\       zpi web [options]                        Launch optional zpi-web browser workspace plugin
-    \\       zpi sessions list|export                 List workspace sessions or export to Markdown
-    \\       zpi completion bash|zsh|fish             Print shell completion script
-    \\       zpi update [--check] [--plugins]         Update zpi binary and/or managed plugins
-    \\       zpi --import-pi-session SOURCE --session DESTINATION
-    \\       zpi --fork-session SOURCE --session DESTINATION
+    \\Usage: {[cmd]s} [options] [--] [@files...] PROMPT...
+    \\       {[cmd]s} [options] --image PATH    Analyze an image with a text prompt
+    \\       {[cmd]s} [options]                 Interactive full-screen terminal UI
+    \\       {[cmd]s} init                      Interactive first-run setup wizard
+    \\       {[cmd]s} doctor [--strict]         Offline configuration and runtime checks
+    \\       {[cmd]s} auth status|login|logout|set|remove  Manage OAuth & API credentials (0600)
+    \\       {[cmd]s} models list|sync|set-default         Browse/sync model catalog or set default
+    \\       {[cmd]s} mcp list|add|login|remove|serve      Manage or serve stdio/HTTP MCP servers
+    \\       {[cmd]s} plugin list|add|install|update|remove|run|init  Manage Zpi plugins (Node & executable)
+    \\       {[cmd]s} web [options]                        Launch optional zpi-web browser workspace plugin
+    \\       {[cmd]s} sessions list|export                 List workspace sessions or export to Markdown
+    \\       {[cmd]s} completion bash|zsh|fish             Print shell completion script
+    \\       {[cmd]s} update --help                       Show update options for this channel
+    \\       {[cmd]s} --import-pi-session SOURCE --session DESTINATION
+    \\       {[cmd]s} --fork-session SOURCE --session DESTINATION
     \\
     \\Examples:
-    \\  zpi doctor
-    \\  zpi -p "Summarize README.md"
-    \\  zpi --tools read -p "Review src/main.zig"
-    \\  zpi --mode json --no-session --no-tools "Explain Zig error unions"
-    \\  zpi --continue
+    \\  {[cmd]s} doctor
+    \\  {[cmd]s} -p "Summarize README.md"
+    \\  {[cmd]s} --tools read -p "Review src/main.zig"
+    \\  {[cmd]s} --mode json --no-session --no-tools "Explain Zig error unions"
+    \\  {[cmd]s} --continue
     \\
     \\  -p, --print            Print final response and exit
     \\  --tui-mode <mode>      Interactive TUI mode: fullscreen (default) or regular
@@ -98,7 +98,7 @@ const help =
     \\  --pi-sdk DIRECTORY     User-installed pi SDK (1.5.2 or 1.6.0) for extensions
     \\  --extension-host PATH  Override installed ts-host.mjs path
     \\  --plugin PATH          Explicit local Zpi JS/TS plugin manifest (repeatable)
-    \\  --no-plugins           Ignore configured plugins from ~/.zpi/agent/settings.json
+    \\  --no-plugins           Ignore configured plugins from ~/.zpi/{[profile]s}/settings.json
     \\  --native-plugin PATH   Explicit trusted native library (repeatable)
     \\  --security MODE        Policy: compatibility (default) or secure
     \\  --allow-capability ID       Grant a capability for this invocation
@@ -131,11 +131,11 @@ const help =
     \\Images: --image PATH, detected PNG/JPEG/GIF/WebP, up to 8 files and 2 MiB total.
     \\Initial prompt: stdin + text files + PROMPT, up to 4 MiB total.
     \\Piped stdin: UTF-8, up to 1 MiB; trimmed and prepended without a separator.
-    \\Models: ~/.zpi/agent/models.json; PI_CODING_AGENT_DIR, ZPI_MODELS_FILE,
-    \\--models-file override in order. Sessions use ~/.zpi/agent/sessions/. Tools run with
+    \\Models: ~/.zpi/{[profile]s}/models.json; PI_CODING_AGENT_DIR, ZPI_MODELS_FILE,
+    \\--models-file override in order. Sessions use ~/.zpi/{[profile]s}/sessions/. Tools run with
     \\your process permissions. Native plugins are experimental; pi parity remains incomplete.
     \\
-;
+);
 
 var active_interrupt: ?*zpi.model.Interrupt = null;
 const shutdown_requested = &adapter_mod.shutdown_requested;
@@ -269,6 +269,16 @@ fn run(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(a);
     if (argv.len >= 5 and std.mem.eql(u8, argv[1], zpi.sandbox.internal_exec_flag) and std.mem.eql(u8, argv[3], "--")) {
         zpi.sandbox.execInternalLinuxSandbox(a, argv[2], argv[4..], init.environ_map);
+    }
+    // Keep development credentials, plugins and settings out of the stable profile.
+    if (comptime !std.mem.eql(u8, build_options.agent_profile, "agent")) {
+        const configured_dir = init.environ_map.get("PI_CODING_AGENT_DIR") orelse "";
+        if (configured_dir.len == 0) {
+            if (@import("platform").env.homeDir(init.environ_map)) |home| {
+                const dir = try std.fs.path.join(a, &.{ home, ".zpi", build_options.agent_profile });
+                try init.environ_map.put("PI_CODING_AGENT_DIR", dir);
+            }
+        }
     }
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--import-pi-session")) {
         if (argv.len != 5 or argv[2].len == 0 or !std.mem.eql(u8, argv[3], "--session") or argv[4].len == 0)

@@ -1,19 +1,30 @@
 //! Shell completion script generator (`zpi completion bash|zsh|fish`).
 const std = @import("std");
 
+const command = @import("build_options").command;
+
+fn writeScript(writer: *std.Io.Writer, template: []const u8) !void {
+    var parts = std.mem.splitSequence(u8, template, "@cmd@");
+    try writer.writeAll(parts.first());
+    while (parts.next()) |part| {
+        try writer.writeAll(command);
+        try writer.writeAll(part);
+    }
+}
+
 const usage =
     \\Usage:
-    \\  zpi completion <bash|zsh|fish>
+    \\  @cmd@ completion <bash|zsh|fish>
     \\
     \\Examples:
-    \\  eval "$(zpi completion zsh)"
-    \\  eval "$(zpi completion bash)"
-    \\  zpi completion fish | source
+    \\  eval "$(@cmd@ completion zsh)"
+    \\  eval "$(@cmd@ completion bash)"
+    \\  @cmd@ completion fish | source
     \\
 ;
 
 const bash_script =
-    \\# bash completion for zpi
+    \\# bash completion for @cmd@
     \\_zpi_completions() {
     \\  local cur prev cmd
     \\  COMPREPLY=()
@@ -76,12 +87,12 @@ const bash_script =
     \\      ;;
     \\  esac
     \\}
-    \\complete -F _zpi_completions zpi
+    \\complete -F _zpi_completions @cmd@
     \\
 ;
 
 const zsh_script =
-    \\#compdef zpi
+    \\#compdef @cmd@
     \\_zpi() {
     \\  local -a subcommands
     \\  subcommands=(
@@ -93,10 +104,10 @@ const zsh_script =
     \\    'web:Launch optional zpi-web browser UI plugin'
     \\    'sessions:List or export saved sessions'
     \\    'completion:Generate shell completion scripts'
-    \\    'update:Update zpi binary and/or managed plugins'
+    \\    'update:Update @cmd@ binary and/or managed plugins'
     \\  )
     \\  if (( CURRENT == 2 )); then
-    \\    _describe -t commands 'zpi command' subcommands
+    \\    _describe -t commands '@cmd@ command' subcommands
     \\    _arguments \
     \\      '-p[Print final response and exit]' \
     \\      '--mode[Output mode]:mode:(text json rpc acp)' \
@@ -129,56 +140,56 @@ const zsh_script =
     \\    *) _files ;;
     \\  esac
     \\}
-    \\compdef _zpi zpi
+    \\compdef _zpi @cmd@
     \\
 ;
 
 const fish_script =
-    \\# fish completion for zpi
-    \\complete -c zpi -f -n "__fish_use_subcommand" -a "doctor" -d "Offline configuration and runtime checks"
-    \\complete -c zpi -f -n "__fish_use_subcommand" -a "auth" -d "Manage OAuth and API credentials"
-    \\complete -c zpi -f -n "__fish_use_subcommand" -a "models" -d "Browse, sync, or set default models"
-    \\complete -c zpi -f -n "__fish_use_subcommand" -a "mcp" -d "Manage stdio/HTTP/SSE MCP servers"
-    \\complete -c zpi -f -n "__fish_use_subcommand" -a "plugin" -d "Manage Zpi plugins (worker & standalone apps)"
-    \\complete -c zpi -f -n "__fish_use_subcommand" -a "web" -d "Launch optional zpi-web browser UI plugin"
-    \\complete -c zpi -f -n "__fish_use_subcommand" -a "sessions" -d "List or export saved sessions"
-    \\complete -c zpi -f -n "__fish_use_subcommand" -a "completion" -d "Generate shell completion scripts"
-    \\complete -c zpi -f -n "__fish_seen_subcommand_from auth" -a "status login logout set remove"
-    \\complete -c zpi -f -n "__fish_seen_subcommand_from models" -a "list sync set-default"
-    \\complete -c zpi -f -n "__fish_seen_subcommand_from mcp" -a "list add login remove"
-    \\complete -c zpi -f -n "__fish_seen_subcommand_from plugin" -a "list add install update remove run init"
-    \\complete -c zpi -f -n "__fish_seen_subcommand_from sessions" -a "list export"
-    \\complete -c zpi -f -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
-    \\complete -c zpi -s p -l print -d "Print final response and exit"
-    \\complete -c zpi -l mode -x -a "text json rpc acp" -d "Output mode"
-    \\complete -c zpi -l tui-mode -x -a "fullscreen regular" -d "Interactive TUI mode"
-    \\complete -c zpi -l thinking -x -a "off minimal low medium high xhigh max" -d "Reasoning effort"
-    \\complete -c zpi -l security -x -a "compatibility secure" -d "Security policy mode"
-    \\complete -c zpi -l sandbox -x -a "off read-only workspace-write" -d "OS sandbox mode"
-    \\complete -c zpi -l subagent-isolation -x -a "shared worktree auto" -d "Subagent workspace mode"
-    \\complete -c zpi -l no-plugins -d "Ignore plugins configured in settings.json"
-    \\complete -c zpi -s c -l continue -d "Continue newest session"
-    \\complete -c zpi -s h -l help -d "Show help"
-    \\complete -c zpi -s v -l version -d "Show version"
+    \\# fish completion for @cmd@
+    \\complete -c @cmd@ -f -n "__fish_use_subcommand" -a "doctor" -d "Offline configuration and runtime checks"
+    \\complete -c @cmd@ -f -n "__fish_use_subcommand" -a "auth" -d "Manage OAuth and API credentials"
+    \\complete -c @cmd@ -f -n "__fish_use_subcommand" -a "models" -d "Browse, sync, or set default models"
+    \\complete -c @cmd@ -f -n "__fish_use_subcommand" -a "mcp" -d "Manage stdio/HTTP/SSE MCP servers"
+    \\complete -c @cmd@ -f -n "__fish_use_subcommand" -a "plugin" -d "Manage Zpi plugins (worker & standalone apps)"
+    \\complete -c @cmd@ -f -n "__fish_use_subcommand" -a "web" -d "Launch optional zpi-web browser UI plugin"
+    \\complete -c @cmd@ -f -n "__fish_use_subcommand" -a "sessions" -d "List or export saved sessions"
+    \\complete -c @cmd@ -f -n "__fish_use_subcommand" -a "completion" -d "Generate shell completion scripts"
+    \\complete -c @cmd@ -f -n "__fish_seen_subcommand_from auth" -a "status login logout set remove"
+    \\complete -c @cmd@ -f -n "__fish_seen_subcommand_from models" -a "list sync set-default"
+    \\complete -c @cmd@ -f -n "__fish_seen_subcommand_from mcp" -a "list add login remove"
+    \\complete -c @cmd@ -f -n "__fish_seen_subcommand_from plugin" -a "list add install update remove run init"
+    \\complete -c @cmd@ -f -n "__fish_seen_subcommand_from sessions" -a "list export"
+    \\complete -c @cmd@ -f -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
+    \\complete -c @cmd@ -s p -l print -d "Print final response and exit"
+    \\complete -c @cmd@ -l mode -x -a "text json rpc acp" -d "Output mode"
+    \\complete -c @cmd@ -l tui-mode -x -a "fullscreen regular" -d "Interactive TUI mode"
+    \\complete -c @cmd@ -l thinking -x -a "off minimal low medium high xhigh max" -d "Reasoning effort"
+    \\complete -c @cmd@ -l security -x -a "compatibility secure" -d "Security policy mode"
+    \\complete -c @cmd@ -l sandbox -x -a "off read-only workspace-write" -d "OS sandbox mode"
+    \\complete -c @cmd@ -l subagent-isolation -x -a "shared worktree auto" -d "Subagent workspace mode"
+    \\complete -c @cmd@ -l no-plugins -d "Ignore plugins configured in settings.json"
+    \\complete -c @cmd@ -s c -l continue -d "Continue newest session"
+    \\complete -c @cmd@ -s h -l help -d "Show help"
+    \\complete -c @cmd@ -s v -l version -d "Show version"
     \\
 ;
 
 pub fn run(args: []const [:0]const u8, writer: *std.Io.Writer) !void {
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
-        try writer.writeAll(usage);
+        try writeScript(writer, usage);
         return;
     }
     if (args.len != 1) return error.InvalidCompletionArguments;
     if (std.mem.eql(u8, args[0], "bash")) {
-        try writer.writeAll(bash_script);
+        try writeScript(writer, bash_script);
         return;
     }
     if (std.mem.eql(u8, args[0], "zsh")) {
-        try writer.writeAll(zsh_script);
+        try writeScript(writer, zsh_script);
         return;
     }
     if (std.mem.eql(u8, args[0], "fish")) {
-        try writer.writeAll(fish_script);
+        try writeScript(writer, fish_script);
         return;
     }
     return error.InvalidCompletionArguments;
@@ -190,15 +201,15 @@ test "completion emits bash, zsh, and fish scripts and rejects unknown shells" {
     defer out.deinit();
 
     try run(&.{"bash"}, &out.writer);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "complete -F _zpi_completions zpi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "complete -F _zpi_completions " ++ command) != null);
 
     out.clearRetainingCapacity();
     try run(&.{"zsh"}, &out.writer);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "compdef _zpi zpi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "compdef _zpi " ++ command) != null);
 
     out.clearRetainingCapacity();
     try run(&.{"fish"}, &out.writer);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "complete -c zpi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "complete -c " ++ command) != null);
 
     try std.testing.expectError(error.InvalidCompletionArguments, run(&.{"powershell"}, &out.writer));
 }

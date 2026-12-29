@@ -1,7 +1,10 @@
 const std = @import("std");
 pub const perf_trace = @import("core/perf_trace.zig");
 pub const VERSION = @import("version").VERSION;
-pub const RELEASE_NOTES = @embedFile("release_notes");
+pub const RELEASE_NOTES = if (@import("version").development)
+    "# Zpi v" ++ VERSION ++ "\n\n## Highlights\n\nDevelopment build. See the source commit in the version for changes."
+else
+    @embedFile("release_notes");
 pub const sse = @import("sse");
 pub const model = @import("model");
 pub const openai = @import("openai");

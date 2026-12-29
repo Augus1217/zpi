@@ -226,12 +226,29 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
     return 0
 
 
+def verify_sdk_wasm(dist: Path, version: str) -> None:
+    prefix = f"zpi-{version}-"
+    wasm = dist / (prefix + "core.wasm")
+    with tarfile.open(dist / (prefix + "sdk.tar.gz"), "r:gz") as sdk:
+        path = prefix + "sdk/packages/zpi-core/zpi-core.wasm"
+        matches = [member for member in sdk if member.name == path]
+        if len(matches) != 1 or not matches[0].isfile() or matches[0].size != wasm.stat().st_size:
+            raise ValueError("Expected one matching zpi-core.wasm in the SDK")
+        with sdk.extractfile(matches[0]) as embedded:
+            if embedded.read() != wasm.read_bytes():
+                raise ValueError("SDK WASM differs from standalone WASM")
+
+
 def cmd_verify_manifest(args: argparse.Namespace) -> int:
     dist = Path(args.dir).resolve()
     manifest_path = dist / "manifest.json"
+    if args.development_version:
+        manifest_path = dist / f"zpi-{args.development_version}-manifest.json"
     if not manifest_path.is_file():
         raise ValueError(f"Missing manifest.json in {dist}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if args.development_version and manifest.get("version") != args.development_version:
+        raise ValueError("Development manifest version mismatch")
     if args.expect_tag and manifest.get("release_tag") != args.expect_tag:
         raise ValueError(f"Manifest tag mismatch: got {manifest.get('release_tag')!r}, expected {args.expect_tag!r}")
     if args.expect_source_sha and manifest.get("source_sha") != args.expect_source_sha:
@@ -246,7 +263,13 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
         target = entry["target"]
         if subset is not None and target not in subset:
             continue
+        if target in matched_targets:
+            raise ValueError(f"Duplicate manifest target: {target}")
         matched_targets.add(target)
+        if args.development_version and target in ("sdk", "wasm"):
+            suffix = "sdk.tar.gz" if target == "sdk" else "core.wasm"
+            if entry["filename"] != f"zpi-{args.development_version}-{suffix}":
+                raise ValueError(f"Unexpected development filename for {target}")
         asset = dist / entry["filename"]
         if not asset.is_file():
             raise ValueError(f"Missing artifact {entry['filename']} for target {target}")
@@ -258,15 +281,19 @@ def cmd_verify_manifest(args: argparse.Namespace) -> int:
         checked_files.add(entry["filename"])
         checked_files.add(entry["checksum_filename"])
 
+    if args.development_version and "sdk" in matched_targets:
+        verify_sdk_wasm(dist, args.development_version)
     if subset is not None:
         missing = subset - matched_targets
         if missing:
             raise ValueError(f"Targets not found in manifest: {sorted(missing)}")
     else:
         expected_targets = {spec[0] for spec in EXPECTED_SPECS}
+        if args.development_version:
+            expected_targets.add("sdk")
         if matched_targets != expected_targets:
             raise ValueError(f"Manifest targets mismatch: got {sorted(matched_targets)}, expected {sorted(expected_targets)}")
-        actual_public = {p.name for p in dist.iterdir() if p.is_file() and p.name != "manifest.json"}
+        actual_public = {p.name for p in dist.iterdir() if p.is_file() and p.name != manifest_path.name}
         if actual_public != checked_files:
             raise ValueError(
                 f"Public artifact set mismatch: extra={sorted(actual_public - checked_files)}, "
@@ -299,6 +326,7 @@ def main() -> int:
     p_verify = sub.add_parser("verify-manifest")
     p_verify.add_argument("--dir", required=True)
     p_verify.add_argument("--expect-tag", default="")
+    p_verify.add_argument("--development-version", default="")
     p_verify.add_argument("--expect-source-sha", default="")
     p_verify.add_argument("--targets", default="")
 

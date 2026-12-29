@@ -21,6 +21,15 @@ const mcp_config = @import("mcp_config");
 const plugin_manifest = @import("plugin_manifest");
 const plugin_install = @import("plugin_install.zig");
 const self_update = @import("self_update.zig");
+const build_options = @import("build_options");
+
+pub fn formatHelp(comptime template: []const u8) []const u8 {
+    @setEvalBranchQuota(100_000);
+    const cmd = build_options.command;
+    if (std.mem.indexOf(u8, template, "{[profile]s}") != null)
+        return std.fmt.comptimePrint(template, .{ .cmd = cmd, .profile = build_options.agent_profile });
+    return std.fmt.comptimePrint(template, .{ .cmd = cmd });
+}
 
 const max_file_bytes: usize = 4 * 1024 * 1024;
 const max_secret_bytes: usize = 16 * 1024;
@@ -552,7 +561,7 @@ pub fn runMcp(
         }
         const entries = try mcp_config.load(a, io, launch_cwd, project_cwd, env, trust_project, no_mcp_config);
         if (entries.len == 0) {
-            try writer.writeAll("No MCP servers configured. Add one with: zpi mcp add <name> -- <command> [args...] or zpi mcp add <name> --url <url>\n");
+            try writer.writeAll("No MCP servers configured. Add one with: " ++ build_options.command ++ " mcp add <name> -- <command> [args...] or " ++ build_options.command ++ " mcp add <name> --url <url>\n");
             return;
         }
         try writer.writeAll("Configured MCP servers:\n");
@@ -778,7 +787,7 @@ pub fn runPlugin(
         const root = try readJsonObjectOrEmpty(a, io, path);
         const list_val = root.get("plugins");
         if (list_val == null or list_val.? != .array or list_val.?.array.items.len == 0) {
-            try writer.writeAll("No plugins configured. Add one with: zpi plugin add <path> or scaffold with: zpi plugin init <dir>\n");
+            try writer.writeAll("No plugins configured. Add one with: " ++ build_options.command ++ " plugin add <path> or scaffold with: " ++ build_options.command ++ " plugin init <dir>\n");
             return;
         }
         try writer.print("Configured plugins ({s}):\n", .{path});
@@ -903,9 +912,9 @@ pub fn runPlugin(
         });
         if (installed.kind == .app) {
             if (std.mem.eql(u8, installed.id, "web")) {
-                try writer.writeAll("Launch with: zpi web --workspace .\n");
+                try writer.writeAll("Launch with: " ++ build_options.command ++ " web --workspace .\n");
             } else {
-                try writer.print("Launch with: zpi plugin run {s}\n", .{installed.id});
+                try writer.print("Launch with: " ++ build_options.command ++ " plugin run {s}\n", .{installed.id});
             }
         }
         return;
@@ -1031,7 +1040,7 @@ pub fn runPlugin(
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = manifest_path, .data = manifest_json });
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = build_path, .data = build_zig });
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = main_path, .data = main_zig });
-            try writer.print("Initialized Zig executable Zpi plugin '{s}' in {s}\nNext:\n  cd {s} && zig build\n  zpi plugin add {s}\n", .{ plugin_id, target_dir, target_dir, target_dir });
+            try writer.print("Initialized Zig executable Zpi plugin '{s}' in {s}\nNext:\n  cd {s} && zig build\n  " ++ build_options.command ++ " plugin add {s}\n", .{ plugin_id, target_dir, target_dir, target_dir });
             return;
         }
         const entry_name = if (use_ts) "plugin.mts" else "plugin.mjs";
@@ -1100,7 +1109,7 @@ pub fn runPlugin(
             const dts_path = try std.fs.path.join(a, &.{ target_dir, "zpi-plugin.d.ts" });
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dts_path, .data = plugin_dts_template });
         }
-        try writer.print("Initialized Zpi plugin '{s}' in {s} (entry: {s})\nNext: zpi plugin add {s}\n", .{ plugin_id, target_dir, entry_name, target_dir });
+        try writer.print("Initialized Zpi plugin '{s}' in {s} (entry: {s})\nNext: " ++ build_options.command ++ " plugin add {s}\n", .{ plugin_id, target_dir, entry_name, target_dir });
         return;
     }
     return error.InvalidPluginArguments;
@@ -1139,16 +1148,16 @@ pub fn runInit(
 ) !void {
     if (args.len > 0) {
         if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) {
-            try writer.writeAll(
-                \\Usage: zpi init
+            try writer.writeAll(comptime formatHelp(
+                \\Usage: {[cmd]s} init
                 \\
                 \\Interactive setup wizard to configure a provider credential (API key or OAuth),
                 \\choose a default model, and check OS sandbox availability.
                 \\
-                \\Credentials are stored in ~/.zpi/agent/auth.json (mode 0600) and defaults in
-                \\~/.zpi/agent/settings.json.
+                \\Credentials are stored in ~/.zpi/{[profile]s}/auth.json (mode 0600) and defaults in
+                \\~/.zpi/{[profile]s}/settings.json.
                 \\
-            );
+            ));
             return;
         }
         return error.InvalidManageArguments;
@@ -1222,7 +1231,7 @@ fn runFirstRunOnboardingImpl(
     const chosen: Choice = for (choices) |c| {
         if (std.mem.eql(u8, sel, c.key) or std.ascii.eqlIgnoreCase(sel, c.provider)) break c;
     } else {
-        try writer.writeAll("Invalid selection. Run `zpi auth login <provider>` or `zpi auth set <provider> --stdin` anytime.\n");
+        try writer.writeAll("Invalid selection. Run `" ++ build_options.command ++ " auth login <provider>` or `" ++ build_options.command ++ " auth set <provider> --stdin` anytime.\n");
         try writer.flush();
         return false;
     };
@@ -1269,7 +1278,7 @@ fn runFirstRunOnboardingImpl(
         try writer.writeAll("Warning: OS sandbox unavailable on this host (install bwrap on Linux or pass --require-sandbox to fail closed).\n");
     }
     if (explicit_init) {
-        try writer.writeAll("Setup complete — run `zpi` to start or `zpi doctor` to verify.\n");
+        try writer.writeAll("Setup complete — run `" ++ build_options.command ++ "` to start or `" ++ build_options.command ++ " doctor` to verify.\n");
     } else {
         try writer.writeAll("Setup complete — starting Zpi...\n\n");
     }
@@ -1405,7 +1414,7 @@ fn runCustomProviderOnboarding(
         try writer.writeAll("Warning: OS sandbox unavailable on this host (install bwrap on Linux or pass --require-sandbox to fail closed).\n");
     }
     if (explicit_init) {
-        try writer.writeAll("Setup complete — run `zpi` to start or `zpi doctor` to verify.\n");
+        try writer.writeAll("Setup complete — run `" ++ build_options.command ++ "` to start or `" ++ build_options.command ++ " doctor` to verify.\n");
     } else {
         try writer.writeAll("Setup complete — starting Zpi...\n\n");
     }
@@ -1755,13 +1764,13 @@ fn apiLabel(api: config.Api) []const u8 {
     return api.label();
 }
 
-const auth_help =
+const auth_help = formatHelp(
     \\Usage:
-    \\  zpi auth status [--models-file PATH]
-    \\  zpi auth login <provider> [--manual] [--no-browser] [--stdin] [--code CODE] [--client-id ID] [--scope SCOPE] [--allow-loopback-web-fetch]
-    \\  zpi auth logout <provider>
-    \\  zpi auth set <provider> [--api-key-env ENV | --stdin] [--base-url URL] [--api API] [--models-file PATH]
-    \\  zpi auth remove <provider> [--models-file PATH]
+    \\  {[cmd]s} auth status [--models-file PATH]
+    \\  {[cmd]s} auth login <provider> [--manual] [--no-browser] [--stdin] [--code CODE] [--client-id ID] [--scope SCOPE] [--allow-loopback-web-fetch]
+    \\  {[cmd]s} auth logout <provider>
+    \\  {[cmd]s} auth set <provider> [--api-key-env ENV | --stdin] [--base-url URL] [--api API] [--models-file PATH]
+    \\  {[cmd]s} auth remove <provider> [--models-file PATH]
     \\
     \\Supported login providers:
     \\  openai-codex (codex), github-copilot (copilot), anthropic (claude),
@@ -1769,26 +1778,26 @@ const auth_help =
     \\
     \\Credentials are stored with 0600 permissions and never printed to stdout/stderr.
     \\
-;
+);
 
-const models_help =
+const models_help = formatHelp(
     \\Usage:
-    \\  zpi models list [--provider NAME] [--models-file PATH] [--all]
-    \\  zpi models sync [--provider NAME] [--no-models-dev] [--models-dev-url URL] [--models-file PATH]
-    \\  zpi models set-default <provider>/<model>
+    \\  {[cmd]s} models list [--provider NAME] [--models-file PATH] [--all]
+    \\  {[cmd]s} models sync [--provider NAME] [--no-models-dev] [--models-dev-url URL] [--models-file PATH]
+    \\  {[cmd]s} models set-default <provider>/<model>
     \\
-;
+);
 
-const mcp_help =
+const mcp_help = formatHelp(
     \\Usage:
-    \\  zpi mcp list [--cwd PATH] [--trust-project-mcp] [--no-mcp-config]
-    \\  zpi mcp add <name> -- <command> [args...]
-    \\  zpi mcp add <name> --url <url> [--transport http|sse] [--header K=V]... [--oauth] [--oauth-client-id ID] [--oauth-scope SCOPE]
-    \\  zpi mcp login <name> [--manual] [--no-browser] [--code CODE] [--client-id ID] [--scope SCOPE] [--allow-loopback-web-fetch]
-    \\  zpi mcp remove <name>
-    \\  zpi mcp serve [--http] [--port PORT] [--workspace DIR] [--read-only] [--allow-playground] [--cors-origin ORIGIN]
+    \\  {[cmd]s} mcp list [--cwd PATH] [--trust-project-mcp] [--no-mcp-config]
+    \\  {[cmd]s} mcp add <name> -- <command> [args...]
+    \\  {[cmd]s} mcp add <name> --url <url> [--transport http|sse] [--header K=V]... [--oauth] [--oauth-client-id ID] [--oauth-scope SCOPE]
+    \\  {[cmd]s} mcp login <name> [--manual] [--no-browser] [--code CODE] [--client-id ID] [--scope SCOPE] [--allow-loopback-web-fetch]
+    \\  {[cmd]s} mcp remove <name>
+    \\  {[cmd]s} mcp serve [--http] [--port PORT] [--workspace DIR] [--read-only] [--allow-playground] [--cors-origin ORIGIN]
     \\
-;
+);
 
 pub fn resolveAppPlugin(
     io: std.Io,
@@ -1902,38 +1911,38 @@ pub fn runWeb(
     return runAppPlugin(io, a, launch_cwd, env, "web", args, writer);
 }
 
-const plugin_help =
+const plugin_help = formatHelp(
     \\Usage:
-    \\  zpi plugin list
-    \\  zpi plugin add <path-or-manifest>
-    \\  zpi plugin install <github-url-or-local> [--subdir PATH] [--ref REF]
-    \\  zpi plugin update [id]
-    \\  zpi plugin remove <id-or-path> [--purge]
-    \\  zpi plugin run <id> [args...]
-    \\  zpi plugin init <dir> [--id NAME] [--ts | --zig]
+    \\  {[cmd]s} plugin list
+    \\  {[cmd]s} plugin add <path-or-manifest>
+    \\  {[cmd]s} plugin install <github-url-or-local> [--subdir PATH] [--ref REF]
+    \\  {[cmd]s} plugin update [id]
+    \\  {[cmd]s} plugin remove <id-or-path> [--purge]
+    \\  {[cmd]s} plugin run <id> [args...]
+    \\  {[cmd]s} plugin init <dir> [--id NAME] [--ts | --zig]
     \\
     \\Examples:
-    \\  zpi plugin install syuchua/zpi-plugins/plugins/memory
-    \\  zpi plugin install syuchua/zpi-plugins/plugins/web
-    \\  zpi plugin install https://github.com/syuchua/zpi-plugins/tree/main/plugins/lsp
-    \\  zpi plugin update
-    \\  zpi plugin init ./my-zig-plugin --zig
+    \\  {[cmd]s} plugin install syuchua/zpi-plugins/plugins/memory
+    \\  {[cmd]s} plugin install syuchua/zpi-plugins/plugins/web
+    \\  {[cmd]s} plugin install https://github.com/syuchua/zpi-plugins/tree/main/plugins/lsp
+    \\  {[cmd]s} plugin update
+    \\  {[cmd]s} plugin init ./my-zig-plugin --zig
     \\
-    \\Plugins are installed under ~/.zpi/agent/plugins/<id>, stored in ~/.zpi/agent/settings.json ("plugins"),
-    \\and run as isolated worker processes (default) or standalone app plugins (`kind: "app"`, e.g. `zpi web`).
+    \\Plugins are installed under ~/.zpi/{[profile]s}/plugins/<id>, stored in ~/.zpi/{[profile]s}/settings.json ("plugins"),
+    \\and run as isolated worker processes (default) or standalone app plugins (`kind: "app"`, e.g. `{[cmd]s} web`).
     \\
-;
+);
 
-const web_help =
+const web_help = formatHelp(
     \\Usage:
-    \\  zpi web [--workspace DIR] [--edit] [--provider ID] [--model ID] [--endpoint URL]
-    \\  zpi web --export-extension DIR [--wasm PATH]
+    \\  {[cmd]s} web [--workspace DIR] [--edit] [--provider ID] [--model ID] [--endpoint URL]
+    \\  {[cmd]s} web --export-extension DIR [--wasm PATH]
     \\
     \\The Zpi Web UI is an optional pure-Zig plugin (zero Node.js required).
     \\Install it with:
-    \\  zpi plugin install syuchua/zpi-plugins/plugins/web
+    \\  {[cmd]s} plugin install syuchua/zpi-plugins/plugins/web
     \\
-;
+);
 
 const zig_plugin_build_template =
     \\const std = @import("std");
@@ -2203,7 +2212,7 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     }) |mcp_args| {
         out.clearRetainingCapacity();
         try runMcp(std.testing.io, a, ".", &env, mcp_args, &out.writer);
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi mcp login") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), build_options.command ++ " mcp login") != null);
     }
     try std.testing.expectError(error.InvalidMcpArguments, runMcp(std.testing.io, a, ".", &env, &.{ "login", "--unknown" }, &out.writer));
 
@@ -2220,13 +2229,13 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     }) |auth_args| {
         out.clearRetainingCapacity();
         try runAuth(std.testing.io, a, ".", &env, auth_args, null, &out.writer);
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi auth login") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), build_options.command ++ " auth login") != null);
     }
     try std.testing.expectError(error.InvalidAuthArguments, runAuth(std.testing.io, a, ".", &env, &.{ "logout", "--unknown" }, null, &out.writer));
 
     out.clearRetainingCapacity();
     try runModels(std.testing.io, a, ".", &env, &.{ "set-default", "--help" }, &out.writer);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi models set-default") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), build_options.command ++ " models set-default") != null);
 
     // 9. plugin init / add / list / remove round-trip.
     const plugin_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "demo-plugin" });
@@ -2255,7 +2264,7 @@ test "auth, models, and mcp subcommands manage private JSON configs without leak
     // and `kind: "app"` manifests resolve + build argv with `--binary <self_exe>`.
     out.clearRetainingCapacity();
     try runWeb(std.testing.io, a, ".", &env, &.{"--help"}, &out.writer);
-    try std.testing.expect(std.mem.indexOf(u8, out.written(), "zpi plugin install syuchua/zpi-plugins/plugins/web") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), build_options.command ++ " plugin install syuchua/zpi-plugins/plugins/web") != null);
     try std.testing.expectError(error.WebPluginNotInstalled, runWeb(std.testing.io, a, ".", &env, &.{}, &out.writer));
 
     const web_plugin_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "app-web" });

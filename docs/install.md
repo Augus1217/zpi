@@ -31,6 +31,62 @@ Add `~/.local/bin` to `PATH` when needed:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+## Development builds
+
+Use **Nightly** for changes merged into `main` and **PR Preview** to test a specific proposed change. Both can change between builds. The regular installer, `zpi update`, Homebrew and the `latest` container tag stay on the stable channel.
+
+### Nightly
+
+On macOS or Linux, install alongside `zpi` and check for updates with the separate command.
+
+```sh
+curl -fsSL https://zpiagent.com/install.sh | ZPI_CHANNEL=nightly sh
+zpi-nightly --version
+zpi-nightly update --check
+zpi-nightly update
+```
+
+On Windows x64, set the channel for the installer in PowerShell.
+
+```powershell
+$env:ZPI_CHANNEL = 'nightly'
+try { irm https://zpiagent.com/install.ps1 | iex }
+finally { Remove-Item Env:ZPI_CHANNEL }
+zpi-nightly --version
+```
+
+The installer uses `opt/zpi-nightly` under the normal install root. The container image is `ghcr.io/syuchua/zpi:nightly`. CI checks `main` daily at 18:17 UTC. If the release is already published for that commit, CI retries only an unfinished container image publication. Maintainers can also run **CI** on `main` with the **nightly** input enabled.
+
+The [rolling prerelease](https://github.com/syuchua/zpi/releases/tag/nightly) switches to a new version after verification and upload. To roll back, use `zpi-nightly update --version VERSION` while the previous version is still available. You can also supply `ZPI_VERSION` alongside `ZPI_CHANNEL=nightly` at install time.
+
+### PR Preview
+
+Open the pull request's **CI** run and download `zpi-preview-<version>` from its summary. CI builds the proposed merge commit when the PR includes changes beyond documentation. The bundle expires after 14 days. To download with an authenticated GitHub CLI, replace `RUN_ID` with the number from the run URL.
+
+```sh
+gh run download RUN_ID -R syuchua/zpi -p 'zpi-preview-*' -D preview
+```
+
+Check the source SHA in `zpi-<version>-manifest.json` and review the PR before running its code. A checksum detects damage in transit. It does not establish trust in the author. Use an isolated test environment without credentials for unfamiliar code. For example, on Apple Silicon, from the directory containing the downloaded archives, run the following for a trusted build.
+
+```sh
+(
+    set -eu
+    set -- zpi-*-macos-arm64.tar.gz
+    shasum -a 256 -c "$1.sha256"
+    tar -xzf "$1"
+    "./${1%.tar.gz}/bin/zpi" --version
+)
+```
+
+Run the extracted `bin/zpi` or `bin\zpi.exe` directly. PR builds disable binary self-update. Download the next successful run to test a newer revision.
+
+### SDKs and profiles
+
+Both channels provide a separate `zpi-<version>-sdk.tar.gz` containing `packages/` and `include/`. The SDK includes `packages/zpi-core/zpi-core.wasm`, identical to the standalone `zpi-<version>-core.wasm` download. Each download has a matching `.sha256` file. Use the same version for the CLI, SDK sources and WASM. The native archives also include the plugin and RPC SDKs under `share/zpi/packages/`. Development builds use the next patch number with a suffix such as `-nightly.YYYYMMDD.RUN.gSHA` or `-pr.NUMBER.RUN.gSHA`. The manifest records the full source commit.
+
+User settings, credentials, managed plugins and sessions default to `~/.zpi/nightly/` or `~/.zpi/pr-NUMBER/`. Explicit overrides such as `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` and `--session-dir` still apply. Workspace settings and environment variables remain shared.
+
 ## Install on Windows x64 preview
 
 The Windows preview provides `zpi-VERSION-windows-x64.zip` and a matching `.sha256` file. Run the installer from PowerShell.
@@ -47,7 +103,7 @@ Install PowerShell 7 (`pwsh.exe`) or Git for Windows separately for agent shell 
 
 Windows has no OS sandbox backend. Compatibility mode warns and runs with the launching account's permissions. `--require-sandbox` and explicit enabled sandbox configurations fail closed. Job Objects provide child process cleanup without filesystem or network isolation. The interactive terminal, clipboard image paste, and clean-profile installation/update flows remain preview features requiring manual verification. See [Windows support](spec/windows-and-web.md).
 
-`zpi update` downloads a verified ZIP and replaces the executable using a rename swap. To uninstall, remove the installation directory and its user `PATH` entry. Configuration and sessions remain separate under the user's `.zpi` directory.
+`zpi update` downloads a verified ZIP and replaces the executable using a rename swap. See [Uninstall](#uninstall) to remove one channel safely.
 
 ## Install with Homebrew
 
@@ -132,4 +188,10 @@ Verify the new archive checksum and install it under a new prefix, or build a ne
 
 ## Uninstall
 
-Remove the selected prefix from your shell startup file, then delete the dedicated install directory you created for that build. Start a new shell to pick up the updated `PATH`. This removes the executable, host scripts, and ABI headers in that prefix. Configuration and sessions live separately, by default under `~/.zpi/agent`. See the README for the flags and environment variables that can redirect them. [Build and run](../README.md#build-and-run)
+Close the selected channel before removing its files. Keep the shared `bin` directory on `PATH` while any installed channel uses it.
+
+- **Windows installer** — Under `%LOCALAPPDATA%\Programs\zpi` (or `ZPI_INSTALL_ROOT`), remove `bin\zpi-nightly.exe`, `bin\zpi-nightly.exe.old` if present and `opt\zpi-nightly` for Nightly. For Stable remove only `bin\zpi.exe`, its `.old` backup and `opt\zpi`. Remove the user `PATH` entry and the dedicated root only after the last channel is gone and you have checked for other files.
+- **macOS or Linux installer** — Remove the selected symlink and its matching runtime tree. Nightly uses `~/.local/bin/zpi-nightly` and `~/.local/opt/zpi-nightly`. Stable uses `~/.local/bin/zpi` and `~/.local/opt/zpi`. Check for manually installed builds in that tree first. Leave `~/.local/bin` in place for other programs.
+- **PR Preview or manual installation** — Remove the extracted directory or dedicated build prefix and any corresponding shell startup entry.
+
+Configuration, credentials and sessions in each [profile](#sdks-and-profiles) remain on disk. Restart terminals after changing `PATH`.
