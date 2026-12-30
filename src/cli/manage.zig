@@ -1342,6 +1342,9 @@ fn runFirstRunOnboardingImpl(
     }
 
     var saved_secret: []const u8 = "";
+    var pre_probed_models: []catalog.ModelEntry = &.{};
+    var pre_selected_model: ?[]const u8 = null;
+    const strict_scripted_probe = !is_tty and opts.probe_mode == .force and !use_oauth and !std.mem.eql(u8, chosen.provider, "openai-codex");
     if (use_oauth) {
         const login_args = [_][:0]const u8{ "login", chosen.provider };
         runAuth(io, a, launch_cwd, env, &login_args, null, writer) catch |err| switch (err) {
@@ -1362,6 +1365,39 @@ fn runFirstRunOnboardingImpl(
         if (secret.len == 0) return false;
         saved_secret = secret;
         const builtin = catalog.findProvider(chosen.provider) orelse return error.ProviderNotConfigured;
+
+        // For non-TTY `--probe-models`, complete discovery and picker selection
+        // BEFORE committing auth.json / models.json so failed discovery never
+        // writes partial configuration or misinterprets scripted picker input.
+        if (strict_scripted_probe) {
+            const probe_headers = oauth.providerRuntimeHeaders(a, chosen.provider, .{ .access = secret }) catch &.{};
+            const probe_url = builtin.models_url orelse try buildModelsProbeUrl(a, builtin.base_url);
+            const redacted_probe = config.redactEndpoint(a, probe_url) catch probe_url;
+            try writer.print("Probing {s}...\n", .{redacted_probe});
+            try writer.flush();
+            const discovered = catalog.probeNativeModels(a, io, env, .{
+                .provider = chosen.provider,
+                .api = builtin.api,
+                .models_url = probe_url,
+                .credential = secret,
+                .extra_headers = probe_headers,
+                .subscription = builtin.subscription,
+                .preserve_builtin_api = true,
+                .proxy_policy = if (opts.no_proxy) .none else .system,
+            }, 5_000) catch |err| {
+                try writer.print("Could not fetch /models ({s}); aborting non-interactive --probe-models setup without saving configuration.\n", .{@errorName(err)});
+                try writer.flush();
+                return error.ModelDiscoveryFailed;
+            };
+            if (!hasSelectableOnboardingModel(discovered)) {
+                try writer.writeAll("Could not fetch /models (empty or invalid model list); aborting non-interactive --probe-models setup without saving configuration.\n");
+                try writer.flush();
+                return error.ModelDiscoveryFailed;
+            }
+            pre_selected_model = (try selectOnboardingModel(io, a, input_file, writer, discovered, chosen.default_model)) orelse return false;
+            pre_probed_models = discovered;
+        }
+
         const saved_path = try oauth.save(a, io, env, chosen.provider, .{
             .kind = .api_key,
             .access = secret,
@@ -1384,8 +1420,12 @@ fn runFirstRunOnboardingImpl(
         ),
     }
 
-    var selected_model: []const u8 = chosen.default_model;
-    if (shouldProbeModels(opts, is_tty, env) and !std.mem.eql(u8, chosen.provider, "openai-codex")) {
+    var selected_model: []const u8 = pre_selected_model orelse chosen.default_model;
+    if (pre_probed_models.len > 0) {
+        if (catalog.mergeIntoCache(a, io, env, pre_probed_models)) |_| {
+            try writer.print("Cached {d} discovered model(s) for /model.\n", .{pre_probed_models.len});
+        } else |_| {}
+    } else if (shouldProbeModels(opts, is_tty, env) and !std.mem.eql(u8, chosen.provider, "openai-codex")) {
         if (catalog.findProvider(chosen.provider)) |builtin| {
             var probe_cred: []const u8 = saved_secret;
             var probe_oauth_bearer = false;
@@ -1430,7 +1470,7 @@ fn runFirstRunOnboardingImpl(
                     .preserve_builtin_api = true,
                     .proxy_policy = if (opts.no_proxy) .none else .system,
                 }, 5_000)) |discovered| {
-                    if (discovered.len > 0) {
+                    if (hasSelectableOnboardingModel(discovered)) {
                         if (try selectOnboardingModel(io, a, input_file, writer, discovered, chosen.default_model)) |picked| {
                             selected_model = picked;
                         } else {
@@ -1533,6 +1573,37 @@ fn formatOnboardingModelMeta(a: std.mem.Allocator, entry: catalog.ModelEntry, re
     return try out.toOwnedSlice(a);
 }
 
+fn isValidOnboardingModelId(id: []const u8) bool {
+    if (!config.isSafeIdentifier(id)) return false;
+    config.validateModelId(id) catch return false;
+    return true;
+}
+
+fn hasSelectableOnboardingModel(entries: []const catalog.ModelEntry) bool {
+    for (entries) |entry| {
+        if (isValidOnboardingModelId(entry.id)) return true;
+    }
+    return false;
+}
+
+fn providerEndpointWillChange(
+    a: std.mem.Allocator,
+    io: std.Io,
+    models_path: []const u8,
+    provider_id: []const u8,
+    normalized_base_url: []const u8,
+) bool {
+    const existing_root = readJsonObjectOrEmpty(a, io, models_path) catch return false;
+    const provs = existing_root.get("providers") orelse return false;
+    if (provs != .object) return false;
+    const entry = provs.object.get(provider_id) orelse return false;
+    if (entry != .object) return false;
+    if (existingProviderEndpoint(&entry.object, provider_id)) |old_endpoint| {
+        return !sameBaseEndpoint(a, old_endpoint, normalized_base_url);
+    }
+    return true;
+}
+
 fn onboardingMatchesFilter(id: []const u8, filter_query: []const u8) bool {
     if (filter_query.len == 0) return true;
     var it = std.mem.tokenizeAny(u8, filter_query, " \t");
@@ -1555,7 +1626,7 @@ fn selectOnboardingModel(
     var ordered_list: std.ArrayList(usize) = .empty;
     defer ordered_list.deinit(a);
     for (entries, 0..) |entry, i| {
-        if (!config.isSafeIdentifier(entry.id)) continue;
+        if (!isValidOnboardingModelId(entry.id)) continue;
         try ordered_list.append(a, i);
     }
     if (ordered_list.items.len == 0) return null;
@@ -1644,7 +1715,7 @@ fn selectOnboardingModel(
             try writer.print("Selection out of range (1-{d}). Type 'all' to show more, '/filter', or a model ID.\n", .{show_count});
             continue;
         } else |_| {}
-        if (config.isSafeIdentifier(trimmed)) {
+        if (isValidOnboardingModelId(trimmed)) {
             return try a.dupe(u8, trimmed);
         }
         try writer.writeAll("Invalid selection or model ID. Try again.\n");
@@ -1716,6 +1787,8 @@ fn runCustomProviderOnboarding(
 
     const is_tty = try input_file.isTty(io);
     const do_probe = shouldProbeModels(opts, is_tty, env);
+    const models_path = try resolveModelsFilePath(a, launch_cwd, env, null);
+    const endpoint_will_change = providerEndpointWillChange(a, io, models_path, provider_id, normalized_base_url);
     var discovered_models: []catalog.ModelEntry = &.{};
     var model_id: []const u8 = "";
     var secret: []const u8 = "";
@@ -1738,31 +1811,42 @@ fn runCustomProviderOnboarding(
         const redacted_probe = try buildModelsProbeUrl(a, redacted_base);
         try writer.print("Probing {s}...\n", .{redacted_probe});
         try writer.flush();
+        var discovered_valid = false;
         if (catalog.probeNativeModels(a, io, env, .{
             .provider = provider_id,
             .api = probe_api,
             .models_url = probe_url,
             .credential = secret,
             .preserve_builtin_api = false,
+            .ignore_provider_cache = endpoint_will_change,
             .proxy_policy = if (opts.no_proxy) .none else .system,
         }, 5_000)) |discovered| {
-            if (discovered.len > 0) {
+            if (hasSelectableOnboardingModel(discovered)) {
+                discovered_valid = true;
                 discovered_models = discovered;
                 model_id = (try selectOnboardingModel(io, a, input_file, writer, discovered, null)) orelse return false;
             } else {
-                try writer.writeAll("Could not fetch /models (empty model list); enter model ID manually.\n");
+                try writer.writeAll("Could not fetch /models (empty or invalid model list)");
             }
         } else |err| {
-            try writer.print("Could not fetch /models ({s}); enter model ID manually.\n", .{@errorName(err)});
+            try writer.print("Could not fetch /models ({s})", .{@errorName(err)});
         }
 
-        if (model_id.len == 0) {
+        if (!discovered_valid) {
+            if (!is_tty) {
+                // Scripted `--probe-models` stdin carries selector inputs (`/filter`, `1`, `all`);
+                // never reinterpret them as literal model IDs when discovery fails.
+                try writer.writeAll("; aborting non-interactive --probe-models setup without saving configuration.\n");
+                try writer.flush();
+                return error.ModelDiscoveryFailed;
+            }
+            try writer.writeAll("; enter model ID manually.\n");
             try writer.writeAll("Model ID (e.g. gpt-4o / claude-sonnet-4-6): ");
             try writer.flush();
             const raw_model = (try readOnboardingLine(a, io, input_file)) orelse return false;
             model_id = std.mem.trim(u8, raw_model, " \t\r\n");
-            if (!config.isSafeIdentifier(model_id)) {
-                try writer.writeAll("Model ID cannot be empty or contain control or format characters.\n");
+            if (!isValidOnboardingModelId(model_id)) {
+                try writer.writeAll("Invalid model ID (cannot be empty, contain whitespace, control/format characters, or start/end with '/').\n");
                 try writer.flush();
                 return false;
             }
@@ -1774,8 +1858,8 @@ fn runCustomProviderOnboarding(
         try writer.flush();
         const raw_model = (try readOnboardingLine(a, io, input_file)) orelse return false;
         model_id = std.mem.trim(u8, raw_model, " \t\r\n");
-        if (!config.isSafeIdentifier(model_id)) {
-            try writer.writeAll("Model ID cannot be empty or contain control or format characters.\n");
+        if (!isValidOnboardingModelId(model_id)) {
+            try writer.writeAll("Invalid model ID (cannot be empty, contain whitespace, control/format characters, or start/end with '/').\n");
             try writer.flush();
             return false;
         }
@@ -1791,7 +1875,6 @@ fn runCustomProviderOnboarding(
         };
     }
 
-    const models_path = try resolveModelsFilePath(a, launch_cwd, env, null);
     var root = try readJsonObjectOrEmpty(a, io, models_path);
     const provs_gop = try root.getOrPut(a, "providers");
     if (!provs_gop.found_existing or provs_gop.value_ptr.* != .object) {
@@ -1871,7 +1954,13 @@ fn runCustomProviderOnboarding(
         defer a.free(saved_path);
         try writer.print("Saved {s} API key to {s} (mode 0600).\n", .{ provider_id, saved_path });
     }
-    if (discovered_models.len > 0) {
+    if (endpoint_changed) {
+        if (catalog.replaceProviderInCache(a, io, env, provider_id, discovered_models)) |_| {
+            if (discovered_models.len > 0) {
+                try writer.print("Cached {d} discovered model(s) for /model.\n", .{discovered_models.len});
+            }
+        } else |_| {}
+    } else if (discovered_models.len > 0) {
         if (catalog.mergeIntoCache(a, io, env, discovered_models)) |_| {
             try writer.print("Cached {d} discovered model(s) for /model.\n", .{discovered_models.len});
         } else |_| {}
@@ -4197,6 +4286,7 @@ test "custom provider init auto-probes /models, supports /filter selection, and 
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const port = server.socket.address.getPort();
+    var stop_flag = std.atomic.Value(bool).init(false);
 
     const State = struct {
         saw_bearer: std.atomic.Value(bool) = .init(false),
@@ -4205,34 +4295,43 @@ test "custom provider init auto-probes /models, supports /filter selection, and 
         srv: *std.Io.net.Server,
         io: std.Io,
         state: *State,
+        stop: *std.atomic.Value(bool),
         fn run(ctx: @This()) void {
-            var stream = ctx.srv.accept(ctx.io) catch return;
-            defer stream.close(ctx.io);
-            var rbuf: [4096]u8 = undefined;
-            var wbuf: [4096]u8 = undefined;
-            var reader = stream.reader(ctx.io, &rbuf);
-            var writer = stream.writer(ctx.io, &wbuf);
-            var http_server = std.http.Server.init(&reader.interface, &writer.interface);
-            var req = http_server.receiveHead() catch return;
-            if (std.mem.eql(u8, req.head.target, "/v1/models")) {
-                var headers = req.iterateHeaders();
-                while (headers.next()) |h| {
-                    if (std.ascii.eqlIgnoreCase(h.name, "authorization") and std.mem.eql(u8, h.value, "Bearer probe-secret-123")) {
-                        ctx.state.saw_bearer.store(true, .monotonic);
+            while (!ctx.stop.load(.acquire)) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                if (ctx.stop.load(.acquire)) return;
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch continue;
+                if (std.mem.eql(u8, req.head.target, "/v1/models")) {
+                    var headers = req.iterateHeaders();
+                    while (headers.next()) |h| {
+                        if (std.ascii.eqlIgnoreCase(h.name, "authorization") and std.mem.eql(u8, h.value, "Bearer probe-secret-123")) {
+                            ctx.state.saw_bearer.store(true, .monotonic);
+                        }
                     }
+                    req.respond(
+                        \\{"data":[{"id":"gpt-4o"},{"id":"claude-sonnet-4-6"},{"id":"local-llama-3"}]}
+                    , .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
                 }
-                req.respond(
-                    \\{"data":[{"id":"gpt-4o"},{"id":"claude-sonnet-4-6"},{"id":"local-llama-3"}]}
-                , .{
-                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
-                }) catch {};
             }
         }
     };
 
     var state: State = .{};
-    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .state = &state }});
-    defer thread.join();
+    const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .state = &state, .stop = &stop_flag }});
+    defer {
+        stop_flag.store(true, .release);
+        const wake = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (wake.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        thread.join();
+    }
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4333,27 +4432,37 @@ test "built-in openai probe cached via mergeIntoCache preserves gpt-5 responses 
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const port = server.socket.address.getPort();
+    var stop_flag = std.atomic.Value(bool).init(false);
 
     const ServerCtx = struct {
         srv: *std.Io.net.Server,
         io: std.Io,
+        stop: *std.atomic.Value(bool),
         fn run(ctx: @This()) void {
-            var stream = ctx.srv.accept(ctx.io) catch return;
-            defer stream.close(ctx.io);
-            var rbuf: [4096]u8 = undefined;
-            var wbuf: [4096]u8 = undefined;
-            var reader = stream.reader(ctx.io, &rbuf);
-            var writer = stream.writer(ctx.io, &wbuf);
-            var http_server = std.http.Server.init(&reader.interface, &writer.interface);
-            var req = http_server.receiveHead() catch return;
-            req.respond("{\"data\":[{\"id\":\"gpt-5\"},{\"id\":\"gpt-4o\"}]}", .{
-                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
-            }) catch {};
+            while (!ctx.stop.load(.acquire)) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                if (ctx.stop.load(.acquire)) return;
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch continue;
+                req.respond("{\"data\":[{\"id\":\"gpt-5\"},{\"id\":\"gpt-4o\"}]}", .{
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                }) catch {};
+            }
         }
     };
 
-    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io }});
-    defer thread.join();
+    const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .stop = &stop_flag }});
+    defer {
+        stop_flag.store(true, .release);
+        const wake = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (wake.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        thread.join();
+    }
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4378,4 +4487,167 @@ test "built-in openai probe cached via mergeIntoCache preserves gpt-5 responses 
     try std.testing.expectEqual(config.Api.openai_responses, gpt5_sel.api);
     const gpt4o_sel = try config.load(a, io, &env, .{ .provider = "openai", .model = "gpt-4o" });
     try std.testing.expectEqual(config.Api.openai_completions, gpt4o_sel.api);
+}
+
+test "scripted init --probe-models fails closed on failed discovery, rejects unroutable model IDs, and invalidates stale cache on endpoint change" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Failed scripted `--probe-models` must NOT treat `/sonnet` as a literal model ID or save any config.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const agent_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+        try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+        var env = std.process.Environ.Map.init(a);
+        try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+        // Bind and immediately close an ephemeral listener to get a guaranteed refused loopback port.
+        const dead_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var dead_srv = try dead_addr.listen(io, .{ .reuse_address = true });
+        const dead_port = dead_srv.socket.address.getPort();
+        dead_srv.deinit(io);
+
+        const answers = try std.fmt.allocPrint(
+            a,
+            "7\nfailrelay\nhttp://127.0.0.1:{d}/v1\n1\nsecret-key\n/sonnet\n1\n",
+            .{dead_port},
+        );
+        try tmp.dir.writeFile(io, .{ .sub_path = "answers.txt", .data = answers });
+        const input = try tmp.dir.openFile(io, "answers.txt", .{});
+        defer input.close(io);
+
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        try std.testing.expectError(error.ModelDiscoveryFailed, runInit(io, a, ".", &env, input, &.{ "--probe-models", "--no-proxy" }, &out.writer));
+
+        const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+        const auth_path = try std.fs.path.join(a, &.{ agent_dir, "auth.json" });
+        const settings_path = try std.fs.path.join(a, &.{ agent_dir, "settings.json" });
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, models_path, .{}));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, auth_path, .{}));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, settings_path, .{}));
+    }
+
+    // 2. selectOnboardingModel drops IDs violating config.validateModelId (whitespace, leading/trailing '/')
+    //    and rejects unroutable literal inputs.
+    {
+        const entries = [_]catalog.ModelEntry{
+            .{ .provider = "relay", .id = "local model", .api = .openai_completions },
+            .{ .provider = "relay", .id = "/leading", .api = .openai_completions },
+            .{ .provider = "relay", .id = "trailing/", .api = .openai_completions },
+            .{ .provider = "relay", .id = "valid/model-1", .api = .openai_completions },
+        };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "choices.txt", .data = "bad model\ntrailing/\n1\n" });
+        const input = try tmp.dir.openFile(io, "choices.txt", .{});
+        defer input.close(io);
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        const picked = (try selectOnboardingModel(io, a, input, &out.writer, &entries, null)).?;
+        try std.testing.expectEqualStrings("valid/model-1", picked);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "Discovered 1 model(s):") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "Invalid selection or model ID") != null);
+    }
+
+    // 3. Re-running init for the same custom provider with a new baseUrl purges stale cached models
+    //    and ignores old endpoint-specific cached limits while keeping unrelated providers intact.
+    {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var server = try addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.getPort();
+        var stop_flag = std.atomic.Value(bool).init(false);
+
+        const ServerCtx = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            stop: *std.atomic.Value(bool),
+            fn run(ctx: @This()) void {
+                while (!ctx.stop.load(.acquire)) {
+                    var stream = ctx.srv.accept(ctx.io) catch return;
+                    defer stream.close(ctx.io);
+                    if (ctx.stop.load(.acquire)) return;
+                    var rbuf: [4096]u8 = undefined;
+                    var wbuf: [4096]u8 = undefined;
+                    var reader = stream.reader(ctx.io, &rbuf);
+                    var writer = stream.writer(ctx.io, &wbuf);
+                    var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                    var req = http_server.receiveHead() catch continue;
+                    if (std.mem.eql(u8, req.head.target, "/ep1/models")) {
+                        req.respond(
+                            \\{"data":[{"id":"stale-only-model"},{"id":"gpt-5","context_length":64000,"max_output_tokens":4096}]}
+                        , .{
+                            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                        }) catch {};
+                    } else {
+                        req.respond(
+                            \\{"data":[{"id":"gpt-5"}]}
+                        , .{
+                            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                        }) catch {};
+                    }
+                }
+            }
+        };
+
+        const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .stop = &stop_flag }});
+        defer {
+            stop_flag.store(true, .release);
+            const wake = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+            if (wake.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+            thread.join();
+        }
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const agent_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+        try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+        var env = std.process.Environ.Map.init(a);
+        try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+        // Seed an unrelated provider in cache.
+        _ = try catalog.mergeIntoCache(a, io, &env, &.{.{
+            .provider = "other-relay",
+            .id = "keep-me",
+            .api = .openai_completions,
+            .context_window = 100_000,
+            .max_tokens = 8_192,
+        }});
+
+        // First setup on /ep1 caches stale-only-model and custom 64k limits for gpt-5.
+        const ans1 = try std.fmt.allocPrint(a, "7\nswitchrelay\nhttp://127.0.0.1:{d}/ep1\n1\nkey1\n2\n", .{port});
+        try tmp.dir.writeFile(io, .{ .sub_path = "a1.txt", .data = ans1 });
+        const in1 = try tmp.dir.openFile(io, "a1.txt", .{});
+        defer in1.close(io);
+        var out1: std.Io.Writer.Allocating = .init(a);
+        defer out1.deinit();
+        try runInit(io, a, ".", &env, in1, &.{ "--probe-models", "--no-proxy" }, &out1.writer);
+
+        // Second setup on /ep2 changes baseUrl: stale-only-model must vanish, gpt-5 must NOT keep /ep1's 64k,
+        // and other-relay/keep-me must remain cached.
+        const ans2 = try std.fmt.allocPrint(a, "7\nswitchrelay\nhttp://127.0.0.1:{d}/ep2\n1\nkey2\n1\n", .{port});
+        try tmp.dir.writeFile(io, .{ .sub_path = "a2.txt", .data = ans2 });
+        const in2 = try tmp.dir.openFile(io, "a2.txt", .{});
+        defer in2.close(io);
+        var out2: std.Io.Writer.Allocating = .init(a);
+        defer out2.deinit();
+        try runInit(io, a, ".", &env, in2, &.{ "--probe-models", "--no-proxy" }, &out2.writer);
+
+        const final_cache = catalog.loadCache(a, io, &env);
+        var saw_stale = false;
+        var saw_other = false;
+        var gpt5_ctx: u32 = 0;
+        for (final_cache) |entry| {
+            if (std.mem.eql(u8, entry.provider, "switchrelay") and std.mem.eql(u8, entry.id, "stale-only-model")) saw_stale = true;
+            if (std.mem.eql(u8, entry.provider, "other-relay") and std.mem.eql(u8, entry.id, "keep-me")) saw_other = true;
+            if (std.mem.eql(u8, entry.provider, "switchrelay") and std.mem.eql(u8, entry.id, "gpt-5")) gpt5_ctx = entry.context_window;
+        }
+        try std.testing.expect(!saw_stale);
+        try std.testing.expect(saw_other);
+        try std.testing.expectEqual(@as(u32, 400_000), gpt5_ctx);
+    }
 }

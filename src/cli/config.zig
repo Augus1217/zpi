@@ -1066,6 +1066,23 @@ fn providerInModelsJson(providers: ?std.json.Value, provider: []const u8) bool {
     return configured.object.get(provider) != null;
 }
 
+fn providerExplicitApi(providers: ?std.json.Value, provider: []const u8) ?Api {
+    const configured = providers orelse return null;
+    if (configured != .object) return null;
+    const entry = configured.object.get(provider) orelse return null;
+    if (entry != .object) return null;
+    const api_val = entry.object.get("api") orelse return null;
+    if (api_val != .string) return null;
+    return parseApi(api_val.string) catch null;
+}
+
+fn findExactCachedModel(cached: []const catalog.ModelEntry, provider: []const u8, id: []const u8) ?catalog.ModelEntry {
+    for (cached) |cm| {
+        if (std.mem.eql(u8, cm.provider, provider) and std.mem.eql(u8, cm.id, id)) return cm;
+    }
+    return null;
+}
+
 pub fn listModelsFiltered(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1074,6 +1091,7 @@ pub fn listModelsFiltered(
     opts: ListModelsOptions,
 ) ![]ModelChoice {
     const providers = try loadProvidersObject(allocator, io, env, models_file_override);
+    const cached = catalog.loadCache(allocator, io, env);
     var choices: std.ArrayList(ModelChoice) = .empty;
 
     // Layer 3 first: user-configured models.json entries always appear at the top.
@@ -1082,14 +1100,29 @@ pub fn listModelsFiltered(
         while (it.next()) |entry| {
             if (entry.value_ptr.* != .object) continue;
             const prov_name = entry.key_ptr.*;
-            const prov_api = if (entry.value_ptr.object.get("api")) |api| (parseApi(str(api) catch continue) catch continue) else if (catalog.findProvider(prov_name)) |bp| bp.api else Api.openai_completions;
+            const prov_api_explicit: ?Api = if (entry.value_ptr.object.get("api")) |api|
+                (parseApi(str(api) catch continue) catch continue)
+            else
+                null;
+            const prov_default_api = prov_api_explicit orelse if (catalog.findProvider(prov_name)) |bp| bp.api else Api.openai_completions;
             const models = entry.value_ptr.object.get("models") orelse continue;
             if (models != .array) continue;
             for (models.array.items) |m| {
                 if (m != .object) continue;
                 const id_val = m.object.get("id") orelse continue;
                 if (id_val != .string or id_val.string.len == 0) continue;
-                const m_api = if (m.object.get("api")) |api| (parseApi(str(api) catch continue) catch continue) else prov_api;
+                // Match `loadFromProviders` API precedence: explicit model `api` ->
+                // explicit provider `api` -> exact cache `api` -> exact built-in `api` -> provider default.
+                const m_api: Api = if (m.object.get("api")) |api|
+                    (parseApi(str(api) catch continue) catch continue)
+                else if (prov_api_explicit) |pa|
+                    pa
+                else if (findExactCachedModel(cached, prov_name, id_val.string)) |cm|
+                    cm.api
+                else if (catalog.findBuiltinModel(prov_name, id_val.string)) |bm|
+                    bm.api
+                else
+                    prov_default_api;
                 var m_ctx: u32 = if (m.object.get("contextWindow")) |cw| (contextWindowLimit(cw) catch 0) else 0;
                 var m_cost: ?ModelCost = if (m.object.get("cost")) |cv| (parseCost(cv) catch null) else null;
                 if (findModelDisplayOverride(providers, prov_name, id_val.string)) |ovr| {
@@ -1116,7 +1149,6 @@ pub fn listModelsFiltered(
     const show_non_custom = opts.include_all_builtin or !opts.hide_builtin_models;
 
     // Layer 2: Cached online sync catalog (~/.zpi/agent/models-cache.json).
-    const cached = catalog.loadCache(allocator, io, env);
     for (cached) |cm| {
         const is_active = opts.active_provider != null and opts.active_model != null and
             std.mem.eql(u8, cm.provider, opts.active_provider.?) and std.mem.eql(u8, cm.id, opts.active_model.?);
@@ -1127,7 +1159,7 @@ pub fn listModelsFiltered(
         try appendOrBackfillChoice(allocator, &choices, .{
             .provider = cm.provider,
             .id = cm.id,
-            .api = cm.api,
+            .api = providerExplicitApi(providers, cm.provider) orelse cm.api,
             .context_window = cm.context_window,
             .cost = cm.cost,
             .reasoning = cm.reasoning,
@@ -1147,7 +1179,7 @@ pub fn listModelsFiltered(
         try appendOrBackfillChoice(allocator, &choices, .{
             .provider = bm.provider,
             .id = bm.id,
-            .api = bm.api,
+            .api = providerExplicitApi(providers, bm.provider) orelse bm.api,
             .context_window = bm.context_window,
             .cost = bm.cost,
             .reasoning = bm.reasoning,
@@ -1163,7 +1195,7 @@ pub fn listModelsFiltered(
             try appendOrBackfillChoice(allocator, &choices, .{
                 .provider = bm.provider,
                 .id = bm.id,
-                .api = bm.api,
+                .api = providerExplicitApi(providers, bm.provider) orelse bm.api,
                 .context_window = bm.context_window,
                 .cost = bm.cost,
                 .reasoning = bm.reasoning,
@@ -3254,4 +3286,55 @@ test "metadata resolution honors subscription guard, per-field fallback, exact b
         }
     }
     try std.testing.expectEqual(@as(usize, 4), checked);
+}
+
+test "listModelsFiltered matches loadFromProviders API precedence for user-declared built-in models" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("OPENAI_API_KEY", "sk-test");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const models_path = try std.fs.path.join(a, &.{ dir, "models.json" });
+    try env.put("PI_CODING_AGENT_DIR", dir);
+
+    // 1. No explicit provider or model API -> gpt-5 uses exact built-in openai_responses, matching config.load.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"openai":{"models":[{"id":"gpt-5"},{"id":"gpt-4o"}]}}}
+    });
+    const loaded_5 = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-5", .models_file = models_path });
+    const loaded_4o = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-4o", .models_file = models_path });
+    try std.testing.expectEqual(Api.openai_responses, loaded_5.api);
+    try std.testing.expectEqual(Api.openai_completions, loaded_4o.api);
+
+    const listed = try listModelsFiltered(a, std.testing.io, &env, models_path, .{ .hide_builtin_models = true });
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+    for (listed) |choice| {
+        if (std.mem.eql(u8, choice.id, "gpt-5")) {
+            try std.testing.expectEqual(loaded_5.api, choice.api);
+        } else if (std.mem.eql(u8, choice.id, "gpt-4o")) {
+            try std.testing.expectEqual(loaded_4o.api, choice.api);
+        }
+    }
+
+    // 2. Explicit provider API overrides built-in API, and explicit model API overrides provider API.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"openai":{"api":"openai-completions","models":[{"id":"gpt-5"},{"id":"gpt-5-mini","api":"openai-responses"}]}}}
+    });
+    const ovr_5 = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-5", .models_file = models_path });
+    const ovr_mini = try load(a, std.testing.io, &env, .{ .provider = "openai", .model = "gpt-5-mini", .models_file = models_path });
+    try std.testing.expectEqual(Api.openai_completions, ovr_5.api);
+    try std.testing.expectEqual(Api.openai_responses, ovr_mini.api);
+
+    const listed_ovr = try listModelsFiltered(a, std.testing.io, &env, models_path, .{ .hide_builtin_models = true });
+    for (listed_ovr) |choice| {
+        if (std.mem.eql(u8, choice.id, "gpt-5")) {
+            try std.testing.expectEqual(ovr_5.api, choice.api);
+        } else if (std.mem.eql(u8, choice.id, "gpt-5-mini")) {
+            try std.testing.expectEqual(ovr_mini.api, choice.api);
+        }
+    }
 }

@@ -367,3 +367,113 @@ test "ConnectionPool reuses a single HTTP/1.1 keep-alive connection across seque
     try task.await(std.testing.io);
     try std.testing.expectEqual(@as(usize, 2), origin.served);
 }
+
+test "http_transport.get negotiates origin TLS over HTTPS CONNECT proxy without leaking secrets" {
+    const FakeProxy = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+        rejection: ?[]const u8 = null,
+        saw_connect: bool = false,
+        saw_proxy_auth: bool = false,
+        saw_tls_client_hello: bool = false,
+        saw_sni: bool = false,
+        leaked_secret: bool = false,
+
+        fn run(self: *@This()) !void {
+            const stream = try self.server.accept(self.io);
+            defer stream.close(self.io);
+            var read_buf: [8192]u8 = undefined;
+            var write_buf: [4096]u8 = undefined;
+            var reader = stream.reader(self.io, &read_buf);
+            var writer = stream.writer(self.io, &write_buf);
+
+            var head_buf: std.ArrayList(u8) = .empty;
+            defer head_buf.deinit(std.testing.allocator);
+            var chunk: [1024]u8 = undefined;
+            while (std.mem.indexOf(u8, head_buf.items, "\r\n\r\n") == null) {
+                var vecs = [_][]u8{&chunk};
+                const n = reader.interface.readVec(&vecs) catch break;
+                if (n == 0) break;
+                try head_buf.appendSlice(std.testing.allocator, chunk[0..n]);
+            }
+            self.saw_connect = std.mem.startsWith(u8, head_buf.items, "CONNECT api.example.invalid:8443 HTTP/1.1\r\n");
+            self.saw_proxy_auth = std.mem.indexOf(u8, head_buf.items, "proxy-authorization: Basic dXNlcjpwYXNz\r\n") != null;
+            if (std.mem.indexOf(u8, head_buf.items, "secret-probe-token") != null) self.leaked_secret = true;
+
+            if (self.rejection) |response| {
+                try writer.interface.writeAll(response);
+                try writer.interface.flush();
+                return;
+            }
+
+            try writer.interface.writeAll("HTTP/1.1 200 Connection Established\r\n\r\n");
+            try writer.interface.flush();
+
+            var tls_buf: [2048]u8 = undefined;
+            var vecs = [_][]u8{&tls_buf};
+            const tls_n = reader.interface.readVec(&vecs) catch 0;
+            if (tls_n >= 5 and tls_buf[0] == 0x16 and tls_buf[1] == 0x03) {
+                self.saw_tls_client_hello = true;
+                self.saw_sni = std.mem.indexOf(u8, tls_buf[0..tls_n], "api.example.invalid") != null;
+            }
+            if (tls_n > 0 and std.mem.indexOf(u8, tls_buf[0..tls_n], "secret-probe-token") != null) {
+                self.leaked_secret = true;
+            }
+        }
+    };
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(std.testing.io, .{ .reuse_address = true });
+    defer server.deinit(std.testing.io);
+    const proxy_url = try std.fmt.allocPrint(std.testing.allocator, "http://user:pass@127.0.0.1:{d}", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(proxy_url);
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HTTPS_PROXY", proxy_url);
+
+    const uri = try std.Uri.parse("https://api.example.invalid:8443/v1/models");
+    var empty_ca: std.crypto.Certificate.Bundle = .empty;
+    defer empty_ca.deinit(std.testing.allocator);
+    const auth_headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer secret-probe-token" }};
+
+    // 1. Proxy rejection fails closed before any origin TLS handshake.
+    {
+        var proxy = FakeProxy{
+            .io = std.testing.io,
+            .server = &server,
+            .rejection = "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+        };
+        var task = try std.Io.concurrent(std.testing.io, FakeProxy.run, .{&proxy});
+        defer _ = task.cancel(std.testing.io) catch {};
+        try std.testing.expectError(error.ProxyConnectFailed, http_transport.get(std.testing.allocator, std.testing.io, .{
+            .uri = uri,
+            .extra_headers = &auth_headers,
+            .environ = &env,
+            .ca_bundle = &empty_ca,
+        }));
+        try task.await(std.testing.io);
+        try std.testing.expect(proxy.saw_connect);
+        try std.testing.expect(proxy.saw_proxy_auth);
+        try std.testing.expect(!proxy.leaked_secret);
+    }
+
+    // 2. Successful CONNECT immediately initiates origin TLS ClientHello with origin SNI.
+    {
+        var proxy = FakeProxy{ .io = std.testing.io, .server = &server };
+        var task = try std.Io.concurrent(std.testing.io, FakeProxy.run, .{&proxy});
+        defer _ = task.cancel(std.testing.io) catch {};
+        try std.testing.expectError(error.TlsInitializationFailed, http_transport.get(std.testing.allocator, std.testing.io, .{
+            .uri = uri,
+            .extra_headers = &auth_headers,
+            .environ = &env,
+            .ca_bundle = &empty_ca,
+        }));
+        try task.await(std.testing.io);
+        try std.testing.expect(proxy.saw_connect);
+        try std.testing.expect(proxy.saw_proxy_auth);
+        try std.testing.expect(proxy.saw_tls_client_hello);
+        try std.testing.expect(proxy.saw_sni);
+        try std.testing.expect(!proxy.leaked_secret);
+    }
+}

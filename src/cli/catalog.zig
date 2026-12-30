@@ -44,6 +44,18 @@ pub fn isSafeModelId(text: []const u8) bool {
     return true;
 }
 
+/// Validates discovered/selectable model IDs against both terminal-safety rules
+/// (`isSafeModelId`) and runtime routing rules (`config.validateModelId`: no ASCII
+/// whitespace and no leading or trailing `/`).
+pub fn isSelectableModelId(text: []const u8) bool {
+    if (!isSafeModelId(text)) return false;
+    if (text[0] == '/' or text[text.len - 1] == '/') return false;
+    for (text) |c| {
+        if (std.ascii.isWhitespace(c)) return false;
+    }
+    return true;
+}
+
 pub const Api = enum {
     openai_completions,
     openai_responses,
@@ -551,10 +563,18 @@ pub fn pickMetadataCandidates(cached: []const ModelEntry, model_id: []const u8) 
     return .{ .primary = c_opt, .secondary = b_opt };
 }
 
+pub const EnrichMode = enum {
+    /// Same-provider authoritative metadata (exact cache, exact models.dev, exact built-in):
+    /// preserves explicit `$0` pricing instead of falling through to paid cross-provider rates.
+    exact,
+    /// Cross-provider fallback metadata: skips `$0` pricing so paid canonical rates can backfill.
+    cross_provider,
+};
+
 /// Backfills missing (`0` / `null`) metadata on `entry` from `source` without altering
 /// `entry.provider`, `entry.id`, `entry.api`, or explicitly advertised limits / zero pricing.
 /// Returns true when any field changed.
-pub fn enrichEntry(entry: *ModelEntry, source: ModelEntry, is_subscription: bool) bool {
+pub fn enrichEntry(entry: *ModelEntry, source: ModelEntry, is_subscription: bool, mode: EnrichMode) bool {
     var changed = false;
     if (entry.context_window == 0 and source.context_window > 0) {
         entry.context_window = source.context_window;
@@ -566,7 +586,7 @@ pub fn enrichEntry(entry: *ModelEntry, source: ModelEntry, is_subscription: bool
     }
     if (!is_subscription and entry.cost == null) {
         if (source.cost) |c| {
-            if (!c.isZero()) {
+            if (mode == .exact or !c.isZero()) {
                 entry.cost = c;
                 changed = true;
             }
@@ -637,7 +657,7 @@ pub fn loadCacheFromPath(allocator: std.mem.Allocator, io: std.Io, path: []const
         if (item != .object) continue;
         const prov = jsonString(item, "provider") orelse continue;
         const id = jsonString(item, "id") orelse continue;
-        if (!isSafeModelId(prov) or !isSafeModelId(id)) continue;
+        if (!isSafeModelId(prov) or !isSelectableModelId(id)) continue;
         const api = parseApiString(jsonString(item, "api") orelse "openai-completions") orelse .openai_completions;
         const ctx_win = jsonU32(item, "contextWindow") orelse 0;
         const max_tok = jsonU32(item, "maxTokens") orelse 0;
@@ -719,6 +739,9 @@ pub const ProviderSyncTarget = struct {
     /// exact compiled-in model APIs (e.g. `openai/gpt-5` -> `.openai_responses`) are
     /// preserved instead of collapsing to the provider-wide default API.
     preserve_builtin_api: bool = false,
+    /// When true (e.g. a custom provider's `baseUrl` just changed), excludes stale cached
+    /// entries for `provider` during offline enrichment.
+    ignore_provider_cache: bool = false,
     proxy_policy: http_transport.ProxyPolicy = .system,
 };
 
@@ -811,6 +834,9 @@ pub fn sync(
                 &[_]ModelEntry{};
 
             // 2a. Enrich every model in refresh scope (native built-in or custom provider).
+            //     Exact models.dev matches always run first; cross-provider models.dev
+            //     guesses run only when there is no exact compiled-in built-in model so
+            //     curated provider-specific limits (e.g. Copilot 128k vs OpenAI 1M) win.
             if (md_lookup.len > 0) {
                 for (merged.items) |*existing_entry| {
                     if (canonical_filter) |filter| {
@@ -819,11 +845,13 @@ pub fn sync(
                     const is_sub = providerIsSubscription(existing_entry.provider, opts.targets);
                     var enriched_any = false;
                     if (findEntryIndex(md_curated, existing_entry.provider, existing_entry.id)) |idx| {
-                        if (enrichEntry(existing_entry, md_curated[idx], is_sub)) enriched_any = true;
+                        if (enrichEntry(existing_entry, md_curated[idx], is_sub, .exact)) enriched_any = true;
                     } else if (findEntryIndex(md_lookup, existing_entry.provider, existing_entry.id)) |idx| {
-                        if (enrichEntry(existing_entry, md_lookup[idx], is_sub)) enriched_any = true;
-                    } else if (findModelMetadataById(md_lookup, existing_entry.id)) |m| {
-                        if (enrichEntry(existing_entry, m, is_sub)) enriched_any = true;
+                        if (enrichEntry(existing_entry, md_lookup[idx], is_sub, .exact)) enriched_any = true;
+                    } else if (findBuiltinModel(existing_entry.provider, existing_entry.id) == null) {
+                        if (findModelMetadataById(md_lookup, existing_entry.id)) |m| {
+                            if (enrichEntry(existing_entry, m, is_sub, .cross_provider)) enriched_any = true;
+                        }
                     }
                     if (enriched_any) report.models_dev_enriched += 1;
                 }
@@ -846,9 +874,9 @@ pub fn sync(
         }
         const is_sub = providerIsSubscription(existing_entry.provider, opts.targets);
         if (findBuiltinModel(existing_entry.provider, existing_entry.id)) |b| {
-            _ = enrichEntry(existing_entry, b, is_sub);
+            _ = enrichEntry(existing_entry, b, is_sub, .exact);
         } else if (findBuiltinModelById(existing_entry.id)) |b| {
-            _ = enrichEntry(existing_entry, b, is_sub);
+            _ = enrichEntry(existing_entry, b, is_sub, .cross_provider);
         }
         if (is_sub and existing_entry.cost == null) {
             existing_entry.cost = .{};
@@ -884,14 +912,48 @@ pub fn mergeIntoCache(
         try upsertModel(allocator, &merged, item);
     }
     for (entries) |entry| {
-        if (!isSafeModelId(entry.provider) or !isSafeModelId(entry.id)) continue;
+        if (!isSafeModelId(entry.provider) or !isSelectableModelId(entry.id)) continue;
         var next = entry;
         if (findEntryIndex(merged.items, entry.provider, entry.id)) |idx| {
             const is_sub = if (findProvider(entry.provider)) |d| d.subscription else false;
-            _ = enrichEntry(&next, merged.items[idx], is_sub);
+            _ = enrichEntry(&next, merged.items[idx], is_sub, .exact);
         }
         applyDefaultLimits(&next);
         try upsertModel(allocator, &merged, next);
+    }
+    return try saveCache(allocator, io, env, merged.items);
+}
+
+/// Replaces all cached entries for `provider` with `entries` (retaining unrelated
+/// providers untouched) and persists atomically. Used when a provider's base URL
+/// changes so stale inventory from the previous endpoint cannot linger in `/model`.
+pub fn replaceProviderInCache(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    provider: []const u8,
+    entries: []const ModelEntry,
+) ![]const u8 {
+    var merged: std.ArrayList(ModelEntry) = .empty;
+    const existing = loadCache(allocator, io, env);
+    var removed_any = false;
+    for (existing) |item| {
+        if (std.mem.eql(u8, item.provider, provider)) {
+            removed_any = true;
+            continue;
+        }
+        try upsertModel(allocator, &merged, item);
+    }
+    var added_any = false;
+    for (entries) |entry| {
+        if (!isSafeModelId(entry.provider) or !isSelectableModelId(entry.id)) continue;
+        var next = entry;
+        applyDefaultLimits(&next);
+        try upsertModel(allocator, &merged, next);
+        added_any = true;
+    }
+    if (!removed_any and !added_any) {
+        return (try cacheFilePath(allocator, env)) orelse return error.MissingHome;
     }
     return try saveCache(allocator, io, env, merged.items);
 }
@@ -909,7 +971,7 @@ pub fn probeNativeModels(
     var probe_arena = std.heap.ArenaAllocator.init(allocator);
     defer probe_arena.deinit();
 
-    var abort_socket: AbortSocket = .{};
+    var abort_socket: http_transport.CancelSocket = .{};
     const Completion = union(enum) {
         fetch: anyerror![]ModelEntry,
         timer: std.Io.Cancelable!void,
@@ -920,7 +982,7 @@ pub fn probeNativeModels(
             task_io: std.Io,
             task_env: *const std.process.Environ.Map,
             task_target: ProviderSyncTarget,
-            socket: *AbortSocket,
+            socket: *http_transport.CancelSocket,
         ) anyerror![]ModelEntry {
             return fetchNativeModelsWithAbort(a, task_io, task_env, task_target, socket);
         }
@@ -944,7 +1006,17 @@ pub fn probeNativeModels(
         },
     };
 
-    const cached = loadCache(probe_arena.allocator(), io, env);
+    const raw_cached = loadCache(probe_arena.allocator(), io, env);
+    const cached: []const ModelEntry = if (target.ignore_provider_cache) blk: {
+        var filtered: std.ArrayList(ModelEntry) = .empty;
+        for (raw_cached) |item| {
+            if (!std.mem.eql(u8, item.provider, target.provider)) {
+                try filtered.append(probe_arena.allocator(), item);
+            }
+        }
+        break :blk filtered.items;
+    } else raw_cached;
+
     const out = try allocator.alloc(ModelEntry, fetched.len);
     var initialized: usize = 0;
     errdefer {
@@ -961,15 +1033,17 @@ pub fn probeNativeModels(
         if (target.preserve_builtin_api) {
             if (exact_builtin) |bm| enriched.api = bm.api;
         }
-        if (findEntryIndex(cached, enriched.provider, enriched.id)) |idx| {
-            _ = enrichEntry(&enriched, cached[idx], target.subscription);
+        if (!target.ignore_provider_cache) {
+            if (findEntryIndex(cached, enriched.provider, enriched.id)) |idx| {
+                _ = enrichEntry(&enriched, cached[idx], target.subscription, .exact);
+            }
         }
         if (exact_builtin) |bm| {
-            _ = enrichEntry(&enriched, bm, target.subscription);
+            _ = enrichEntry(&enriched, bm, target.subscription, .exact);
         } else {
             const cross = pickMetadataCandidates(cached, enriched.id);
-            if (cross.primary) |m| _ = enrichEntry(&enriched, m, target.subscription);
-            if (cross.secondary) |m| _ = enrichEntry(&enriched, m, target.subscription);
+            if (cross.primary) |m| _ = enrichEntry(&enriched, m, target.subscription, .cross_provider);
+            if (cross.secondary) |m| _ = enrichEntry(&enriched, m, target.subscription, .cross_provider);
         }
         if (target.subscription and enriched.cost == null) {
             enriched.cost = .{};
@@ -1008,7 +1082,7 @@ fn fetchNativeModelsWithAbort(
     io: std.Io,
     env: *const std.process.Environ.Map,
     target: ProviderSyncTarget,
-    abort_socket: ?*AbortSocket,
+    abort_socket: ?*http_transport.CancelSocket,
 ) ![]ModelEntry {
     var headers: std.ArrayList(std.http.Header) = .empty;
     defer headers.deinit(allocator);
@@ -1070,7 +1144,7 @@ pub fn parseOpenAiLikeModelsResponse(
         if (out.items.len >= max_models_per_provider) break;
         if (item != .object) continue;
         const id = jsonString(item, "id") orelse continue;
-        if (!isSafeModelId(id)) continue;
+        if (!isSelectableModelId(id)) continue;
 
         var ctx_window: u32 = jsonU32(item, "context_length") orelse jsonU32(item, "context_window") orelse 0;
         var max_tokens: u32 = jsonU32(item, "max_completion_tokens") orelse jsonU32(item, "max_output_tokens") orelse 0;
@@ -1139,7 +1213,7 @@ pub fn parseGeminiModelsResponse(
         if (item != .object) continue;
         const raw_name = jsonString(item, "name") orelse continue;
         const id = if (std.mem.startsWith(u8, raw_name, "models/")) raw_name["models/".len..] else raw_name;
-        if (!isSafeModelId(id)) continue;
+        if (!isSelectableModelId(id)) continue;
 
         // Filter out embedding-only models when supportedGenerationMethods is provided.
         if (item.object.get("supportedGenerationMethods")) |methods| {
@@ -1257,7 +1331,7 @@ pub fn parseModelsDevCatalog(
         while (it.next()) |kv| {
             if (count >= max_models_per_provider) break;
             const model_id = kv.key_ptr.*;
-            if (!isSafeModelId(model_id)) continue;
+            if (!isSelectableModelId(model_id)) continue;
             const m_val = kv.value_ptr.*;
             if (m_val != .object) continue;
 
@@ -1303,7 +1377,7 @@ pub fn parseModelsDevLookup(
         while (it.next()) |kv| {
             if (count >= max_models_dev_lookup_per_provider or out.items.len >= max_models_dev_lookup_entries) break;
             const model_id = kv.key_ptr.*;
-            if (!isSafeModelId(model_id)) continue;
+            if (!isSelectableModelId(model_id)) continue;
             const m_val = kv.value_ptr.*;
             if (m_val != .object) continue;
             const model_api = if (findBuiltinModel(canonical_prov, model_id)) |bm| bm.api else prov.api;
@@ -1317,7 +1391,7 @@ pub fn parseModelsDevLookup(
     while (pit.next()) |pkv| {
         if (out.items.len >= max_models_dev_lookup_entries) break;
         const prov_key = pkv.key_ptr.*;
-        if (prov_key.len == 0 or visited_keys.contains(prov_key)) continue;
+        if (!isSafeModelId(prov_key) or visited_keys.contains(prov_key)) continue;
         const prov_obj = pkv.value_ptr.*;
         if (prov_obj != .object) continue;
         const models_val = prov_obj.object.get("models") orelse continue;
@@ -1330,7 +1404,7 @@ pub fn parseModelsDevLookup(
         while (it.next()) |kv| {
             if (count >= max_models_dev_lookup_per_provider or out.items.len >= max_models_dev_lookup_entries) break;
             const model_id = kv.key_ptr.*;
-            if (!isSafeModelId(model_id)) continue;
+            if (!isSelectableModelId(model_id)) continue;
             const m_val = kv.value_ptr.*;
             if (m_val != .object) continue;
             try out.append(allocator, try parseModelsDevEntry(allocator, canonical_prov, .openai_completions, is_sub, model_id, m_val));
@@ -1442,37 +1516,6 @@ fn isRedirectStatus(status: u16) bool {
     return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
 }
 
-const AbortSocket = struct {
-    mutex: std.Io.Mutex = .init,
-    stream: ?std.Io.net.Stream = null,
-    aborted: bool = false,
-
-    fn set(self: *AbortSocket, io: std.Io, stream: std.Io.net.Stream) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.aborted) {
-            stream.shutdown(io, .both) catch {};
-            return;
-        }
-        self.stream = stream;
-    }
-
-    fn clear(self: *AbortSocket, io: std.Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.stream = null;
-    }
-
-    fn abort(self: *AbortSocket, io: std.Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.aborted = true;
-        if (self.stream) |stream| {
-            stream.shutdown(io, .both) catch {};
-        }
-    }
-};
-
 fn httpGetJson(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1491,7 +1534,7 @@ fn httpGetJsonWithAbort(
     url: []const u8,
     headers: []const std.http.Header,
     proxy_policy: http_transport.ProxyPolicy,
-    abort_socket: ?*AbortSocket,
+    abort_socket: ?*http_transport.CancelSocket,
 ) ![]u8 {
     try http_headers.validateAll(headers);
     const same_origin_only = redirectsRequireSameOrigin(headers);
@@ -1501,38 +1544,20 @@ fn httpGetJsonWithAbort(
     defer if (owned_next_url) |u| allocator.free(u);
     var hop: usize = 0;
     while (true) {
-        var client: std.http.Client = .{ .allocator = allocator, .io = io };
-        defer client.deinit();
-        var proxy_arena = std.heap.ArenaAllocator.init(allocator);
-        defer proxy_arena.deinit();
-        if (proxy_policy == .system) {
-            const is_https = std.ascii.eqlIgnoreCase(current_uri.scheme, "https");
-            var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-            const origin_host = std.Io.net.HostName.fromUri(current_uri, &host_buf) catch return error.InvalidEndpoint;
-            const origin_port: u16 = current_uri.port orelse if (is_https) 443 else 80;
-            const bypass_loopback_http = !is_https and http_transport.isLoopbackHost(origin_host.bytes);
-            if (!bypass_loopback_http and !http_transport.shouldBypassProxy(env, origin_host.bytes, origin_port)) {
-                client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
-            }
-        }
-
-        var req = try client.request(.GET, current_uri, .{
+        var response = try http_transport.get(allocator, io, .{
+            .uri = current_uri,
             .extra_headers = headers,
-            .redirect_behavior = .unhandled,
+            .environ = env,
+            .proxy_policy = proxy_policy,
+            .cancel_socket = abort_socket,
+            .max_body_bytes = max_http_response_bytes,
         });
-        defer req.deinit();
-        if (abort_socket) |as| {
-            if (req.connection) |conn| as.set(io, conn.stream_reader.stream);
-        }
-        defer if (abort_socket) |as| as.clear(io);
-        try req.sendBodiless();
-
-        var redirect_buf: [8192]u8 = undefined;
-        var response = try req.receiveHead(&redirect_buf);
-        const status_code: u16 = @backingInt(response.head.status);
+        errdefer response.deinit(allocator);
+        const status_code: u16 = @backingInt(response.status);
         if (isRedirectStatus(status_code)) {
+            defer response.deinit(allocator);
             if (hop >= 3) return error.HttpRequestFailed;
-            const loc = response.head.location orelse return error.HttpRequestFailed;
+            const loc = response.location orelse return error.HttpRequestFailed;
             if (loc.len == 0 or loc.len > 4096) return error.InvalidEndpoint;
             var resolve_buf: [8192]u8 = undefined;
             if (loc.len > resolve_buf.len) return error.InvalidEndpoint;
@@ -1552,16 +1577,12 @@ fn httpGetJsonWithAbort(
             hop += 1;
             continue;
         }
-        if (response.head.status != .ok) return error.HttpRequestFailed;
-
-        var transfer_buf: [8192]u8 = undefined;
-        var decompress: std.http.Decompress = undefined;
-        var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
-        const reader = response.readerDecompressing(&transfer_buf, &decompress, &decompress_buf);
-        return reader.allocRemaining(allocator, .limited(max_http_response_bytes)) catch |err| switch (err) {
-            error.StreamTooLong => error.ResponseTooLarge,
-            else => err,
-        };
+        if (response.status != .ok) {
+            response.deinit(allocator);
+            return error.HttpRequestFailed;
+        }
+        if (response.location) |loc| allocator.free(loc);
+        return response.body;
     }
 }
 
@@ -1959,25 +1980,43 @@ test "sync enriches custom relay models from models.dev across prefixes, dot/hyp
     const a = arena.allocator();
     const io = std.testing.io;
 
+    const TestServerStopGuard = struct {
+        stop: *std.atomic.Value(bool),
+        port: u16,
+        io: std.Io,
+        thread: std.Thread,
+
+        fn finish(self: @This()) void {
+            self.stop.store(true, .release);
+            const wake = std.Io.net.IpAddress.parse("127.0.0.1", self.port) catch unreachable;
+            if (wake.connect(self.io, .{ .mode = .stream })) |s| {
+                s.close(self.io);
+            } else |_| {}
+            self.thread.join();
+        }
+    };
+
     const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const port = server.socket.address.getPort();
+    var stop_flag = std.atomic.Value(bool).init(false);
 
     const ServerCtx = struct {
         srv: *std.Io.net.Server,
         io: std.Io,
+        stop: *std.atomic.Value(bool),
         fn run(ctx: @This()) void {
-            var served: usize = 0;
-            while (served < 2) : (served += 1) {
+            while (!ctx.stop.load(.acquire)) {
                 var stream = ctx.srv.accept(ctx.io) catch return;
                 defer stream.close(ctx.io);
+                if (ctx.stop.load(.acquire)) return;
                 var rbuf: [4096]u8 = undefined;
                 var wbuf: [4096]u8 = undefined;
                 var reader = stream.reader(ctx.io, &rbuf);
                 var writer = stream.writer(ctx.io, &wbuf);
                 var http_server = std.http.Server.init(&reader.interface, &writer.interface);
-                var req = http_server.receiveHead() catch return;
+                var req = http_server.receiveHead() catch continue;
                 if (std.mem.eql(u8, req.head.target, "/v1/models")) {
                     req.respond(
                         \\{"data":[{"id":"grok-4"},{"id":"anthropic/claude-sonnet-4-5"},{"id":"claude-sonnet-4.5"},{"id":"claude-sonnet-4-5-20250929"}]}
@@ -2015,8 +2054,9 @@ test "sync enriches custom relay models from models.dev across prefixes, dot/hyp
         }
     };
 
-    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io }});
-    defer thread.join();
+    const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .stop = &stop_flag }});
+    const guard = TestServerStopGuard{ .stop = &stop_flag, .port = port, .io = io, .thread = thread };
+    defer guard.finish();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2075,6 +2115,7 @@ test "probeNativeModels discovers models, enriches offline, and enforces timeout
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const port = server.socket.address.getPort();
+    var stop_flag = std.atomic.Value(bool).init(false);
 
     const State = struct {
         saw_bearer: std.atomic.Value(bool) = .init(false),
@@ -2083,17 +2124,18 @@ test "probeNativeModels discovers models, enriches offline, and enforces timeout
         srv: *std.Io.net.Server,
         io: std.Io,
         state: *State,
+        stop: *std.atomic.Value(bool),
         fn run(ctx: @This()) void {
-            var served: usize = 0;
-            while (served < 2) : (served += 1) {
+            while (!ctx.stop.load(.acquire)) {
                 var stream = ctx.srv.accept(ctx.io) catch return;
                 defer stream.close(ctx.io);
+                if (ctx.stop.load(.acquire)) return;
                 var rbuf: [4096]u8 = undefined;
                 var wbuf: [4096]u8 = undefined;
                 var reader = stream.reader(ctx.io, &rbuf);
                 var writer = stream.writer(ctx.io, &wbuf);
                 var http_server = std.http.Server.init(&reader.interface, &writer.interface);
-                var req = http_server.receiveHead() catch return;
+                var req = http_server.receiveHead() catch continue;
                 if (std.mem.eql(u8, req.head.target, "/v1/models")) {
                     var headers = req.iterateHeaders();
                     while (headers.next()) |h| {
@@ -2112,8 +2154,13 @@ test "probeNativeModels discovers models, enriches offline, and enforces timeout
     };
 
     var state: State = .{};
-    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .state = &state }});
-    defer thread.join();
+    const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .state = &state, .stop = &stop_flag }});
+    defer {
+        stop_flag.store(true, .release);
+        const wake = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (wake.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        thread.join();
+    }
 
     var env = std.process.Environ.Map.init(a);
     const fast_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/models", .{port});
@@ -2154,24 +2201,26 @@ test "probeNativeModels preserves explicit 128k/16k limits, zero pricing, built-
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const port = server.socket.address.getPort();
+    var stop_flag = std.atomic.Value(bool).init(false);
 
     const ServerCtx = struct {
         srv: *std.Io.net.Server,
         io: std.Io,
+        stop: *std.atomic.Value(bool),
         fn run(ctx: @This()) void {
-            var served: usize = 0;
-            while (served < 2) : (served += 1) {
+            while (!ctx.stop.load(.acquire)) {
                 var stream = ctx.srv.accept(ctx.io) catch return;
                 defer stream.close(ctx.io);
+                if (ctx.stop.load(.acquire)) return;
                 var rbuf: [4096]u8 = undefined;
                 var wbuf: [4096]u8 = undefined;
                 var reader = stream.reader(ctx.io, &rbuf);
                 var writer = stream.writer(ctx.io, &wbuf);
                 var http_server = std.http.Server.init(&reader.interface, &writer.interface);
-                var req = http_server.receiveHead() catch return;
+                var req = http_server.receiveHead() catch continue;
                 if (std.mem.eql(u8, req.head.target, "/relay/models")) {
                     req.respond(
-                        \\{"data":[{"id":"gpt-5","context_length":128000,"max_output_tokens":16384,"pricing":{"prompt":"0","completion":"0"}},{"id":"bad\nid"},{"id":"bidi\u202emodel"}]}
+                        \\{"data":[{"id":"gpt-5","context_length":128000,"max_output_tokens":16384,"pricing":{"prompt":"0","completion":"0"}},{"id":"bad\nid"},{"id":"bidi\u202emodel"},{"id":"local model"},{"id":"/leading-slash"}]}
                     , .{
                         .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
                     }) catch {};
@@ -2186,8 +2235,13 @@ test "probeNativeModels preserves explicit 128k/16k limits, zero pricing, built-
         }
     };
 
-    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io }});
-    defer thread.join();
+    const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .stop = &stop_flag }});
+    defer {
+        stop_flag.store(true, .release);
+        const wake = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (wake.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        thread.join();
+    }
 
     // Even with a broken HTTP_PROXY set, loopback HTTP / proxy_policy=.none bypasses it.
     var env = std.process.Environ.Map.init(a);
@@ -2195,7 +2249,7 @@ test "probeNativeModels preserves explicit 128k/16k limits, zero pricing, built-
     const relay_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/relay/models", .{port});
     const openai_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/openai/models", .{port});
 
-    // 1. Custom relay advertising explicit 128k/16k and $0 pricing keeps those values and drops unsafe IDs.
+    // 1. Custom relay advertising explicit 128k/16k and $0 pricing keeps those values and drops unsafe/unroutable IDs.
     const relay_entries = try probeNativeModels(a, io, &env, .{
         .provider = "my-relay",
         .api = .openai_completions,
@@ -2224,4 +2278,181 @@ test "probeNativeModels preserves explicit 128k/16k limits, zero pricing, built-
     try std.testing.expectEqual(Api.openai_responses, openai_entries[0].api);
     try std.testing.expectEqual(@as(u32, 400_000), openai_entries[0].context_window);
     try std.testing.expectEqual(Api.openai_completions, openai_entries[1].api);
+}
+
+test "sync prefers exact built-in limits over cross-provider models.dev and preserves exact zero pricing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    var stop_flag = std.atomic.Value(bool).init(false);
+
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: @This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                if (ctx.stop.load(.acquire)) return;
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch continue;
+                if (std.mem.eql(u8, req.head.target, "/copilot/models")) {
+                    req.respond("{\"data\":[{\"id\":\"gpt-4.1\"}]}", .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                } else if (std.mem.eql(u8, req.head.target, "/relay/models")) {
+                    req.respond("{\"data\":[{\"id\":\"gpt-5\"}]}", .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                } else {
+                    req.respond(
+                        \\{
+                        \\  "openai": {
+                        \\    "models": {
+                        \\      "gpt-4.1": {
+                        \\        "limit": {"context": 1047576, "output": 32768},
+                        \\        "cost": {"input": 2.0, "output": 8.0}
+                        \\      },
+                        \\      "gpt-5": {
+                        \\        "limit": {"context": 400000, "output": 128000},
+                        \\        "cost": {"input": 1.25, "output": 10.0}
+                        \\      }
+                        \\    }
+                        \\  },
+                        \\  "free-relay": {
+                        \\    "models": {
+                        \\      "gpt-5": {
+                        \\        "limit": {"context": 256000, "output": 32000},
+                        \\        "cost": {"input": 0.0, "output": 0.0}
+                        \\      }
+                        \\    }
+                        \\  }
+                        \\}
+                    , .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                }
+            }
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .stop = &stop_flag }});
+    defer {
+        stop_flag.store(true, .release);
+        const wake = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (wake.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        thread.join();
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models-cache.json", .{tmp.sub_path});
+    const abs_cache = try std.fs.path.resolveAlloc(a, &.{ try std.process.currentPathAlloc(io, a), cache_path });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("ZPI_MODELS_CACHE_FILE", abs_cache);
+    const copilot_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/copilot/models", .{port});
+    const relay_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/relay/models", .{port});
+    const md_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/api.json", .{port});
+
+    // 1. Copilot gpt-4.1 gets exact built-in 128k (NOT OpenAI's 1M from models.dev).
+    _ = try sync(a, io, &env, .{
+        .provider_filter = "github-copilot",
+        .include_models_dev = true,
+        .models_dev_url = md_url,
+        .targets = &.{.{
+            .provider = "github-copilot",
+            .api = .openai_completions,
+            .models_url = copilot_url,
+            .credential = "ghu-test",
+            .subscription = true,
+        }},
+    });
+    const after_copilot = loadCache(a, io, &env);
+    const cp_idx = findEntryIndex(after_copilot, "github-copilot", "gpt-4.1").?;
+    try std.testing.expectEqual(@as(u32, 128_000), after_copilot[cp_idx].context_window);
+    try std.testing.expect(after_copilot[cp_idx].cost != null and after_copilot[cp_idx].cost.?.isZero());
+
+    // 2. Exact models.dev match for free-relay/gpt-5 preserves explicit $0 pricing.
+    _ = try sync(a, io, &env, .{
+        .provider_filter = "free-relay",
+        .include_models_dev = true,
+        .models_dev_url = md_url,
+        .targets = &.{.{
+            .provider = "free-relay",
+            .api = .openai_completions,
+            .models_url = relay_url,
+            .credential = "sk-free",
+        }},
+    });
+    const after_relay = loadCache(a, io, &env);
+    const fr_idx = findEntryIndex(after_relay, "free-relay", "gpt-5").?;
+    try std.testing.expectEqual(@as(u32, 256_000), after_relay[fr_idx].context_window);
+    try std.testing.expect(after_relay[fr_idx].cost != null and after_relay[fr_idx].cost.?.isZero());
+
+    // 3. Subsequent ID-only probe of free-relay preserves exact cached $0 pricing and 256k limits.
+    const reprobed = try probeNativeModels(a, io, &env, .{
+        .provider = "free-relay",
+        .api = .openai_completions,
+        .models_url = relay_url,
+        .credential = "sk-free",
+    }, 3_000);
+    try std.testing.expectEqual(@as(usize, 1), reprobed.len);
+    try std.testing.expectEqual(@as(u32, 256_000), reprobed[0].context_window);
+    try std.testing.expect(reprobed[0].cost != null and reprobed[0].cost.?.isZero());
+
+    // 4. With ignore_provider_cache=true (endpoint changed), stale free-relay cache is ignored
+    //    and replaceProviderInCache purges stale free-relay models while keeping github-copilot.
+    const changed = try probeNativeModels(a, io, &env, .{
+        .provider = "free-relay",
+        .api = .openai_completions,
+        .models_url = relay_url,
+        .credential = "sk-free",
+        .ignore_provider_cache = true,
+    }, 3_000);
+    try std.testing.expectEqual(@as(u32, 400_000), changed[0].context_window);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25), changed[0].cost.?.input, 0.001);
+
+    _ = try replaceProviderInCache(a, io, &env, "free-relay", &.{});
+    const purged = loadCache(a, io, &env);
+    try std.testing.expect(findEntryIndex(purged, "free-relay", "gpt-5") == null);
+    try std.testing.expect(findEntryIndex(purged, "github-copilot", "gpt-4.1") != null);
+}
+
+test "parseModelsDevLookup bounds third-party provider IDs and validates selectable model IDs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const long_prov = try a.alloc(u8, 300);
+    @memset(long_prov, 'p');
+    const json_body = try std.fmt.allocPrint(a,
+        \\{{
+        \\  "{s}": {{"models": {{"m1": {{"limit": {{"context": 128000}}}}}}}},
+        \\  "valid-third-party": {{
+        \\    "models": {{
+        \\      "good-model": {{"limit": {{"context": 64000}}}},
+        \\      "space model": {{"limit": {{"context": 64000}}}},
+        \\      "/leading": {{"limit": {{"context": 64000}}}},
+        \\      "trailing/": {{"limit": {{"context": 64000}}}}
+        \\    }}
+        \\  }}
+        \\}}
+    , .{long_prov});
+
+    const entries = try parseModelsDevLookup(a, json_body);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqualStrings("valid-third-party", entries[0].provider);
+    try std.testing.expectEqualStrings("good-model", entries[0].id);
 }

@@ -143,8 +143,9 @@ fn fuzzyMatchWords(token: []const u8, text: []const u8) ?i32 {
 
 /// Multi-token whitespace-separated fuzzy matcher (up to 8 tokens).
 /// Every token must match `id` (full subsequence) or a whitespace-delimited word
-/// in `role`, `preview`, or `search_text` (preventing spurious cross-word letter
-/// matches across long metadata bags).
+/// in `role` or the search haystack (`search_text` when provided, otherwise `preview`).
+/// Preserving the `search_text`-vs-`preview` fallback ensures command menus that
+/// restrict search via `search_text` do not match prose words in `preview`.
 pub fn fuzzyMatchMulti(
     query: []const u8,
     id: []const u8,
@@ -153,6 +154,7 @@ pub fn fuzzyMatchMulti(
     search_text: []const u8,
 ) ?i32 {
     if (query.len == 0) return 0;
+    const hay = if (search_text.len > 0) search_text else preview;
     var tokens = std.mem.tokenizeAny(u8, query, " \t");
     var token_count: usize = 0;
     var total_score: i32 = 0;
@@ -163,8 +165,8 @@ pub fn fuzzyMatchMulti(
         if (id.len > 0) {
             if (fuzzyMatch(token, id)) |s| best = s + 4;
         }
-        if (search_text.len > 0) {
-            if (fuzzyMatchWords(token, search_text)) |s| {
+        if (hay.len > 0) {
+            if (fuzzyMatchWords(token, hay)) |s| {
                 best = if (best) |b| @max(b, s) else s;
             }
         }
@@ -173,17 +175,12 @@ pub fn fuzzyMatchMulti(
                 best = if (best) |b| @max(b, s) else s;
             }
         }
-        if (preview.len > 0) {
-            if (fuzzyMatchWords(token, preview)) |s| {
-                best = if (best) |b| @max(b, s) else s;
-            }
-        }
         total_score += best orelse return null;
     }
     if (token_count == 0) return 0;
     if (token_count > 1) {
         if ((id.len > 0 and std.ascii.findIgnoreCase(id, query) != null) or
-            (search_text.len > 0 and std.ascii.findIgnoreCase(search_text, query) != null))
+            (hay.len > 0 and std.ascii.findIgnoreCase(hay, query) != null))
         {
             total_score += 8;
         }
@@ -1575,4 +1572,46 @@ test "multi-token fuzzy search, right-aligned metadata, counts, placeholder, and
     try std.testing.expect(std.mem.indexOf(u8, inline_24[3], "sonnet-4-5") != null);
     try std.testing.expect(terminal.visibleWidth(inline_24[2]) <= 24);
     try std.testing.expect(terminal.visibleWidth(inline_24[3]) <= 24);
+}
+
+test "explicit search_text prevents command menus from matching description preview words" {
+    const a = std.testing.allocator;
+    // Mirrors `/auth` command menu: `status` is initially selected and mentions "logins" in preview,
+    // while `search_text` is restricted to the menu label.
+    const items = [_]Item{
+        .{
+            .id = "status",
+            .role = "Authentication status",
+            .preview = "Show configured credentials and OAuth logins",
+            .search_text = "Authentication status",
+        },
+        .{
+            .id = "login",
+            .role = "Log in to a provider…",
+            .preview = "Choose a provider and start OAuth login",
+            .search_text = "Log in to a provider…",
+        },
+        .{
+            .id = "logout",
+            .role = "Log out of a provider…",
+            .preview = "Choose a provider and remove its OAuth login",
+            .search_text = "Log out of a provider…",
+        },
+    };
+    const Adapter = struct {
+        fn item(ctx: *const anyopaque, idx: usize) Item {
+            const slice: *const [3]Item = @ptrCast(@alignCast(ctx));
+            return slice[idx];
+        }
+    };
+    const source = Source{ .context = &items, .len = items.len, .active = 0, .initial_selection = 0, .item = Adapter.item };
+    var list = FilteredList.init(a);
+    defer list.deinit();
+    try list.rebuild(source, true);
+    try std.testing.expectEqual(@as(?usize, 0), list.currentItemIndex());
+
+    try list.filter.appendSlice(a, "login");
+    try list.rebuild(source, false);
+    try std.testing.expectEqual(@as(usize, 1), list.indices.items.len);
+    try std.testing.expectEqual(@as(?usize, 1), list.currentItemIndex());
 }
