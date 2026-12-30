@@ -63,6 +63,12 @@ pub const Options = struct {
     presentation: Presentation = .list,
     /// Primary column field ordering for each row.
     primary_field: PrimaryField = .role_first,
+    /// Right-align secondary metadata inside each row when width permits (>= 36 cols).
+    right_align_secondary: bool = false,
+    /// Muted placeholder shown inside the filter bar when the query is empty.
+    filter_placeholder: []const u8 = "",
+    /// Show item count badge `(filtered/total)` or `(total)` next to the title.
+    show_counts: bool = true,
     /// Maximum outer width of the floating drawer in terminal columns.
     /// Clamped to `terminal_cols - 2` when the terminal is narrower.
     max_width: usize = 68,
@@ -122,6 +128,69 @@ pub fn fuzzyMatch(query: []const u8, candidate: []const u8) ?i32 {
     return score;
 }
 
+fn fuzzyMatchWords(token: []const u8, text: []const u8) ?i32 {
+    if (token.len == 0) return 0;
+    if (text.len == 0) return null;
+    var best: ?i32 = null;
+    var words = std.mem.tokenizeAny(u8, text, " \t");
+    while (words.next()) |word| {
+        if (fuzzyMatch(token, word)) |s| {
+            best = if (best) |b| @max(b, s) else s;
+        }
+    }
+    return best;
+}
+
+/// Multi-token whitespace-separated fuzzy matcher (up to 8 tokens).
+/// Every token must match `id` (full subsequence) or a whitespace-delimited word
+/// in `role`, `preview`, or `search_text` (preventing spurious cross-word letter
+/// matches across long metadata bags).
+pub fn fuzzyMatchMulti(
+    query: []const u8,
+    id: []const u8,
+    role: []const u8,
+    preview: []const u8,
+    search_text: []const u8,
+) ?i32 {
+    if (query.len == 0) return 0;
+    var tokens = std.mem.tokenizeAny(u8, query, " \t");
+    var token_count: usize = 0;
+    var total_score: i32 = 0;
+    while (tokens.next()) |token| {
+        if (token_count >= 8) break;
+        token_count += 1;
+        var best: ?i32 = null;
+        if (id.len > 0) {
+            if (fuzzyMatch(token, id)) |s| best = s + 4;
+        }
+        if (search_text.len > 0) {
+            if (fuzzyMatchWords(token, search_text)) |s| {
+                best = if (best) |b| @max(b, s) else s;
+            }
+        }
+        if (role.len > 0) {
+            if (fuzzyMatchWords(token, role)) |s| {
+                best = if (best) |b| @max(b, s) else s;
+            }
+        }
+        if (preview.len > 0) {
+            if (fuzzyMatchWords(token, preview)) |s| {
+                best = if (best) |b| @max(b, s) else s;
+            }
+        }
+        total_score += best orelse return null;
+    }
+    if (token_count == 0) return 0;
+    if (token_count > 1) {
+        if ((id.len > 0 and std.ascii.findIgnoreCase(id, query) != null) or
+            (search_text.len > 0 and std.ascii.findIgnoreCase(search_text, query) != null))
+        {
+            total_score += 8;
+        }
+    }
+    return total_score;
+}
+
 pub const FilteredList = struct {
     allocator: std.mem.Allocator,
     indices: std.ArrayList(usize) = .empty,
@@ -166,19 +235,7 @@ pub const FilteredList = struct {
 
         for (0..source.len) |idx| {
             const it = source.item(source.context, idx);
-            const hay = if (it.search_text.len > 0) it.search_text else it.preview;
-            var best: ?i32 = fuzzyMatch(self.filter.items, hay);
-            if (it.id.len > 0) {
-                if (fuzzyMatch(self.filter.items, it.id)) |id_score| {
-                    best = if (best) |b| @max(b, id_score) else id_score;
-                }
-            }
-            if (it.role.len > 0) {
-                if (fuzzyMatch(self.filter.items, it.role)) |role_score| {
-                    best = if (best) |b| @max(b, role_score) else role_score;
-                }
-            }
-            if (best) |s| {
+            if (fuzzyMatchMulti(self.filter.items, it.id, it.role, it.preview, it.search_text)) |s| {
                 try matches.append(self.allocator, .{ .index = idx, .score = s });
             }
         }
@@ -460,6 +517,20 @@ pub fn run(
             } else if (!in_paste) {
                 switch (active_key) {
                     0x04 => return null,
+                    0x0e => {
+                        if (!confirm_summary and list.indices.items.len > 0) {
+                            const previous = list.selected_pos;
+                            list.selected_pos = @min(list.selected_pos + 1, list.indices.items.len - 1);
+                            dirty = list.selected_pos != previous;
+                        }
+                    },
+                    0x10 => {
+                        if (!confirm_summary and list.indices.items.len > 0) {
+                            const previous = list.selected_pos;
+                            list.selected_pos -|= 1;
+                            dirty = list.selected_pos != previous;
+                        }
+                    },
                     '\r', '\n' => {
                         if (!confirm_summary) {
                             if (list.currentItemIndex()) |idx| {
@@ -623,6 +694,7 @@ const RowLayout = struct {
     tertiary: []const u8,
     secondary_sep: []const u8,
     pad_to_width: bool,
+    right_align_secondary: bool = false,
 };
 
 /// Shared row formatter for both floating drawer cards and inline list views so
@@ -638,6 +710,73 @@ fn appendFormattedRow(
     layout: RowLayout,
 ) !void {
     const start_len = out.items.len;
+    const use_right_align = layout.right_align_secondary and layout.secondary.len > 0 and layout.tertiary.len == 0 and width >= 36;
+    if (use_right_align) {
+        const prefix_w = terminal.visibleWidth(layout.marker) + layout.indent.len;
+        const content_budget = width -| prefix_w;
+        if (content_budget >= 16) {
+            const sec_raw_w = terminal.visibleWidth(layout.secondary);
+            const max_sec_w = @min(sec_raw_w, content_budget / 2);
+            const primary_budget = content_budget -| max_sec_w -| 2;
+
+            var sec_buf: std.ArrayList(u8) = .empty;
+            defer sec_buf.deinit(allocator);
+
+            if (is_selected and th.mode != .none) {
+                try th.appendOpen(out, allocator, theme.Theme.selection_row);
+                _ = try terminal.appendClippedText(out, allocator, layout.marker, width);
+                const left_after_marker = terminal.visibleWidth(out.items[start_len..]);
+                const vis_indent = layout.indent[0..@min(layout.indent.len, width -| left_after_marker)];
+                try out.appendSlice(allocator, vis_indent);
+                _ = try terminal.appendClippedText(out, allocator, layout.primary, primary_budget);
+                const actual_left_w = terminal.visibleWidth(out.items[start_len..]);
+                const avail_for_sec = width -| actual_left_w;
+                if (avail_for_sec > 2) {
+                    const sec_limit = @min(max_sec_w, avail_for_sec -| 2);
+                    const sec_w = try terminal.appendClippedText(&sec_buf, allocator, layout.secondary, sec_limit);
+                    const gap = width -| actual_left_w -| sec_w;
+                    for (0..gap) |_| try out.append(allocator, ' ');
+                    try out.appendSlice(allocator, sec_buf.items);
+                }
+                if (layout.pad_to_width) {
+                    const cw = terminal.visibleWidth(out.items[start_len..]);
+                    for (0..width -| cw) |_| try out.append(allocator, ' ');
+                }
+                try th.appendClose(out, allocator);
+                return;
+            }
+
+            try th.appendOpen(out, allocator, if (is_active) theme.Theme.tool_ok else theme.Theme.muted);
+            _ = try terminal.appendClippedText(out, allocator, layout.marker, width);
+            try th.appendClose(out, allocator);
+
+            const left_after_marker = terminal.visibleWidth(out.items[start_len..]);
+            const vis_indent = layout.indent[0..@min(layout.indent.len, width -| left_after_marker)];
+            try out.appendSlice(allocator, vis_indent);
+
+            try th.appendOpen(out, allocator, if (is_active) theme.Theme.panel_title else theme.Theme.panel_value);
+            _ = try terminal.appendClippedText(out, allocator, layout.primary, primary_budget);
+            try th.appendClose(out, allocator);
+
+            const actual_left_w = terminal.visibleWidth(out.items[start_len..]);
+            const avail_for_sec = width -| actual_left_w;
+            if (avail_for_sec > 2) {
+                const sec_limit = @min(max_sec_w, avail_for_sec -| 2);
+                const sec_w = try terminal.appendClippedText(&sec_buf, allocator, layout.secondary, sec_limit);
+                const gap = width -| actual_left_w -| sec_w;
+                for (0..gap) |_| try out.append(allocator, ' ');
+                try th.appendOpen(out, allocator, theme.Theme.muted);
+                try out.appendSlice(allocator, sec_buf.items);
+                try th.appendClose(out, allocator);
+            }
+            if (layout.pad_to_width) {
+                const cw = terminal.visibleWidth(out.items[start_len..]);
+                for (0..width -| cw) |_| try out.append(allocator, ' ');
+            }
+            return;
+        }
+    }
+
     var remaining = width;
     if (is_selected and th.mode != .none) {
         try th.appendOpen(out, allocator, theme.Theme.selection_row);
@@ -738,6 +877,17 @@ fn drawerLinesAlloc(
     try th.appendOpen(&top, allocator, theme.Theme.panel_title);
     _ = try terminal.appendClippedText(&top, allocator, options.title, title_width);
     try th.appendClose(&top, allocator);
+    if (options.show_counts) {
+        var count_buf: [32]u8 = undefined;
+        const count_str = if (list.filter.items.len > 0)
+            std.fmt.bufPrint(&count_buf, " ({d}/{d})", .{ list.indices.items.len, source.len }) catch ""
+        else
+            std.fmt.bufPrint(&count_buf, " ({d})", .{source.len}) catch "";
+        const used_title = terminal.visibleWidth(top.items);
+        if (count_str.len > 0 and cols >= used_title + count_str.len + 3) {
+            try th.paint(&top, allocator, theme.Theme.muted, count_str);
+        }
+    }
     const hint = if (options.mode == .tree and options.title_hint.len > 0)
         options.title_hint
     else
@@ -762,9 +912,14 @@ fn drawerLinesAlloc(
     try th.paint(&filter_row, allocator, theme.Theme.border, "│");
     const filter_label = if (show_filter_bar) "  Filter  " else "  ";
     try th.paint(&filter_row, allocator, theme.Theme.muted, filter_label);
+    const filter_avail = inner -| terminal.visibleWidth(filter_label);
     if (list.filter.items.len > 0) {
         try th.appendOpen(&filter_row, allocator, theme.Theme.panel_title);
-        _ = try terminal.appendClippedText(&filter_row, allocator, list.filter.items, inner -| terminal.visibleWidth(filter_label));
+        _ = try terminal.appendClippedText(&filter_row, allocator, list.filter.items, filter_avail);
+        try th.appendClose(&filter_row, allocator);
+    } else if (show_filter_bar and options.filter_placeholder.len > 0 and filter_avail > 0) {
+        try th.appendOpen(&filter_row, allocator, theme.Theme.muted);
+        _ = try terminal.appendClippedText(&filter_row, allocator, options.filter_placeholder, filter_avail);
         try th.appendClose(&filter_row, allocator);
     }
     const filter_width = terminal.visibleWidth(filter_row.items);
@@ -795,6 +950,7 @@ fn drawerLinesAlloc(
                 .tertiary = fields.tertiary,
                 .secondary_sep = "  ",
                 .pad_to_width = true,
+                .right_align_secondary = options.right_align_secondary,
             });
         } else if (count == 0 and offset == 0) {
             try th.paint(&content, allocator, theme.Theme.muted, "  No matching items");
@@ -818,17 +974,30 @@ fn drawerLinesAlloc(
         _ = try terminal.appendClippedText(&footer, allocator, options.confirm_prompt.?, cols -| 5);
         try th.appendClose(&footer, allocator);
     } else {
+        const footer_budget = cols -| 6;
+        var scroll_buf: [32]u8 = undefined;
+        const scroll_prefix: []const u8 = if (list.indices.items.len > visible and range[1] > range[0])
+            std.fmt.bufPrint(&scroll_buf, " {d}-{d}/{d} ·", .{ range[0] + 1, range[1], list.indices.items.len }) catch ""
+        else
+            "";
         const footer_hint = if (list.filter.items.len > 0)
             " type to refine · backspace clear"
         else if (options.mode == .tree) blk: {
-            const avail = cols -| 5;
+            const avail = cols -| 5 -| scroll_prefix.len;
             if (avail >= options.footer_full.len) break :blk options.footer_full;
             if (avail >= options.footer_medium.len) break :blk options.footer_medium;
             break :blk options.footer_narrow;
-        } else " type to filter · ↑↓ · enter · esc";
+        } else " type to filter · ↑↓/C-n/p · enter · esc";
         try th.appendOpen(&footer, allocator, theme.Theme.muted);
-        if (options.mode == .tree and list.filter.items.len == 0) try footer.append(allocator, ' ');
-        _ = try terminal.appendClippedText(&footer, allocator, footer_hint, cols -| 6);
+        var rem_footer = footer_budget;
+        if (scroll_prefix.len > 0 and rem_footer > scroll_prefix.len + 6) {
+            rem_footer -= try terminal.appendClippedText(&footer, allocator, scroll_prefix, rem_footer);
+        }
+        if (options.mode == .tree and list.filter.items.len == 0 and rem_footer > 0) {
+            try footer.append(allocator, ' ');
+            rem_footer -= 1;
+        }
+        _ = try terminal.appendClippedText(&footer, allocator, footer_hint, rem_footer);
         try th.appendClose(&footer, allocator);
     }
     const footer_width = terminal.visibleWidth(footer.items);
@@ -865,8 +1034,20 @@ pub fn renderLinesAlloc(
         var row: std.ArrayList(u8) = .empty;
         errdefer row.deinit(allocator);
         try th.appendOpen(&row, allocator, theme.Theme.panel_title);
-        const used = try terminal.appendClippedText(&row, allocator, options.title, width);
+        var used = try terminal.appendClippedText(&row, allocator, options.title, width);
         try th.appendClose(&row, allocator);
+        if (options.show_counts) {
+            var count_buf: [32]u8 = undefined;
+            const count_str = if (list.filter.items.len > 0)
+                std.fmt.bufPrint(&count_buf, " ({d}/{d})", .{ list.indices.items.len, source.len }) catch ""
+            else
+                std.fmt.bufPrint(&count_buf, " ({d})", .{source.len}) catch "";
+            if (count_str.len > 0 and width >= used + count_str.len) {
+                try th.appendOpen(&row, allocator, theme.Theme.muted);
+                used += try terminal.appendClippedText(&row, allocator, count_str, width -| used);
+                try th.appendClose(&row, allocator);
+            }
+        }
         if (options.title_hint.len > 0 and width >= used + options.title_hint.len + 1) {
             try th.appendOpen(&row, allocator, theme.Theme.muted);
             _ = try terminal.appendClippedText(&row, allocator, options.title_hint, width -| used);
@@ -881,9 +1062,15 @@ pub fn renderLinesAlloc(
         try th.appendOpen(&row, allocator, theme.Theme.muted);
         const used = try terminal.appendClippedText(&row, allocator, "Filter: ", width);
         try th.appendClose(&row, allocator);
-        try th.appendOpen(&row, allocator, theme.Theme.panel_title);
-        _ = try terminal.appendClippedText(&row, allocator, list.filter.items, width -| used);
-        try th.appendClose(&row, allocator);
+        if (list.filter.items.len > 0) {
+            try th.appendOpen(&row, allocator, theme.Theme.panel_title);
+            _ = try terminal.appendClippedText(&row, allocator, list.filter.items, width -| used);
+            try th.appendClose(&row, allocator);
+        } else if (options.filter_placeholder.len > 0 and width > used) {
+            try th.appendOpen(&row, allocator, theme.Theme.muted);
+            _ = try terminal.appendClippedText(&row, allocator, options.filter_placeholder, width -| used);
+            try th.appendClose(&row, allocator);
+        }
         try lines.append(allocator, try row.toOwnedSlice(allocator));
     }
 
@@ -915,6 +1102,7 @@ pub fn renderLinesAlloc(
                 .tertiary = tertiary,
                 .secondary_sep = secondary_sep,
                 .pad_to_width = false,
+                .right_align_secondary = options.right_align_secondary,
             });
             try lines.append(allocator, try row.toOwnedSlice(allocator));
         }
@@ -1181,4 +1369,101 @@ test "select_list confirmFits accounts for drawer borders and tree drawer render
     defer a.free(foot_plain);
     try std.testing.expect(std.mem.indexOf(u8, top_plain, "/ filter") != null);
     try std.testing.expect(std.mem.indexOf(u8, foot_plain, "s summarize") != null);
+}
+
+test "multi-token fuzzy search, right-aligned metadata, counts, placeholder, and scroll indicator" {
+    const a = std.testing.allocator;
+    const items = [_]Item{
+        .{
+            .id = "anthropic/claude-sonnet-4-6",
+            .role = "200k · $3/$15 · R V",
+            .search_text = "anthropic/claude-sonnet-4-6 200k reasoning vision",
+        },
+        .{
+            .id = "openai/gpt-5",
+            .role = "400k · $1.25/$10 · R V",
+            .search_text = "openai/gpt-5 400k reasoning vision",
+        },
+        .{
+            .id = "my-relay/中文模型-v2",
+            .role = "128k · custom",
+            .search_text = "my-relay/中文模型-v2 128k custom",
+        },
+    };
+    const Adapter = struct {
+        fn item(ctx: *const anyopaque, idx: usize) Item {
+            const slice: *const [3]Item = @ptrCast(@alignCast(ctx));
+            return slice[idx];
+        }
+    };
+    const source = Source{ .context = &items, .len = items.len, .active = 0, .item = Adapter.item };
+    var list = FilteredList.init(a);
+    defer list.deinit();
+    try list.rebuild(source, true);
+
+    const opts = Options{
+        .title = "Models",
+        .primary_field = .id_first,
+        .right_align_secondary = true,
+        .filter_placeholder = "provider, model, 200k, reasoning...",
+        .max_width = 84,
+        .max_visible = 2,
+    };
+
+    // Unfiltered drawer with scroll range (2 visible of 3) across all 4 theme presets.
+    for ([_]theme.Preset{ .default, .amber, .nord, .catppuccin }) |preset| {
+        const th = theme.Theme.initWithPreset(.truecolor, preset);
+        const drawer = try drawerLinesAlloc(a, source, &list, .{ 0, 2 }, 90, 2, false, true, opts, th);
+        defer {
+            for (drawer) |line| a.free(line);
+            a.free(drawer);
+        }
+        for (drawer) |line| {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+            try std.testing.expectEqual(@as(usize, 84), terminal.visibleWidth(line));
+        }
+        const top_plain = try terminal.stripAnsi(a, drawer[0]);
+        defer a.free(top_plain);
+        const filter_plain = try terminal.stripAnsi(a, drawer[1]);
+        defer a.free(filter_plain);
+        const row0_plain = try terminal.stripAnsi(a, drawer[2]);
+        defer a.free(row0_plain);
+        const foot_plain = try terminal.stripAnsi(a, drawer[drawer.len - 1]);
+        defer a.free(foot_plain);
+        try std.testing.expect(std.mem.indexOf(u8, top_plain, "Models (3)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, filter_plain, "provider, model, 200k") != null);
+        try std.testing.expect(std.mem.indexOf(u8, row0_plain, "anthropic/claude-sonnet-4-6") != null);
+        try std.testing.expect(std.mem.indexOf(u8, row0_plain, "200k · $3/$15 · R V") != null);
+        try std.testing.expect(std.mem.indexOf(u8, foot_plain, "1-2/3") != null);
+    }
+
+    // Multi-token filter ("openai 400k") matches only openai/gpt-5 and updates count badge to (1/3).
+    try list.filter.appendSlice(a, "openai 400k");
+    try list.rebuild(source, false);
+    try std.testing.expectEqual(@as(usize, 1), list.indices.items.len);
+    try std.testing.expectEqual(@as(?usize, 1), list.currentItemIndex());
+    const filtered_drawer = try drawerLinesAlloc(a, source, &list, .{ 0, 1 }, 90, 2, false, true, opts, theme.Theme.init(.truecolor));
+    defer {
+        for (filtered_drawer) |line| a.free(line);
+        a.free(filtered_drawer);
+    }
+    const f_top = try terminal.stripAnsi(a, filtered_drawer[0]);
+    defer a.free(f_top);
+    try std.testing.expect(std.mem.indexOf(u8, f_top, "Models (1/3)") != null);
+    for (filtered_drawer) |line| try std.testing.expectEqual(@as(usize, 84), terminal.visibleWidth(line));
+
+    // CJK right-aligned row in narrow drawer keeps exact width.
+    list.filter.clearRetainingCapacity();
+    try list.filter.appendSlice(a, "custom");
+    try list.rebuild(source, false);
+    try std.testing.expectEqual(@as(usize, 1), list.indices.items.len);
+    const cjk_drawer = try drawerLinesAlloc(a, source, &list, .{ 0, 1 }, 46, 1, false, true, opts, theme.Theme.init(.truecolor));
+    defer {
+        for (cjk_drawer) |line| a.free(line);
+        a.free(cjk_drawer);
+    }
+    for (cjk_drawer) |line| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+        try std.testing.expectEqual(@as(usize, 44), terminal.visibleWidth(line));
+    }
 }

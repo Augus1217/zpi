@@ -148,9 +148,9 @@ pub fn selectAuthProvider(
 
 /// Opens a fuzzy-filterable model picker over `source`.
 /// When `card_drawer` is true (and the terminal is at least 40×12), renders as
-/// a centered floating card capped at 84 terminal columns; otherwise renders an
-/// inline list. Returns a model ref slice borrowed from `source`, or `null`
-/// when canceled or when `source` is empty.
+/// a centered floating card capped at 96 terminal columns with right-aligned
+/// metadata; otherwise renders an inline list. Returns a model ref slice
+/// borrowed from `source`, or `null` when canceled or when `source` is empty.
 pub fn selectModel(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -172,10 +172,12 @@ pub fn selectModel(
         fn item(ctx: *const anyopaque, idx: usize) select_list.Item {
             const self: *const @This() = @ptrCast(@alignCast(ctx));
             const mi = self.src.item(self.src.context, idx);
+            const meta = if (@hasField(@TypeOf(mi), "meta") and mi.meta.len > 0) mi.meta else mi.api;
+            const search = if (@hasField(@TypeOf(mi), "search") and mi.search.len > 0) mi.search else mi.ref;
             return .{
                 .id = mi.ref,
-                .role = mi.api,
-                .search_text = mi.ref,
+                .role = meta,
+                .search_text = search,
                 .is_active = mi.is_active,
             };
         }
@@ -193,13 +195,15 @@ pub fn selectModel(
             .title = "Models",
             .title_hint = "  type to filter",
             .mode = .direct_filter,
-            .footer_full = "Type to filter  Up/Down move  Enter switch  Esc cancel",
+            .footer_full = "Type to filter  Up/Down Ctrl+N/P  Enter switch  Esc cancel",
             .footer_medium = "Filter Up/Down Enter Esc",
             .footer_narrow = "Up/Down Enter Esc",
             .presentation = if (card_drawer) .drawer else .list,
             .primary_field = .id_first,
-            .max_width = 84,
-            .max_visible = 16,
+            .right_align_secondary = true,
+            .filter_placeholder = "provider, model, 200k, reasoning, custom...",
+            .max_width = 96,
+            .max_visible = 18,
         },
         th,
     );

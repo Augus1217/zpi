@@ -134,6 +134,8 @@ pub const default_models_dev_url = "https://models.dev/api.json";
 pub const max_cache_bytes: usize = 8 * 1024 * 1024;
 pub const max_http_response_bytes: usize = 16 * 1024 * 1024;
 pub const max_models_per_provider: usize = 256;
+pub const max_models_dev_lookup_per_provider: usize = 1024;
+pub const max_models_dev_lookup_entries: usize = 16_384;
 
 pub const builtin_providers = [_]ProviderDefaults{
     .{
@@ -328,6 +330,201 @@ pub fn findBuiltinModel(provider: []const u8, model_id: []const u8) ?ModelEntry 
     return null;
 }
 
+/// Strips a leading vendor/namespace prefix (e.g. `anthropic/claude-sonnet-4.5` -> `claude-sonnet-4.5`).
+pub fn stripModelPrefix(id: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, id, '/')) |slash| {
+        if (slash + 1 < id.len) return id[slash + 1 ..];
+    }
+    return id;
+}
+
+fn isDateRange(mm_str: []const u8, dd_str: []const u8) bool {
+    if (mm_str.len != 2 or dd_str.len != 2) return false;
+    for (mm_str) |c| if (!std.ascii.isDigit(c)) return false;
+    for (dd_str) |c| if (!std.ascii.isDigit(c)) return false;
+    const mm = (mm_str[0] - '0') * 10 + (mm_str[1] - '0');
+    const dd = (dd_str[0] - '0') * 10 + (dd_str[1] - '0');
+    return mm >= 1 and mm <= 12 and dd >= 1 and dd <= 31;
+}
+
+/// Strips trailing `-YYYYMMDD` or `-YYYY-MM-DD` release date stamps (20xx) when present.
+pub fn stripTrailingDateStamp(id: []const u8) []const u8 {
+    if (id.len >= 12 and id[id.len - 11] == '-' and
+        id[id.len - 10] == '2' and id[id.len - 9] == '0' and
+        std.ascii.isDigit(id[id.len - 8]) and std.ascii.isDigit(id[id.len - 7]) and
+        id[id.len - 6] == '-' and id[id.len - 3] == '-' and
+        isDateRange(id[id.len - 5 .. id.len - 3], id[id.len - 2 ..]))
+    {
+        return id[0 .. id.len - 11];
+    }
+    if (id.len >= 10 and id[id.len - 9] == '-' and
+        id[id.len - 8] == '2' and id[id.len - 7] == '0' and
+        std.ascii.isDigit(id[id.len - 6]) and std.ascii.isDigit(id[id.len - 5]) and
+        isDateRange(id[id.len - 4 .. id.len - 2], id[id.len - 2 ..]))
+    {
+        return id[0 .. id.len - 9];
+    }
+    return id;
+}
+
+/// Case-insensitive ASCII comparison where `.` and `-` match when both sides are surrounded
+/// by ASCII digits (e.g. `claude-sonnet-4.5` == `claude-sonnet-4-5`).
+pub fn eqlNormalizedVersion(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b, 0..) |ca_raw, cb_raw, i| {
+        const ca = std.ascii.toLower(ca_raw);
+        const cb = std.ascii.toLower(cb_raw);
+        if (ca == cb) continue;
+        if ((ca == '.' and cb == '-') or (ca == '-' and cb == '.')) {
+            if (i > 0 and i + 1 < a.len and
+                std.ascii.isDigit(a[i - 1]) and std.ascii.isDigit(a[i + 1]) and
+                std.ascii.isDigit(b[i - 1]) and std.ascii.isDigit(b[i + 1]))
+            {
+                continue;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Match quality rank between a candidate catalog model ID and a query model ID:
+/// - 4: exact case-insensitive match
+/// - 3: exact case-insensitive match after stripping vendor prefixes (`a/b` -> `b`)
+/// - 2: normalized version separator match (`4.5` <-> `4-5`) on prefix-stripped IDs
+/// - 1: normalized version match after stripping trailing release date stamps (`-YYYYMMDD` / `-YYYY-MM-DD`)
+/// - 0: no match
+pub fn matchModelIdRank(candidate_id: []const u8, query_id: []const u8) u8 {
+    if (candidate_id.len == 0 or query_id.len == 0) return 0;
+    if (std.ascii.eqlIgnoreCase(candidate_id, query_id)) return 4;
+    const cand_base = stripModelPrefix(candidate_id);
+    const query_base = stripModelPrefix(query_id);
+    if (std.ascii.eqlIgnoreCase(cand_base, query_base)) return 3;
+    if (eqlNormalizedVersion(cand_base, query_base)) return 2;
+    const cand_nodate = stripTrailingDateStamp(cand_base);
+    const query_nodate = stripTrailingDateStamp(query_base);
+    if (cand_nodate.len > 0 and query_nodate.len > 0 and eqlNormalizedVersion(cand_nodate, query_nodate)) return 1;
+    return 0;
+}
+
+fn canonicalProviderPriority(provider: []const u8) u8 {
+    const canonical = normalizeProviderAlias(provider);
+    if (std.ascii.eqlIgnoreCase(canonical, "openai") or
+        std.ascii.eqlIgnoreCase(canonical, "anthropic") or
+        std.ascii.eqlIgnoreCase(canonical, "gemini") or
+        std.ascii.eqlIgnoreCase(canonical, "google"))
+        return 3;
+    if (std.ascii.eqlIgnoreCase(canonical, "deepseek") or
+        std.ascii.eqlIgnoreCase(canonical, "xai") or
+        std.ascii.eqlIgnoreCase(canonical, "mistral") or
+        std.ascii.eqlIgnoreCase(canonical, "qwen") or
+        std.ascii.eqlIgnoreCase(canonical, "alibaba") or
+        std.ascii.eqlIgnoreCase(canonical, "zhipu") or
+        std.ascii.eqlIgnoreCase(canonical, "zhipuai") or
+        std.ascii.eqlIgnoreCase(canonical, "moonshot") or
+        std.ascii.eqlIgnoreCase(canonical, "moonshotai") or
+        std.ascii.eqlIgnoreCase(canonical, "minimax") or
+        std.ascii.eqlIgnoreCase(canonical, "cohere") or
+        std.ascii.eqlIgnoreCase(canonical, "meta"))
+        return 2;
+    if (std.ascii.eqlIgnoreCase(canonical, "openrouter") or
+        std.ascii.eqlIgnoreCase(canonical, "vercel") or
+        std.ascii.eqlIgnoreCase(canonical, "togetherai") or
+        std.ascii.eqlIgnoreCase(canonical, "fireworks-ai") or
+        std.ascii.eqlIgnoreCase(canonical, "groq") or
+        std.ascii.eqlIgnoreCase(canonical, "bedrock") or
+        std.ascii.eqlIgnoreCase(canonical, "vertex") or
+        std.ascii.eqlIgnoreCase(canonical, "azure"))
+        return 1;
+    return 0;
+}
+
+const MetadataCandidateScore = struct {
+    rank_tier: u8,
+    has_cost: u8,
+    provider_priority: u8,
+    exact_rank: u8,
+    has_context: u8,
+
+    fn betterThan(self: MetadataCandidateScore, other: MetadataCandidateScore) bool {
+        if (self.rank_tier != other.rank_tier) return self.rank_tier > other.rank_tier;
+        if (self.has_cost != other.has_cost) return self.has_cost > other.has_cost;
+        if (self.provider_priority != other.provider_priority) return self.provider_priority > other.provider_priority;
+        if (self.exact_rank != other.exact_rank) return self.exact_rank > other.exact_rank;
+        return self.has_context > other.has_context;
+    }
+};
+
+/// Finds the best cross-provider metadata match for `model_id` across `entries`.
+/// Prefers non-date-stripped matches, non-zero pricing over subscription `$0` entries,
+/// and canonical first-party providers over aggregators/relays.
+pub fn findModelMetadataById(entries: []const ModelEntry, model_id: []const u8) ?ModelEntry {
+    var best: ?ModelEntry = null;
+    var best_score: MetadataCandidateScore = .{
+        .rank_tier = 0,
+        .has_cost = 0,
+        .provider_priority = 0,
+        .exact_rank = 0,
+        .has_context = 0,
+    };
+    for (entries) |entry| {
+        const rank = matchModelIdRank(entry.id, model_id);
+        if (rank == 0) continue;
+        const score: MetadataCandidateScore = .{
+            .rank_tier = if (rank >= 2) 2 else rank,
+            .has_cost = if (entry.cost != null and !entry.cost.?.isZero()) 1 else 0,
+            .provider_priority = canonicalProviderPriority(entry.provider),
+            .exact_rank = rank,
+            .has_context = if (entry.context_window > 0) 1 else 0,
+        };
+        if (best == null or score.betterThan(best_score)) {
+            best = entry;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+/// Cross-provider metadata lookup against compiled-in `builtin_models`.
+pub fn findBuiltinModelById(model_id: []const u8) ?ModelEntry {
+    return findModelMetadataById(&builtin_models, model_id);
+}
+
+/// Backfills missing/default metadata on `entry` from `source` without altering
+/// `entry.provider`, `entry.id`, or `entry.api`. Returns true when any field changed.
+pub fn enrichEntry(entry: *ModelEntry, source: ModelEntry, is_subscription: bool) bool {
+    var changed = false;
+    if ((entry.context_window == 0 or entry.context_window == 128_000) and
+        source.context_window > 0 and source.context_window != entry.context_window)
+    {
+        entry.context_window = source.context_window;
+        changed = true;
+    }
+    if ((entry.max_tokens == 0 or entry.max_tokens == 16_384) and
+        source.max_tokens > 0 and source.max_tokens != entry.max_tokens)
+    {
+        entry.max_tokens = source.max_tokens;
+        changed = true;
+    }
+    if (!is_subscription and (entry.cost == null or entry.cost.?.isZero())) {
+        if (source.cost) |c| {
+            if (!c.isZero()) {
+                entry.cost = c;
+                changed = true;
+            }
+        }
+    }
+    if (!entry.reasoning and source.reasoning) {
+        entry.reasoning = true;
+        changed = true;
+    }
+    if (!entry.vision and source.vision) {
+        entry.vision = true;
+        changed = true;
+    }
+    return changed;
+}
+
 pub fn resolveEnvApiKey(defaults: ProviderDefaults, env: *const std.process.Environ.Map) ?[]const u8 {
     for (defaults.env_keys) |env_name| {
         if (env.get(env_name)) |val| {
@@ -485,13 +682,13 @@ pub fn sync(
     var report: SyncReport = .{};
     var warnings: std.ArrayList([]const u8) = .empty;
     var merged: std.ArrayList(ModelEntry) = .empty;
+    const canonical_filter = if (opts.provider_filter) |f| normalizeProviderAlias(f) else null;
 
     // Seed with existing cache for providers not being refreshed when filtering.
-    if (opts.provider_filter) |filter| {
-        const canonical_filter = normalizeProviderAlias(filter);
+    if (canonical_filter) |filter| {
         const existing = loadCache(allocator, io, env);
         for (existing) |item| {
-            if (!std.mem.eql(u8, item.provider, canonical_filter)) {
+            if (!std.mem.eql(u8, item.provider, filter)) {
                 try upsertModel(allocator, &merged, item);
             }
         }
@@ -499,8 +696,8 @@ pub fn sync(
 
     // 1. Native provider `/models` endpoints first.
     for (opts.targets) |target| {
-        if (opts.provider_filter) |filter| {
-            if (!std.mem.eql(u8, target.provider, normalizeProviderAlias(filter))) continue;
+        if (canonical_filter) |filter| {
+            if (!std.mem.eql(u8, target.provider, filter)) continue;
         }
         const native_entries = fetchNativeModels(allocator, io, env, target) catch |err| {
             try warnings.append(allocator, try std.fmt.allocPrint(allocator, "native /models sync failed for {s}: {s}", .{ target.provider, @errorName(err) }));
@@ -510,56 +707,70 @@ pub fn sync(
             report.native_providers += 1;
             report.native_models += native_entries.len;
             for (native_entries) |entry| {
-                var enriched = entry;
-                if (findBuiltinModel(entry.provider, entry.id)) |b| {
-                    if (enriched.context_window == 0) enriched.context_window = b.context_window;
-                    if (enriched.max_tokens == 0) enriched.max_tokens = b.max_tokens;
-                    if (enriched.cost == null) enriched.cost = b.cost;
-                    enriched.reasoning = enriched.reasoning or b.reasoning;
-                    enriched.vision = enriched.vision or b.vision;
-                }
-                if (target.subscription and enriched.cost == null) {
-                    enriched.cost = .{};
-                }
-                try upsertModel(allocator, &merged, enriched);
+                try upsertModel(allocator, &merged, entry);
             }
         }
     }
 
-    // 2. Optional `models.dev/api.json` enrichment and catalog expansion.
+    // 2. Optional `models.dev/api.json` enrichment (including cross-provider ID matching
+    //    for custom relays) and curated built-in catalog expansion.
     if (opts.include_models_dev) {
         const body = httpGetJson(allocator, io, env, opts.models_dev_url, &.{}) catch |err| blk: {
             try warnings.append(allocator, try std.fmt.allocPrint(allocator, "models.dev fetch failed: {s}", .{@errorName(err)}));
             break :blk null;
         };
         if (body) |json_bytes| {
-            const md_entries = parseModelsDevCatalog(allocator, json_bytes, opts.provider_filter) catch |err| blk: {
+            const md_lookup = parseModelsDevLookup(allocator, json_bytes) catch |err| blk: {
                 try warnings.append(allocator, try std.fmt.allocPrint(allocator, "models.dev parse failed: {s}", .{@errorName(err)}));
                 break :blk &[_]ModelEntry{};
             };
-            for (md_entries) |md_entry| {
-                if (findEntryIndex(merged.items, md_entry.provider, md_entry.id)) |idx| {
-                    // Enrich natively discovered model with pricing/limits from models.dev.
-                    var existing_entry = &merged.items[idx];
-                    const prov_defaults = findProvider(existing_entry.provider);
-                    const is_sub = if (prov_defaults) |d| d.subscription else false;
-                    if (existing_entry.context_window == 0 or existing_entry.context_window == 128_000) {
-                        if (md_entry.context_window > 0) existing_entry.context_window = md_entry.context_window;
+            const md_curated = if (md_lookup.len > 0)
+                parseModelsDevCatalog(allocator, json_bytes, opts.provider_filter) catch &[_]ModelEntry{}
+            else
+                &[_]ModelEntry{};
+
+            // 2a. Enrich every model in refresh scope (native built-in or custom provider).
+            if (md_lookup.len > 0) {
+                for (merged.items) |*existing_entry| {
+                    if (canonical_filter) |filter| {
+                        if (!std.mem.eql(u8, existing_entry.provider, filter)) continue;
                     }
-                    if (existing_entry.max_tokens == 0 or existing_entry.max_tokens == 16_384) {
-                        if (md_entry.max_tokens > 0) existing_entry.max_tokens = md_entry.max_tokens;
+                    const is_sub = providerIsSubscription(existing_entry.provider, opts.targets);
+                    const matched: ?ModelEntry = if (findEntryIndex(md_curated, existing_entry.provider, existing_entry.id)) |idx|
+                        md_curated[idx]
+                    else if (findEntryIndex(md_lookup, existing_entry.provider, existing_entry.id)) |idx|
+                        md_lookup[idx]
+                    else
+                        findModelMetadataById(md_lookup, existing_entry.id);
+                    if (matched) |m| {
+                        if (enrichEntry(existing_entry, m, is_sub)) {
+                            report.models_dev_enriched += 1;
+                        }
                     }
-                    if (!is_sub and (existing_entry.cost == null or existing_entry.cost.?.isZero())) {
-                        if (md_entry.cost) |c| existing_entry.cost = c;
-                    }
-                    existing_entry.reasoning = existing_entry.reasoning or md_entry.reasoning;
-                    existing_entry.vision = existing_entry.vision or md_entry.vision;
-                    report.models_dev_enriched += 1;
-                } else {
+                }
+            }
+
+            // 2b. Add curated models.dev entries not already discovered natively.
+            for (md_curated) |md_entry| {
+                if (findEntryIndex(merged.items, md_entry.provider, md_entry.id) == null) {
                     try upsertModel(allocator, &merged, md_entry);
                     report.models_dev_added += 1;
                 }
             }
+        }
+    }
+
+    // 3. Offline compiled-in fallback enrichment for anything still missing metadata.
+    for (merged.items) |*existing_entry| {
+        if (canonical_filter) |filter| {
+            if (!std.mem.eql(u8, existing_entry.provider, filter)) continue;
+        }
+        const is_sub = providerIsSubscription(existing_entry.provider, opts.targets);
+        if (findBuiltinModel(existing_entry.provider, existing_entry.id) orelse findBuiltinModelById(existing_entry.id)) |b| {
+            _ = enrichEntry(existing_entry, b, is_sub);
+        }
+        if (is_sub and existing_entry.cost == null) {
+            existing_entry.cost = .{};
         }
     }
 
@@ -569,11 +780,146 @@ pub fn sync(
     return report;
 }
 
+fn providerIsSubscription(provider: []const u8, targets: []const ProviderSyncTarget) bool {
+    if (findProvider(provider)) |d| return d.subscription;
+    for (targets) |t| {
+        if (std.mem.eql(u8, t.provider, provider)) return t.subscription;
+    }
+    return false;
+}
+
+/// Merges `entries` into the existing `~/.zpi/agent/models-cache.json` without dropping
+/// unrelated providers and writes atomically.
+pub fn mergeIntoCache(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    entries: []const ModelEntry,
+) ![]const u8 {
+    var merged: std.ArrayList(ModelEntry) = .empty;
+    const existing = loadCache(allocator, io, env);
+    for (existing) |item| {
+        try upsertModel(allocator, &merged, item);
+    }
+    for (entries) |entry| {
+        var next = entry;
+        if (findEntryIndex(merged.items, entry.provider, entry.id)) |idx| {
+            const is_sub = if (findProvider(entry.provider)) |d| d.subscription else false;
+            _ = enrichEntry(&next, merged.items[idx], is_sub);
+        }
+        try upsertModel(allocator, &merged, next);
+    }
+    return try saveCache(allocator, io, env, merged.items);
+}
+
+/// Probes a provider's native `/models` endpoint with a hard wall-clock timeout and
+/// enriches discovered models offline from local cache + compiled-in catalog metadata.
+pub fn probeNativeModels(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    target: ProviderSyncTarget,
+    timeout_ms: u64,
+) ![]ModelEntry {
+    if (timeout_ms == 0) return error.InvalidTimeout;
+    var probe_arena = std.heap.ArenaAllocator.init(allocator);
+    defer probe_arena.deinit();
+
+    var abort_socket: AbortSocket = .{};
+    const Completion = union(enum) {
+        fetch: anyerror![]ModelEntry,
+        timer: std.Io.Cancelable!void,
+    };
+    const Helpers = struct {
+        fn runFetch(
+            a: std.mem.Allocator,
+            task_io: std.Io,
+            task_env: *const std.process.Environ.Map,
+            task_target: ProviderSyncTarget,
+            socket: *AbortSocket,
+        ) anyerror![]ModelEntry {
+            return fetchNativeModelsWithAbort(a, task_io, task_env, task_target, socket);
+        }
+        fn runTimer(task_io: std.Io, ms: u64) std.Io.Cancelable!void {
+            try task_io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
+        }
+    };
+
+    var storage: [2]Completion = undefined;
+    var select = std.Io.Select(Completion).init(io, &storage);
+    defer select.cancelDiscard();
+    try select.concurrent(.timer, Helpers.runTimer, .{ io, timeout_ms });
+    try select.concurrent(.fetch, Helpers.runFetch, .{ probe_arena.allocator(), io, env, target, &abort_socket });
+
+    const fetched = switch (try select.await()) {
+        .fetch => |res| try res,
+        .timer => |res| {
+            abort_socket.abort(io);
+            try res;
+            return error.ProbeTimeout;
+        },
+    };
+
+    const cached = loadCache(probe_arena.allocator(), io, env);
+    const out = try allocator.alloc(ModelEntry, fetched.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (out[0..initialized]) |entry| {
+            allocator.free(entry.provider);
+            allocator.free(entry.id);
+        }
+        allocator.free(out);
+    }
+
+    for (fetched, 0..) |entry, i| {
+        var enriched = entry;
+        if (findEntryIndex(cached, enriched.provider, enriched.id)) |idx| {
+            _ = enrichEntry(&enriched, cached[idx], target.subscription);
+        } else if (findModelMetadataById(cached, enriched.id)) |cm| {
+            _ = enrichEntry(&enriched, cm, target.subscription);
+        }
+        if (findBuiltinModel(enriched.provider, enriched.id)) |bm| {
+            _ = enrichEntry(&enriched, bm, target.subscription);
+        } else if (findBuiltinModelById(enriched.id)) |bm| {
+            _ = enrichEntry(&enriched, bm, target.subscription);
+        }
+        if (target.subscription and enriched.cost == null) {
+            enriched.cost = .{};
+        }
+        const dup_provider = try allocator.dupe(u8, enriched.provider);
+        errdefer allocator.free(dup_provider);
+        const dup_id = try allocator.dupe(u8, enriched.id);
+        out[i] = .{
+            .provider = dup_provider,
+            .id = dup_id,
+            .api = enriched.api,
+            .context_window = enriched.context_window,
+            .max_tokens = enriched.max_tokens,
+            .cost = enriched.cost,
+            .reasoning = enriched.reasoning,
+            .vision = enriched.vision,
+            .source = enriched.source,
+        };
+        initialized = i + 1;
+    }
+    return out;
+}
+
 pub fn fetchNativeModels(
     allocator: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
     target: ProviderSyncTarget,
+) ![]ModelEntry {
+    return fetchNativeModelsWithAbort(allocator, io, env, target, null);
+}
+
+fn fetchNativeModelsWithAbort(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    target: ProviderSyncTarget,
+    abort_socket: ?*AbortSocket,
 ) ![]ModelEntry {
     var headers: std.ArrayList(std.http.Header) = .empty;
     defer headers.deinit(allocator);
@@ -611,7 +957,7 @@ pub fn fetchNativeModels(
         try headers.append(allocator, h);
     }
 
-    const body = try httpGetJson(allocator, io, env, target.models_url, headers.items);
+    const body = try httpGetJsonWithAbort(allocator, io, env, target.models_url, headers.items, abort_socket);
     return switch (target.api) {
         .gemini_generate_content => try parseGeminiModelsResponse(allocator, target.provider, body),
         .anthropic_messages => try parseOpenAiLikeModelsResponse(allocator, target.provider, .anthropic_messages, body),
@@ -734,6 +1080,66 @@ pub fn parseGeminiModelsResponse(
     return out.toOwnedSlice(allocator);
 }
 
+fn parseModelsDevEntry(
+    allocator: std.mem.Allocator,
+    provider_id: []const u8,
+    api: Api,
+    is_subscription: bool,
+    model_id: []const u8,
+    m_val: std.json.Value,
+) !ModelEntry {
+    var ctx_window: u32 = 128_000;
+    var max_tokens: u32 = 16_384;
+    if (m_val.object.get("limit")) |lim| {
+        if (lim == .object) {
+            if (jsonU32(lim, "context")) |c| if (c > 0) {
+                ctx_window = c;
+            };
+            if (jsonU32(lim, "output")) |o| if (o > 0) {
+                max_tokens = o;
+            };
+        }
+    }
+
+    const cost: ?ModelCost = if (is_subscription)
+        ModelCost{}
+    else if (m_val.object.get("cost")) |c_val|
+        parseModelsDevCost(c_val)
+    else
+        null;
+
+    var reasoning = jsonBool(m_val, "reasoning") orelse false;
+    var vision = false;
+    if (m_val.object.get("capabilities")) |caps| {
+        if (caps == .object) {
+            if (jsonBool(caps, "reasoning")) |r| reasoning = reasoning or r;
+        }
+    }
+    if (m_val.object.get("modalities")) |mods| {
+        if (mods == .object) {
+            if (mods.object.get("input")) |inp| {
+                if (inp == .array) {
+                    for (inp.array.items) |mod| {
+                        if (mod == .string and std.mem.eql(u8, mod.string, "image")) vision = true;
+                    }
+                }
+            }
+        }
+    }
+
+    return .{
+        .provider = try allocator.dupe(u8, provider_id),
+        .id = try allocator.dupe(u8, model_id),
+        .api = api,
+        .context_window = ctx_window,
+        .max_tokens = max_tokens,
+        .cost = cost,
+        .reasoning = reasoning,
+        .vision = vision,
+        .source = .cache,
+    };
+}
+
 /// Parses `models.dev/api.json` supporting both classic flat `cost` and nested
 /// `cost.text.{input,output}` schemas, mapping known providers to Zpi names.
 pub fn parseModelsDevCatalog(
@@ -769,59 +1175,78 @@ pub fn parseModelsDevCatalog(
             // For openai-codex, only pick codex models from models.dev's `openai` provider.
             if (std.mem.eql(u8, prov.id, "openai-codex") and std.ascii.findIgnoreCase(model_id, "codex") == null) continue;
 
-            var ctx_window: u32 = 128_000;
-            var max_tokens: u32 = 16_384;
-            if (m_val.object.get("limit")) |lim| {
-                if (lim == .object) {
-                    if (jsonU32(lim, "context")) |c| if (c > 0) {
-                        ctx_window = c;
-                    };
-                    if (jsonU32(lim, "output")) |o| if (o > 0) {
-                        max_tokens = o;
-                    };
-                }
-            }
-
-            const cost: ?ModelCost = if (prov.subscription)
-                ModelCost{}
-            else if (m_val.object.get("cost")) |c_val|
-                parseModelsDevCost(c_val)
-            else
-                null;
-
-            var reasoning = jsonBool(m_val, "reasoning") orelse false;
-            var vision = false;
-            if (m_val.object.get("capabilities")) |caps| {
-                if (caps == .object) {
-                    if (jsonBool(caps, "reasoning")) |r| reasoning = reasoning or r;
-                }
-            }
-            if (m_val.object.get("modalities")) |mods| {
-                if (mods == .object) {
-                    if (mods.object.get("input")) |inp| {
-                        if (inp == .array) {
-                            for (inp.array.items) |mod| {
-                                if (mod == .string and std.mem.eql(u8, mod.string, "image")) vision = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            try out.append(allocator, .{
-                .provider = try allocator.dupe(u8, prov.id),
-                .id = try allocator.dupe(u8, model_id),
-                .api = prov.api,
-                .context_window = ctx_window,
-                .max_tokens = max_tokens,
-                .cost = cost,
-                .reasoning = reasoning,
-                .vision = vision,
-                .source = .cache,
-            });
+            try out.append(allocator, try parseModelsDevEntry(allocator, prov.id, prov.api, prov.subscription, model_id, m_val));
             count += 1;
         }
     }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Parses ALL providers from `models.dev/api.json` (bounded to `max_models_dev_lookup_entries`)
+/// so custom relays/proxies can enrich discovered models by cross-provider model ID lookup.
+pub fn parseModelsDevLookup(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+) ![]ModelEntry {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false }) catch return error.InvalidModelsResponse;
+    if (parsed.value != .object) return error.InvalidModelsResponse;
+
+    var out: std.ArrayList(ModelEntry) = .empty;
+    var visited_keys: std.StringHashMapUnmanaged(void) = .empty;
+    defer visited_keys.deinit(allocator);
+
+    // Scan canonical built-in provider keys first so flagship metadata is never truncated.
+    for (builtin_providers) |prov| {
+        if (out.items.len >= max_models_dev_lookup_entries) break;
+        const md_key = prov.models_dev_key orelse prov.id;
+        if (visited_keys.contains(md_key)) continue;
+        try visited_keys.put(allocator, md_key, {});
+        const prov_obj = parsed.value.object.get(md_key) orelse continue;
+        if (prov_obj != .object) continue;
+        const models_val = prov_obj.object.get("models") orelse continue;
+        if (models_val != .object) continue;
+
+        const canonical_prov = normalizeProviderAlias(md_key);
+        const is_sub = std.mem.eql(u8, canonical_prov, "github-copilot") or std.mem.eql(u8, canonical_prov, "opencode-go");
+        var count: usize = 0;
+        var it = models_val.object.iterator();
+        while (it.next()) |kv| {
+            if (count >= max_models_dev_lookup_per_provider or out.items.len >= max_models_dev_lookup_entries) break;
+            const model_id = kv.key_ptr.*;
+            if (model_id.len == 0 or model_id.len > 256) continue;
+            const m_val = kv.value_ptr.*;
+            if (m_val != .object) continue;
+            try out.append(allocator, try parseModelsDevEntry(allocator, canonical_prov, prov.api, is_sub, model_id, m_val));
+            count += 1;
+        }
+    }
+
+    // Scan remaining third-party providers (e.g. xai, mistral, qwen, zhipu, moonshot, etc.).
+    var pit = parsed.value.object.iterator();
+    while (pit.next()) |pkv| {
+        if (out.items.len >= max_models_dev_lookup_entries) break;
+        const prov_key = pkv.key_ptr.*;
+        if (prov_key.len == 0 or visited_keys.contains(prov_key)) continue;
+        const prov_obj = pkv.value_ptr.*;
+        if (prov_obj != .object) continue;
+        const models_val = prov_obj.object.get("models") orelse continue;
+        if (models_val != .object) continue;
+
+        const canonical_prov = normalizeProviderAlias(prov_key);
+        const is_sub = std.mem.eql(u8, canonical_prov, "github-copilot") or std.mem.eql(u8, canonical_prov, "opencode-go");
+        var count: usize = 0;
+        var it = models_val.object.iterator();
+        while (it.next()) |kv| {
+            if (count >= max_models_dev_lookup_per_provider or out.items.len >= max_models_dev_lookup_entries) break;
+            const model_id = kv.key_ptr.*;
+            if (model_id.len == 0 or model_id.len > 256) continue;
+            const m_val = kv.value_ptr.*;
+            if (m_val != .object) continue;
+            try out.append(allocator, try parseModelsDevEntry(allocator, canonical_prov, .openai_completions, is_sub, model_id, m_val));
+            count += 1;
+        }
+    }
+
     return out.toOwnedSlice(allocator);
 }
 
@@ -926,12 +1351,54 @@ fn isRedirectStatus(status: u16) bool {
     return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
 }
 
+const AbortSocket = struct {
+    mutex: std.Io.Mutex = .init,
+    stream: ?std.Io.net.Stream = null,
+    aborted: bool = false,
+
+    fn set(self: *AbortSocket, io: std.Io, stream: std.Io.net.Stream) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.aborted) {
+            stream.shutdown(io, .both) catch {};
+            return;
+        }
+        self.stream = stream;
+    }
+
+    fn clear(self: *AbortSocket, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.stream = null;
+    }
+
+    fn abort(self: *AbortSocket, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.aborted = true;
+        if (self.stream) |stream| {
+            stream.shutdown(io, .both) catch {};
+        }
+    }
+};
+
 fn httpGetJson(
     allocator: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
     url: []const u8,
     headers: []const std.http.Header,
+) ![]u8 {
+    return httpGetJsonWithAbort(allocator, io, env, url, headers, null);
+}
+
+fn httpGetJsonWithAbort(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    url: []const u8,
+    headers: []const std.http.Header,
+    abort_socket: ?*AbortSocket,
 ) ![]u8 {
     try http_headers.validateAll(headers);
     const same_origin_only = redirectsRequireSameOrigin(headers);
@@ -952,6 +1419,10 @@ fn httpGetJson(
             .redirect_behavior = .unhandled,
         });
         defer req.deinit();
+        if (abort_socket) |as| {
+            if (req.connection) |conn| as.set(io, conn.stream_reader.stream);
+        }
+        defer if (abort_socket) |as| as.clear(io);
         try req.sendBodiless();
 
         var redirect_buf: [8192]u8 = undefined;
@@ -1354,4 +1825,219 @@ test "catalog blocks cross-origin redirects whenever any extra header is present
     try std.testing.expect(std.mem.indexOf(u8, plain_body.?, "target-model") != null);
     try std.testing.expectEqual(@as(usize, 1), target_state.hits.load(.monotonic));
     try std.testing.expect(!target_state.saw_token.load(.monotonic));
+}
+
+test "cross-provider model ID matching prefers paid canonical providers over subscription defaults" {
+    try std.testing.expectEqualStrings("claude-sonnet-4.5", stripModelPrefix("anthropic/claude-sonnet-4.5"));
+    try std.testing.expectEqualStrings("claude-sonnet-4-5", stripTrailingDateStamp("claude-sonnet-4-5-20250929"));
+    try std.testing.expectEqualStrings("gpt-4o", stripTrailingDateStamp("gpt-4o-2024-11-20"));
+    try std.testing.expect(eqlNormalizedVersion("claude-sonnet-4.5", "claude-sonnet-4-5"));
+    try std.testing.expect(!eqlNormalizedVersion("gpt-4-turbo", "gpt-4.turbo"));
+
+    const gpt41 = findBuiltinModelById("gpt-4.1").?;
+    try std.testing.expectEqualStrings("openai", gpt41.provider);
+    try std.testing.expectEqual(@as(u32, 1_047_576), gpt41.context_window);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), gpt41.cost.?.input, 0.001);
+
+    const sonnet = findBuiltinModelById("claude-sonnet-4.5").?;
+    try std.testing.expectEqualStrings("anthropic", sonnet.provider);
+    try std.testing.expectEqual(@as(u32, 200_000), sonnet.context_window);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), sonnet.cost.?.input, 0.001);
+    try std.testing.expect(sonnet.reasoning);
+    try std.testing.expect(sonnet.vision);
+
+    const dated = findBuiltinModelById("anthropic/claude-sonnet-4-5-20250929").?;
+    try std.testing.expectEqualStrings("anthropic", dated.provider);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), dated.cost.?.input, 0.001);
+}
+
+test "sync enriches custom relay models from models.dev across prefixes, dot/hyphen aliases, and dates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        fn run(ctx: @This()) void {
+            var served: usize = 0;
+            while (served < 2) : (served += 1) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch return;
+                if (std.mem.eql(u8, req.head.target, "/v1/models")) {
+                    req.respond(
+                        \\{"data":[{"id":"grok-4"},{"id":"anthropic/claude-sonnet-4-5"},{"id":"claude-sonnet-4.5"},{"id":"claude-sonnet-4-5-20250929"}]}
+                    , .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                } else {
+                    req.respond(
+                        \\{
+                        \\  "anthropic": {
+                        \\    "models": {
+                        \\      "claude-sonnet-4-5": {
+                        \\        "limit": {"context": 200000, "output": 64000},
+                        \\        "cost": {"input": 3.0, "output": 15.0, "cache_read": 0.3},
+                        \\        "reasoning": true,
+                        \\        "modalities": {"input": ["text", "image"]}
+                        \\      }
+                        \\    }
+                        \\  },
+                        \\  "xai": {
+                        \\    "models": {
+                        \\      "grok-4": {
+                        \\        "limit": {"context": 256000, "output": 32000},
+                        \\        "cost": {"input": 3.0, "output": 15.0},
+                        \\        "reasoning": true
+                        \\      }
+                        \\    }
+                        \\  }
+                        \\}
+                    , .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                }
+            }
+        }
+    };
+
+    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io }});
+    defer thread.join();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cache_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models-cache.json", .{tmp.sub_path});
+    const abs_cache = try std.fs.path.resolveAlloc(a, &.{ try std.process.currentPathAlloc(io, a), cache_path });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("ZPI_MODELS_CACHE_FILE", abs_cache);
+    const native_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/models", .{port});
+    const md_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/api.json", .{port});
+
+    const report = try sync(a, io, &env, .{
+        .provider_filter = "my-relay",
+        .include_models_dev = true,
+        .models_dev_url = md_url,
+        .targets = &.{.{
+            .provider = "my-relay",
+            .api = .openai_completions,
+            .models_url = native_url,
+            .credential = "sk-relay",
+        }},
+    });
+
+    try std.testing.expectEqual(@as(usize, 1), report.native_providers);
+    try std.testing.expectEqual(@as(usize, 4), report.native_models);
+    try std.testing.expectEqual(@as(usize, 4), report.models_dev_enriched);
+    try std.testing.expectEqual(@as(usize, 0), report.models_dev_added);
+    try std.testing.expectEqual(@as(usize, 4), report.total_cached);
+
+    const reloaded = loadCache(a, io, &env);
+    try std.testing.expectEqual(@as(usize, 4), reloaded.len);
+
+    const grok_idx = findEntryIndex(reloaded, "my-relay", "grok-4").?;
+    try std.testing.expectEqual(@as(u32, 256_000), reloaded[grok_idx].context_window);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), reloaded[grok_idx].cost.?.input, 0.001);
+    try std.testing.expect(reloaded[grok_idx].reasoning);
+
+    for ([_][]const u8{ "anthropic/claude-sonnet-4-5", "claude-sonnet-4.5", "claude-sonnet-4-5-20250929" }) |mid| {
+        const idx = findEntryIndex(reloaded, "my-relay", mid).?;
+        try std.testing.expectEqual(Api.openai_completions, reloaded[idx].api);
+        try std.testing.expectEqual(@as(u32, 200_000), reloaded[idx].context_window);
+        try std.testing.expectEqual(@as(u32, 64_000), reloaded[idx].max_tokens);
+        try std.testing.expectApproxEqAbs(@as(f64, 3.0), reloaded[idx].cost.?.input, 0.001);
+        try std.testing.expect(reloaded[idx].reasoning);
+        try std.testing.expect(reloaded[idx].vision);
+    }
+}
+
+test "probeNativeModels discovers models, enriches offline, and enforces timeout" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const State = struct {
+        saw_bearer: std.atomic.Value(bool) = .init(false),
+    };
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        state: *State,
+        fn run(ctx: @This()) void {
+            var served: usize = 0;
+            while (served < 2) : (served += 1) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch return;
+                if (std.mem.eql(u8, req.head.target, "/v1/models")) {
+                    var headers = req.iterateHeaders();
+                    while (headers.next()) |h| {
+                        if (std.ascii.eqlIgnoreCase(h.name, "authorization") and std.mem.eql(u8, h.value, "Bearer sk-probe")) {
+                            ctx.state.saw_bearer.store(true, .monotonic);
+                        }
+                    }
+                    req.respond("{\"data\":[{\"id\":\"claude-sonnet-4-6\"},{\"id\":\"custom-local-7b\"}]}", .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                } else {
+                    ctx.io.sleep(.fromMilliseconds(800), .awake) catch {};
+                }
+            }
+        }
+    };
+
+    var state: State = .{};
+    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .state = &state }});
+    defer thread.join();
+
+    var env = std.process.Environ.Map.init(a);
+    const fast_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/models", .{port});
+    const slow_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/slow", .{port});
+
+    const entries = try probeNativeModels(a, io, &env, .{
+        .provider = "my-relay",
+        .api = .openai_completions,
+        .models_url = fast_url,
+        .credential = "sk-probe",
+    }, 3_000);
+    try std.testing.expect(state.saw_bearer.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings("claude-sonnet-4-6", entries[0].id);
+    try std.testing.expectEqual(@as(u32, 200_000), entries[0].context_window);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), entries[0].cost.?.input, 0.001);
+    try std.testing.expect(entries[0].reasoning);
+    try std.testing.expect(entries[0].vision);
+    try std.testing.expectEqualStrings("custom-local-7b", entries[1].id);
+    try std.testing.expectEqual(@as(u32, 128_000), entries[1].context_window);
+    try std.testing.expect(entries[1].cost == null);
+
+    try std.testing.expectError(error.ProbeTimeout, probeNativeModels(a, io, &env, .{
+        .provider = "my-relay",
+        .api = .openai_completions,
+        .models_url = slow_url,
+        .credential = "sk-probe",
+    }, 150));
 }

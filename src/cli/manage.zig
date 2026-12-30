@@ -1146,6 +1146,11 @@ fn sanitizePluginId(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
+const OnboardingOptions = struct {
+    explicit_init: bool = false,
+    probe_models: bool = true,
+};
+
 /// Explicit `zpi init` interactive setup wizard (can be re-run anytime).
 pub fn runInit(
     io: std.Io,
@@ -1156,13 +1161,29 @@ pub fn runInit(
     args: []const [:0]const u8,
     writer: *std.Io.Writer,
 ) !void {
+    return runInitWithOptions(io, a, launch_cwd, env, input_file, args, writer, .{
+        .explicit_init = true,
+        .probe_models = true,
+    });
+}
+
+fn runInitWithOptions(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    input_file: std.Io.File,
+    args: []const [:0]const u8,
+    writer: *std.Io.Writer,
+    opts: OnboardingOptions,
+) !void {
     if (args.len > 0) {
         if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) {
             try writer.writeAll(comptime formatHelp(
                 \\Usage: {[cmd]s} init
                 \\
                 \\Interactive setup wizard to configure a provider credential (API key or OAuth),
-                \\choose a default model, and check OS sandbox availability.
+                \\auto-discover models via /models, choose a default model, and check OS sandbox availability.
                 \\
                 \\Credentials are stored in ~/.zpi/{[profile]s}/auth.json (mode 0600) and defaults in
                 \\~/.zpi/{[profile]s}/settings.json.
@@ -1172,7 +1193,7 @@ pub fn runInit(
         }
         return error.InvalidManageArguments;
     }
-    const ok = try runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, true);
+    const ok = try runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, opts);
     if (!ok) {
         try writer.writeAll("Setup canceled.\n");
     }
@@ -1189,7 +1210,10 @@ pub fn runFirstRunOnboarding(
     input_file: std.Io.File,
     writer: *std.Io.Writer,
 ) !bool {
-    return runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, false);
+    return runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, .{
+        .explicit_init = false,
+        .probe_models = true,
+    });
 }
 
 fn runFirstRunOnboardingImpl(
@@ -1199,8 +1223,10 @@ fn runFirstRunOnboardingImpl(
     env: *const std.process.Environ.Map,
     input_file: std.Io.File,
     writer: *std.Io.Writer,
-    explicit_init: bool,
+    opts: OnboardingOptions,
 ) !bool {
+    const explicit_init = opts.explicit_init;
+    const is_tty = try input_file.isTty(io);
     const Choice = struct {
         key: []const u8,
         provider: [:0]const u8,
@@ -1235,7 +1261,7 @@ fn runFirstRunOnboardingImpl(
     if (sel.len == 0 or std.ascii.eqlIgnoreCase(sel, "q") or std.ascii.eqlIgnoreCase(sel, "quit")) return false;
 
     if (std.mem.eql(u8, sel, "7") or std.ascii.eqlIgnoreCase(sel, "custom")) {
-        return runCustomProviderOnboarding(io, a, launch_cwd, env, input_file, writer, explicit_init);
+        return runCustomProviderOnboarding(io, a, launch_cwd, env, input_file, writer, opts);
     }
 
     const chosen: Choice = for (choices) |c| {
@@ -1264,6 +1290,7 @@ fn runFirstRunOnboardingImpl(
         return false;
     }
 
+    var saved_secret: []const u8 = "";
     if (use_oauth) {
         const login_args = [_][:0]const u8{ "login", chosen.provider };
         runAuth(io, a, launch_cwd, env, &login_args, null, writer) catch |err| switch (err) {
@@ -1273,7 +1300,7 @@ fn runFirstRunOnboardingImpl(
     } else {
         // Disable terminal echo BEFORE printing the prompt so fast paste /
         // automated PTY input cannot echo the secret before tcsetattr runs.
-        const saved = if (try input_file.isTty(io)) try terminal.hideEcho(input_file.handle) else null;
+        const saved = if (is_tty) try terminal.hideEcho(input_file.handle) else null;
         defer if (saved) |mode| terminal.restore(input_file.handle, mode) catch {};
 
         try writer.print("Paste {s} API key (input hidden): ", .{chosen.provider});
@@ -1282,6 +1309,7 @@ fn runFirstRunOnboardingImpl(
         try writer.writeByte('\n');
         const secret = std.mem.trim(u8, secret_raw, " \t\r\n");
         if (secret.len == 0) return false;
+        saved_secret = secret;
         const builtin = catalog.findProvider(chosen.provider) orelse return error.ProviderNotConfigured;
         const saved_path = try oauth.save(a, io, env, chosen.provider, .{
             .kind = .api_key,
@@ -1305,7 +1333,68 @@ fn runFirstRunOnboardingImpl(
         ),
     }
 
-    const default_spec = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ chosen.provider, chosen.default_model }, 0);
+    var selected_model: []const u8 = chosen.default_model;
+    if (is_tty and opts.probe_models and !std.mem.eql(u8, chosen.provider, "openai-codex")) {
+        if (catalog.findProvider(chosen.provider)) |builtin| {
+            var probe_cred: []const u8 = saved_secret;
+            var probe_oauth_bearer = false;
+            var probe_headers: []const std.http.Header = &.{};
+            var probe_url_opt: ?[]const u8 = null;
+
+            if (use_oauth) {
+                if (oauth.load(a, io, env, chosen.provider) catch null) |cred| {
+                    probe_cred = cred.access;
+                    probe_oauth_bearer = cred.kind == .oauth;
+                    probe_headers = oauth.providerRuntimeHeaders(a, chosen.provider, cred) catch &.{};
+                    if (cred.endpoint) |ep| {
+                        const norm = config.normalizeBaseUrl(a, ep) catch null;
+                        if (norm) |n| {
+                            if (sameBaseEndpoint(a, n, builtin.base_url)) {
+                                probe_url_opt = builtin.models_url orelse try buildModelsProbeUrl(a, n);
+                            } else {
+                                probe_url_opt = try buildModelsProbeUrl(a, n);
+                            }
+                        }
+                    } else {
+                        probe_url_opt = builtin.models_url orelse try buildModelsProbeUrl(a, builtin.base_url);
+                    }
+                }
+            } else if (probe_cred.len > 0) {
+                probe_headers = oauth.providerRuntimeHeaders(a, chosen.provider, .{ .access = probe_cred }) catch &.{};
+                probe_url_opt = builtin.models_url orelse try buildModelsProbeUrl(a, builtin.base_url);
+            }
+
+            if (probe_url_opt) |probe_url| {
+                const redacted_probe = config.redactEndpoint(a, probe_url) catch probe_url;
+                try writer.print("Probing {s}...\n", .{redacted_probe});
+                try writer.flush();
+                if (catalog.probeNativeModels(a, io, env, .{
+                    .provider = chosen.provider,
+                    .api = builtin.api,
+                    .models_url = probe_url,
+                    .credential = probe_cred,
+                    .is_oauth_bearer = probe_oauth_bearer,
+                    .extra_headers = probe_headers,
+                    .subscription = builtin.subscription,
+                }, 5_000)) |discovered| {
+                    if (discovered.len > 0) {
+                        if (try selectOnboardingModel(io, a, input_file, writer, discovered, chosen.default_model)) |picked| {
+                            selected_model = picked;
+                        } else {
+                            return false;
+                        }
+                        if (catalog.mergeIntoCache(a, io, env, discovered)) |_| {
+                            try writer.print("Cached {d} discovered model(s) for /model.\n", .{discovered.len});
+                        } else |_| {}
+                    }
+                } else |err| {
+                    try writer.print("Could not fetch /models ({s}); using default model {s}.\n", .{ @errorName(err), chosen.default_model });
+                }
+            }
+        }
+    }
+
+    const default_spec = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ chosen.provider, selected_model }, 0);
     defer a.free(default_spec);
     const set_default_args = [_][:0]const u8{ "set-default", default_spec };
     try runModels(io, a, launch_cwd, env, &set_default_args, writer);
@@ -1323,6 +1412,184 @@ fn runFirstRunOnboardingImpl(
     return true;
 }
 
+fn buildModelsProbeUrl(a: std.mem.Allocator, normalized_base_url: []const u8) ![]const u8 {
+    const trimmed = std.mem.trimEnd(u8, normalized_base_url, "/");
+    if (std.mem.endsWith(u8, trimmed, "/models")) return try a.dupe(u8, trimmed);
+    return try std.fmt.allocPrint(a, "{s}/models", .{trimmed});
+}
+
+fn formatCompactUsd(buf: []u8, value: f64) []const u8 {
+    const raw = std.fmt.bufPrint(buf, "{d:.2}", .{value}) catch return "?";
+    var end = raw.len;
+    if (std.mem.indexOfScalar(u8, raw, '.') != null) {
+        while (end > 0 and raw[end - 1] == '0') end -= 1;
+        if (end > 0 and raw[end - 1] == '.') end -= 1;
+    }
+    return raw[0..end];
+}
+
+fn formatCompactCtx(buf: []u8, ctx: u32) []const u8 {
+    if (ctx == 0) return "";
+    if (ctx >= 1_000_000) {
+        const rem = ctx % 1_000_000;
+        if (rem < 100_000) {
+            return std.fmt.bufPrint(buf, "{d}M", .{ctx / 1_000_000}) catch "";
+        }
+        const tenths = (rem + 50_000) / 100_000;
+        if (tenths >= 10) {
+            return std.fmt.bufPrint(buf, "{d}M", .{(ctx / 1_000_000) + 1}) catch "";
+        }
+        return std.fmt.bufPrint(buf, "{d}.{d}M", .{ ctx / 1_000_000, tenths }) catch "";
+    }
+    if (ctx >= 1_000) {
+        return std.fmt.bufPrint(buf, "{d}k", .{(ctx + 500) / 1_000}) catch "";
+    }
+    return std.fmt.bufPrint(buf, "{d}", .{ctx}) catch "";
+}
+
+fn formatOnboardingModelMeta(a: std.mem.Allocator, entry: catalog.ModelEntry, recommended: bool) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var ctx_buf: [24]u8 = undefined;
+    const ctx_str = formatCompactCtx(&ctx_buf, entry.context_window);
+    if (ctx_str.len > 0) {
+        try out.appendSlice(a, ctx_str);
+    }
+    if (entry.cost) |cost| {
+        if (out.items.len > 0) try out.appendSlice(a, " · ");
+        if (cost.isZero()) {
+            try out.appendSlice(a, "sub");
+        } else {
+            var in_buf: [24]u8 = undefined;
+            var out_buf: [24]u8 = undefined;
+            try out.appendSlice(a, "$");
+            try out.appendSlice(a, formatCompactUsd(&in_buf, cost.input));
+            try out.appendSlice(a, "/$");
+            try out.appendSlice(a, formatCompactUsd(&out_buf, cost.output));
+        }
+    }
+    if (entry.reasoning or entry.vision) {
+        if (out.items.len > 0) try out.appendSlice(a, " · ");
+        if (entry.reasoning) try out.append(a, 'R');
+        if (entry.reasoning and entry.vision) try out.append(a, ' ');
+        if (entry.vision) try out.append(a, 'V');
+    }
+    if (recommended) {
+        if (out.items.len > 0) try out.appendSlice(a, " ");
+        try out.appendSlice(a, "(recommended)");
+    }
+    return try out.toOwnedSlice(a);
+}
+
+fn onboardingMatchesFilter(id: []const u8, filter_query: []const u8) bool {
+    if (filter_query.len == 0) return true;
+    var it = std.mem.tokenizeAny(u8, filter_query, " \t");
+    while (it.next()) |token| {
+        if (std.ascii.findIgnoreCase(id, token) == null) return false;
+    }
+    return true;
+}
+
+fn selectOnboardingModel(
+    io: std.Io,
+    a: std.mem.Allocator,
+    input_file: std.Io.File,
+    writer: *std.Io.Writer,
+    entries: []const catalog.ModelEntry,
+    preferred_default: ?[]const u8,
+) !?[]const u8 {
+    if (entries.len == 0) return null;
+
+    var ordered = try a.alloc(usize, entries.len);
+    for (ordered, 0..) |*slot, i| slot.* = i;
+    if (preferred_default) |pref| {
+        for (ordered, 0..) |idx, pos| {
+            if (std.ascii.eqlIgnoreCase(entries[idx].id, pref)) {
+                if (pos > 0) {
+                    var j = pos;
+                    while (j > 0) : (j -= 1) ordered[j] = ordered[j - 1];
+                    ordered[0] = idx;
+                }
+                break;
+            }
+        }
+    }
+
+    var filter_query: []const u8 = "";
+    var page_limit: usize = 15;
+    var visible: std.ArrayList(usize) = .empty;
+    defer visible.deinit(a);
+
+    while (true) {
+        visible.clearRetainingCapacity();
+        for (ordered) |idx| {
+            if (onboardingMatchesFilter(entries[idx].id, filter_query)) {
+                try visible.append(a, idx);
+            }
+        }
+
+        if (filter_query.len == 0) {
+            try writer.print("\nDiscovered {d} model(s):\n", .{entries.len});
+        } else {
+            try writer.print("\nFiltered models ({d}/{d}) matching \"{s}\":\n", .{ visible.items.len, entries.len, filter_query });
+        }
+
+        const show_count = @min(visible.items.len, page_limit);
+        var pad_width: usize = 12;
+        for (visible.items[0..show_count]) |idx| {
+            pad_width = @max(pad_width, @min(entries[idx].id.len, 44));
+        }
+
+        for (visible.items[0..show_count], 0..) |idx, row_i| {
+            const entry = entries[idx];
+            const is_rec = row_i == 0 and filter_query.len == 0 and preferred_default != null and std.ascii.eqlIgnoreCase(entry.id, preferred_default.?);
+            const meta = try formatOnboardingModelMeta(a, entry, is_rec);
+            try writer.print("  {d:>2}) {s}", .{ row_i + 1, entry.id });
+            if (meta.len > 0) {
+                const spaces = if (entry.id.len < pad_width) (pad_width - entry.id.len) + 2 else 2;
+                var s: usize = 0;
+                while (s < spaces) : (s += 1) try writer.writeByte(' ');
+                try writer.writeAll(meta);
+            }
+            try writer.writeByte('\n');
+        }
+        if (visible.items.len > show_count) {
+            try writer.print("  ... and {d} more (type '/keyword' to filter, 'all' to show more, or a model ID)\n", .{visible.items.len - show_count});
+        }
+        if (visible.items.len == 0) {
+            try writer.writeAll("  (no matches — type '/' to clear filter, or enter a literal model ID)\n");
+            try writer.writeAll("Enter /filter, '/' to reset, or model ID: ");
+        } else {
+            try writer.print("Select model [1-{d}, /filter, or model ID] [1]: ", .{show_count});
+        }
+        try writer.flush();
+
+        const raw = (try readOnboardingLine(a, io, input_file)) orelse return null;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) {
+            if (visible.items.len > 0) return entries[visible.items[0]].id;
+            continue;
+        }
+        if (trimmed[0] == '/') {
+            filter_query = try a.dupe(u8, std.mem.trim(u8, trimmed[1..], " \t"));
+            page_limit = 15;
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(trimmed, "all")) {
+            page_limit = 64;
+            continue;
+        }
+        if (std.fmt.parseInt(usize, trimmed, 10)) |num| {
+            if (num >= 1 and num <= visible.items.len) {
+                return entries[visible.items[num - 1]].id;
+            }
+        } else |_| {}
+        if (config.isSafeIdentifier(trimmed)) {
+            return try a.dupe(u8, trimmed);
+        }
+        try writer.writeAll("Invalid selection or model ID. Try again.\n");
+    }
+}
+
 fn runCustomProviderOnboarding(
     io: std.Io,
     a: std.mem.Allocator,
@@ -1330,8 +1597,9 @@ fn runCustomProviderOnboarding(
     env: *const std.process.Environ.Map,
     input_file: std.Io.File,
     writer: *std.Io.Writer,
-    explicit_init: bool,
+    opts: OnboardingOptions,
 ) !bool {
+    const explicit_init = opts.explicit_init;
     try writer.writeAll("\nConfigure Custom Provider:\n");
     try writer.writeAll("Provider ID (e.g. my-relay) [custom]: ");
     try writer.flush();
@@ -1376,16 +1644,14 @@ fn runCustomProviderOnboarding(
         try writer.flush();
         return false;
     };
-
-    try writer.writeAll("Model ID (e.g. gpt-4o / claude-sonnet-4-6): ");
-    try writer.flush();
-    const raw_model = (try readOnboardingLine(a, io, input_file)) orelse return false;
-    const model_id = std.mem.trim(u8, raw_model, " \t\r\n");
-    if (!config.isSafeIdentifier(model_id)) {
-        try writer.writeAll("Model ID cannot be empty or contain control or format characters.\n");
-        try writer.flush();
-        return false;
-    }
+    const probe_api: catalog.Api = if (std.mem.eql(u8, api_name, "openai-responses"))
+        .openai_responses
+    else if (std.mem.eql(u8, api_name, "anthropic-messages"))
+        .anthropic_messages
+    else if (std.mem.eql(u8, api_name, "google-generative-ai"))
+        .gemini_generate_content
+    else
+        .openai_completions;
 
     const secret = blk: {
         const saved = if (try input_file.isTty(io)) try terminal.hideEcho(input_file.handle) else null;
@@ -1396,6 +1662,43 @@ fn runCustomProviderOnboarding(
         try writer.writeByte('\n');
         break :blk std.mem.trim(u8, raw_key, " \t\r\n");
     };
+
+    var discovered_models: []catalog.ModelEntry = &.{};
+    var model_id: []const u8 = "";
+    if (opts.probe_models) {
+        const probe_url = try buildModelsProbeUrl(a, normalized_base_url);
+        const redacted_base = try config.redactEndpoint(a, normalized_base_url);
+        const redacted_probe = try buildModelsProbeUrl(a, redacted_base);
+        try writer.print("Probing {s}...\n", .{redacted_probe});
+        try writer.flush();
+        if (catalog.probeNativeModels(a, io, env, .{
+            .provider = provider_id,
+            .api = probe_api,
+            .models_url = probe_url,
+            .credential = secret,
+        }, 5_000)) |discovered| {
+            if (discovered.len > 0) {
+                discovered_models = discovered;
+                model_id = (try selectOnboardingModel(io, a, input_file, writer, discovered, null)) orelse return false;
+            } else {
+                try writer.writeAll("Could not fetch /models (empty model list); enter model ID manually.\n");
+            }
+        } else |err| {
+            try writer.print("Could not fetch /models ({s}); enter model ID manually.\n", .{@errorName(err)});
+        }
+    }
+
+    if (model_id.len == 0) {
+        try writer.writeAll("Model ID (e.g. gpt-4o / claude-sonnet-4-6): ");
+        try writer.flush();
+        const raw_model = (try readOnboardingLine(a, io, input_file)) orelse return false;
+        model_id = std.mem.trim(u8, raw_model, " \t\r\n");
+        if (!config.isSafeIdentifier(model_id)) {
+            try writer.writeAll("Model ID cannot be empty or contain control or format characters.\n");
+            try writer.flush();
+            return false;
+        }
+    }
 
     const models_path = try resolveModelsFilePath(a, launch_cwd, env, null);
     var root = try readJsonObjectOrEmpty(a, io, models_path);
@@ -1476,6 +1779,11 @@ fn runCustomProviderOnboarding(
     if (saved_auth_path) |saved_path| {
         defer a.free(saved_path);
         try writer.print("Saved {s} API key to {s} (mode 0600).\n", .{ provider_id, saved_path });
+    }
+    if (discovered_models.len > 0) {
+        if (catalog.mergeIntoCache(a, io, env, discovered_models)) |_| {
+            try writer.print("Cached {d} discovered model(s) for /model.\n", .{discovered_models.len});
+        } else |_| {}
     }
     if (endpoint_changed) {
         if (secret.len > 0) {
@@ -2839,7 +3147,7 @@ test "custom provider onboarding stores normalized base URL and binds auth endpo
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\ncustomrelay\nHTTP://127.0.0.1:9/v1/\n1\ninit-model\ninit-secret-key\n",
+        .data = "7\ncustomrelay\nHTTP://127.0.0.1:9/v1/\n1\ninit-secret-key\ninit-model\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -2899,7 +3207,7 @@ test "repeated init replaces stale models.json apiKey with saved auth credential
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\ncustomrelay\nhttp://127.0.0.1:9/v1\n1\ninit-model\nnew-custom-key\n1\nnew-openai-key\n",
+        .data = "7\ncustomrelay\nhttp://127.0.0.1:9/v1\n1\nnew-custom-key\ninit-model\n1\nnew-openai-key\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -2982,7 +3290,7 @@ test "custom init clears endpoint-bound credentials and headers when base url ch
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nm\n\n",
+        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\n\nm\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -3063,7 +3371,7 @@ test "custom init keeps same-endpoint credentials and headers" {
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_keep.txt",
-        .data = "7\nsame\nHTTP://127.0.0.1:9/v1/\n1\nm\n\n",
+        .data = "7\nsame\nHTTP://127.0.0.1:9/v1/\n1\n\nm\n",
     });
     const keep_input = try tmp.dir.openFile(std.testing.io, "answers_keep.txt", .{});
     defer keep_input.close(std.testing.io);
@@ -3084,7 +3392,7 @@ test "custom init keeps same-endpoint credentials and headers" {
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_new.txt",
-        .data = "7\nsame\nhttp://127.0.0.1:9/v1\n1\nm\nnew-same-key\n",
+        .data = "7\nsame\nhttp://127.0.0.1:9/v1\n1\nnew-same-key\nm\n",
     });
     const new_input = try tmp.dir.openFile(std.testing.io, "answers_new.txt", .{});
     defer new_input.close(std.testing.io);
@@ -3127,7 +3435,7 @@ test "custom init keeps old models credential when auth save fails" {
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nm\nnew-relay-key\n",
+        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nnew-relay-key\nm\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -3174,7 +3482,7 @@ test "custom init restores previous auth when models write fails" {
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nm\nnew-relay-key\n",
+        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nnew-relay-key\nm\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -3391,7 +3699,7 @@ test "built-in init preserves custom-endpoint auth credential across repeated in
     // the key only in auth.json and leaves no models.json apiKey.
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_custom.txt",
-        .data = "7\nopenai\nhttp://127.0.0.1:9/v1\n1\ninit-model\ncustom-openai-key\n",
+        .data = "7\nopenai\nhttp://127.0.0.1:9/v1\n1\ncustom-openai-key\ninit-model\n",
     });
     const custom_input = try tmp.dir.openFile(std.testing.io, "answers_custom.txt", .{});
     defer custom_input.close(std.testing.io);
@@ -3442,12 +3750,15 @@ test "built-in init preserves custom-endpoint auth credential across repeated in
     const same_models_path = try std.fs.path.join(a, &.{ same_dir, "models.json" });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_same_custom.txt",
-        .data = "7\nopenai\nhttps://api.openai.com/v1\n1\nsame-model\nold-same-endpoint-key\n",
+        .data = "7\nopenai\nhttps://api.openai.com/v1\n1\nold-same-endpoint-key\nsame-model\n",
     });
     const same_custom_input = try tmp.dir.openFile(std.testing.io, "answers_same_custom.txt", .{});
     defer same_custom_input.close(std.testing.io);
     out.clearRetainingCapacity();
-    try runInit(std.testing.io, a, ".", &env, same_custom_input, &.{}, &out.writer);
+    try runInitWithOptions(std.testing.io, a, ".", &env, same_custom_input, &.{}, &out.writer, .{
+        .explicit_init = true,
+        .probe_models = false,
+    });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_same_builtin.txt",
         .data = "1\nreplacement-openai-key\n",
@@ -3636,7 +3947,7 @@ test "init conflict message and custom provider output redact URL userinfo" {
     _ = env.swapRemove("ANTHROPIC_BASE_URL");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_custom.txt",
-        .data = "7\nrelay\nhttps://relay-user:relay-pass-123@127.0.0.1:9/v1\n1\nrelay-model\nrelay-api-key-secret\n",
+        .data = "7\nrelay\nhttps://relay-user:relay-pass-123@127.0.0.1:9/v1\n1\nrelay-api-key-secret\nrelay-model\n",
     });
     const custom_input = try tmp.dir.openFile(std.testing.io, "answers_custom.txt", .{});
     defer custom_input.close(std.testing.io);
@@ -3780,4 +4091,97 @@ test "model sync skips unresolved credentials and filters targets before resolut
     try std.testing.expectEqual(@as(usize, 1), filtered_e.len);
     try std.testing.expectEqualStrings("sync-e", filtered_e[0].provider);
     try std.testing.expectEqualStrings("key-e", filtered_e[0].credential);
+}
+
+test "custom provider init auto-probes /models, supports /filter selection, and caches discovered models" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const State = struct {
+        saw_bearer: std.atomic.Value(bool) = .init(false),
+    };
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        state: *State,
+        fn run(ctx: @This()) void {
+            var stream = ctx.srv.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var reader = stream.reader(ctx.io, &rbuf);
+            var writer = stream.writer(ctx.io, &wbuf);
+            var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+            var req = http_server.receiveHead() catch return;
+            if (std.mem.eql(u8, req.head.target, "/v1/models")) {
+                var headers = req.iterateHeaders();
+                while (headers.next()) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "authorization") and std.mem.eql(u8, h.value, "Bearer probe-secret-123")) {
+                        ctx.state.saw_bearer.store(true, .monotonic);
+                    }
+                }
+                req.respond(
+                    \\{"data":[{"id":"gpt-4o"},{"id":"claude-sonnet-4-6"},{"id":"local-llama-3"}]}
+                , .{
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                }) catch {};
+            }
+        }
+    };
+
+    var state: State = .{};
+    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .state = &state }});
+    defer thread.join();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    const answers = try std.fmt.allocPrint(
+        a,
+        "7\nproberelay\nhttp://127.0.0.1:{d}/v1\n1\nprobe-secret-123\n/sonnet\n1\n",
+        .{port},
+    );
+    try tmp.dir.writeFile(io, .{ .sub_path = "answers.txt", .data = answers });
+    const input = try tmp.dir.openFile(io, "answers.txt", .{});
+    defer input.close(io);
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try runInit(io, a, ".", &env, input, &.{}, &out.writer);
+
+    try std.testing.expect(state.saw_bearer.load(.monotonic));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "probe-secret-123") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Discovered 3 model(s):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Filtered models (1/3)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "200k") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Cached 3 discovered model(s) for /model.") != null);
+
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+    const models_text = try std.Io.Dir.cwd().readFileAlloc(io, models_path, a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, models_text, "claude-sonnet-4-6") != null);
+
+    const cached = catalog.loadCache(a, io, &env);
+    try std.testing.expectEqual(@as(usize, 3), cached.len);
+    var saw_sonnet = false;
+    for (cached) |entry| {
+        if (std.mem.eql(u8, entry.provider, "proberelay") and std.mem.eql(u8, entry.id, "claude-sonnet-4-6")) {
+            saw_sonnet = true;
+            try std.testing.expectEqual(@as(u32, 200_000), entry.context_window);
+            try std.testing.expectApproxEqAbs(@as(f64, 3.0), entry.cost.?.input, 0.001);
+            try std.testing.expect(entry.reasoning);
+            try std.testing.expect(entry.vision);
+        }
+    }
+    try std.testing.expect(saw_sonnet);
 }

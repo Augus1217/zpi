@@ -713,6 +713,71 @@ pub const CliAdapter = struct {
         return self.harness.?.recordUserShellResult(text);
     }
 
+    fn formatCompactUsd(buf: []u8, value: f64) []const u8 {
+        const raw = std.fmt.bufPrint(buf, "{d:.2}", .{value}) catch return "?";
+        var end = raw.len;
+        if (std.mem.indexOfScalar(u8, raw, '.') != null) {
+            while (end > 0 and raw[end - 1] == '0') end -= 1;
+            if (end > 0 and raw[end - 1] == '.') end -= 1;
+        }
+        return raw[0..end];
+    }
+
+    fn formatCompactCtx(buf: []u8, ctx: u32) []const u8 {
+        if (ctx == 0) return "";
+        if (ctx >= 1_000_000) {
+            const rem = ctx % 1_000_000;
+            if (rem < 100_000) {
+                return std.fmt.bufPrint(buf, "{d}M", .{ctx / 1_000_000}) catch "";
+            }
+            const tenths = (rem + 50_000) / 100_000;
+            if (tenths >= 10) {
+                return std.fmt.bufPrint(buf, "{d}M", .{(ctx / 1_000_000) + 1}) catch "";
+            }
+            return std.fmt.bufPrint(buf, "{d}.{d}M", .{ ctx / 1_000_000, tenths }) catch "";
+        }
+        if (ctx >= 1_000) {
+            return std.fmt.bufPrint(buf, "{d}k", .{(ctx + 500) / 1_000}) catch "";
+        }
+        return std.fmt.bufPrint(buf, "{d}", .{ctx}) catch "";
+    }
+
+    fn formatModelMetaAlloc(a: std.mem.Allocator, choice: harness.ModelChoice) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        var ctx_buf: [24]u8 = undefined;
+        const ctx_str = formatCompactCtx(&ctx_buf, choice.context_window);
+        if (ctx_str.len > 0) {
+            try out.appendSlice(a, ctx_str);
+        }
+        if (choice.cost) |cost| {
+            if (out.items.len > 0) try out.appendSlice(a, " · ");
+            if (cost.isZero()) {
+                try out.appendSlice(a, "sub");
+            } else {
+                var in_buf: [24]u8 = undefined;
+                var out_buf: [24]u8 = undefined;
+                try out.appendSlice(a, "$");
+                try out.appendSlice(a, formatCompactUsd(&in_buf, cost.input));
+                try out.appendSlice(a, "/$");
+                try out.appendSlice(a, formatCompactUsd(&out_buf, cost.output));
+            }
+        }
+        if (choice.reasoning or choice.vision) {
+            if (out.items.len > 0) try out.appendSlice(a, " · ");
+            if (choice.reasoning) try out.append(a, 'R');
+            if (choice.reasoning and choice.vision) try out.append(a, ' ');
+            if (choice.vision) try out.append(a, 'V');
+        }
+        if (out.items.len == 0) {
+            try out.appendSlice(a, choice.api.label());
+        }
+        if (choice.source == .custom) {
+            try out.appendSlice(a, " · custom");
+        }
+        return try out.toOwnedSlice(a);
+    }
+
     pub fn modelSourceErased(context: *anyopaque) anyerror!?tui.ModelSource {
         const self: *CliAdapter = @ptrCast(@alignCast(context));
         const outcome = try self.harness.?.switchModel("");
@@ -744,9 +809,29 @@ pub const CliAdapter = struct {
         for (listed.choices, items, 0..) |choice, *dst, idx| {
             const is_active = std.mem.eql(u8, choice.provider, listed.active_provider) and std.mem.eql(u8, choice.id, listed.active_model);
             if (is_active) active = idx;
+            const ref = try std.fmt.allocPrint(list_alloc, "{s}/{s}", .{ choice.provider, choice.id });
+            const meta = try formatModelMetaAlloc(list_alloc, choice);
+            var search_buf: std.ArrayList(u8) = .empty;
+            try search_buf.appendSlice(list_alloc, ref);
+            try search_buf.append(list_alloc, ' ');
+            try search_buf.appendSlice(list_alloc, @tagName(choice.api));
+            try search_buf.append(list_alloc, ' ');
+            try search_buf.appendSlice(list_alloc, choice.api.label());
+            if (meta.len > 0) {
+                try search_buf.append(list_alloc, ' ');
+                try search_buf.appendSlice(list_alloc, meta);
+            }
+            if (choice.reasoning) try search_buf.appendSlice(list_alloc, " reasoning thinking");
+            if (choice.vision) try search_buf.appendSlice(list_alloc, " vision image");
+            if (choice.source == .custom) try search_buf.appendSlice(list_alloc, " custom");
+            if (choice.cost) |c| {
+                if (c.isZero()) try search_buf.appendSlice(list_alloc, " subscription free");
+            }
             dst.* = .{
-                .ref = try std.fmt.allocPrint(list_alloc, "{s}/{s}", .{ choice.provider, choice.id }),
+                .ref = ref,
                 .api = @tagName(choice.api),
+                .meta = meta,
+                .search = try search_buf.toOwnedSlice(list_alloc),
                 .is_active = is_active,
             };
         }
@@ -864,9 +949,23 @@ pub const CliAdapter = struct {
                     @tagName(listed.active_api),
                     @tagName(listed.thinking_level),
                 });
+                var pad_width: usize = 12;
+                for (listed.choices) |choice| {
+                    pad_width = @max(pad_width, @min(choice.provider.len + 1 + choice.id.len, 44));
+                }
                 for (listed.choices) |choice| {
                     const active = std.mem.eql(u8, choice.provider, listed.active_provider) and std.mem.eql(u8, choice.id, listed.active_model);
-                    try out.print(self.allocator, "{s} {s}/{s} ({s})\n", .{ if (active) "*" else " ", choice.provider, choice.id, @tagName(choice.api) });
+                    const meta = try formatModelMetaAlloc(self.allocator, choice);
+                    defer self.allocator.free(meta);
+                    const ref_len = choice.provider.len + 1 + choice.id.len;
+                    try out.print(self.allocator, "{s} {s}/{s}", .{ if (active) "*" else " ", choice.provider, choice.id });
+                    if (meta.len > 0) {
+                        const spaces = if (ref_len < pad_width) (pad_width - ref_len) + 2 else 2;
+                        var s: usize = 0;
+                        while (s < spaces) : (s += 1) try out.append(self.allocator, ' ');
+                        try out.appendSlice(self.allocator, meta);
+                    }
+                    try out.append(self.allocator, '\n');
                 }
                 try self.commandReportOrLive(out.items);
             },

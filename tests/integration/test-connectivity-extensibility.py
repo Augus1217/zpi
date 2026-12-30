@@ -115,6 +115,18 @@ def start_mock_server(state: MockBackendState) -> tuple[ThreadingHTTPServer, int
             if self.path == "/v1/models":
                 self._send_json(200, {"data": [{"id": "gpt-5-synced"}]})
                 return
+            if self.path == "/probe-relay/v1/models":
+                self._send_json(
+                    200,
+                    {
+                        "data": [
+                            {"id": "gpt-4o"},
+                            {"id": "claude-sonnet-4-6"},
+                            {"id": "custom-internal-v1"},
+                        ]
+                    },
+                )
+                return
             if self.path == "/api.json":
                 self._send_json(
                     200,
@@ -706,7 +718,8 @@ def main() -> None:
             assert r.returncode == 0, (r.stdout, r.stderr)
             assert "Native /models:  1 model(s) across 1 provider(s)" in r.stdout, r.stdout
 
-            # Custom provider onboarding binds its saved key to the normalized endpoint.
+            # Custom provider onboarding binds its saved key to the normalized endpoint
+            # (falls back cleanly to manual Model ID when /models is unavailable).
             init_agent = root / "init-agent"
             init_agent.mkdir()
             init_env = dict(base_env, PI_CODING_AGENT_DIR=str(init_agent))
@@ -714,7 +727,7 @@ def main() -> None:
                 ["init"],
                 init_env,
                 proj_dir,
-                stdin_data=f"7\ninitrelay\n{base}/init-relay/v1/\n1\ninit-model\ninit-key-secret\n",
+                stdin_data=f"7\ninitrelay\n{base}/init-relay/v1/\n1\ninit-key-secret\ninit-model\n",
             )
             assert r.returncode == 0, (r.stdout, r.stderr)
             assert "init-key-secret" not in r.stdout and "init-key-secret" not in r.stderr
@@ -726,6 +739,28 @@ def main() -> None:
             assert r.returncode == 0, (r.stdout, r.stderr)
             init_req = [x for x in state.recorded_requests if x["path"] == "/init-relay/v1/chat/completions"][-1]
             assert init_req["headers"].get("authorization") == "Bearer init-key-secret", init_req["headers"]
+
+            # Custom provider onboarding auto-probes /models, supports /filter selection, and caches models.
+            probe_agent = root / "probe-init-agent"
+            probe_agent.mkdir()
+            probe_env = dict(base_env, PI_CODING_AGENT_DIR=str(probe_agent))
+            r = run_zpi(
+                ["init"],
+                probe_env,
+                proj_dir,
+                stdin_data=f"7\nproberelay\n{base}/probe-relay/v1\n1\nprobe-init-secret\n/sonnet\n1\n",
+            )
+            assert r.returncode == 0, (r.stdout, r.stderr)
+            assert "probe-init-secret" not in r.stdout and "probe-init-secret" not in r.stderr
+            assert "Discovered 3 model(s):" in r.stdout, r.stdout
+            assert "Cached 3 discovered model(s) for /model." in r.stdout, r.stdout
+            probe_reqs = [x for x in state.recorded_requests if x["path"] == "/probe-relay/v1/models"]
+            assert probe_reqs and probe_reqs[-1]["headers"].get("authorization") == "Bearer probe-init-secret", probe_reqs
+            probe_models = json.loads((probe_agent / "models.json").read_text())
+            assert probe_models["providers"]["proberelay"]["models"][0]["id"] == "claude-sonnet-4-6", probe_models
+            probe_cache = json.loads((probe_agent / "models-cache.json").read_text())
+            sonnet_cached = [m for m in probe_cache.get("models", []) if m.get("provider") == "proberelay" and m.get("id") == "claude-sonnet-4-6"]
+            assert sonnet_cached and sonnet_cached[0].get("contextWindow") == 200000 and sonnet_cached[0].get("reasoning") is True, probe_cache
 
             # v0.6.5 upgrade: auth.json without endpoint follows the same models.json provider baseUrl.
             legacy_agent = root / "legacy-agent"

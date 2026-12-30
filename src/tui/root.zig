@@ -305,6 +305,8 @@ pub const TreeSource = struct {
 pub const ModelItem = struct {
     ref: []const u8,
     api: []const u8,
+    meta: []const u8 = "",
+    search: []const u8 = "",
     is_active: bool = false,
 };
 
