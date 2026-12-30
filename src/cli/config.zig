@@ -491,18 +491,239 @@ fn cloneJsonValue(a: std.mem.Allocator, value: std.json.Value, depth: usize) !st
 }
 
 const ModelRoute = struct { provider: []const u8, model: []const u8 };
+const max_models_json_bytes: usize = 4 * 1024 * 1024;
+
+const EndpointParts = struct {
+    scheme: []const u8,
+    userinfo: []const u8,
+    host: []const u8,
+    port: []const u8,
+    path: []const u8,
+    query: []const u8,
+    fragment: []const u8,
+    has_query: bool,
+    has_fragment: bool,
+};
+
+const EndpointKind = enum { base_url, endpoint };
+
+fn parseEndpointUrl(url: []const u8) ?EndpointParts {
+    if (url.len == 0 or std.mem.indexOfAny(u8, url, "\x00\r\n") != null) return null;
+    const sep = std.mem.indexOf(u8, url, "://") orelse return null;
+    const scheme = url[0..sep];
+    if (scheme.len == 0 or !std.ascii.isAlphabetic(scheme[0])) return null;
+    for (scheme[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return null;
+    const after = url[sep + 3 ..];
+    const auth_end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
+    const authority = after[0..auth_end];
+    if (authority.len == 0) return null;
+    var userinfo: []const u8 = "";
+    var hostport = authority;
+    if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
+        userinfo = authority[0..at];
+        hostport = authority[at + 1 ..];
+    }
+    if (hostport.len == 0) return null;
+    var host = hostport;
+    var port: []const u8 = "";
+    if (hostport[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, hostport, ']') orelse return null;
+        host = hostport[0 .. close + 1];
+        const tail = hostport[close + 1 ..];
+        if (tail.len > 0) {
+            if (tail[0] != ':') return null;
+            port = tail[1..];
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, hostport, ':')) |colon| {
+        host = hostport[0..colon];
+        port = hostport[colon + 1 ..];
+    }
+    if (host.len == 0) return null;
+    var rest = after[auth_end..];
+    var fragment: []const u8 = "";
+    var has_fragment = false;
+    var query: []const u8 = "";
+    var has_query = false;
+    if (std.mem.indexOfScalar(u8, rest, '#')) |hash| {
+        has_fragment = true;
+        fragment = rest[hash + 1 ..];
+        rest = rest[0..hash];
+    }
+    if (std.mem.indexOfScalar(u8, rest, '?')) |q| {
+        has_query = true;
+        query = rest[q + 1 ..];
+        rest = rest[0..q];
+    }
+    return .{
+        .scheme = scheme,
+        .userinfo = userinfo,
+        .host = host,
+        .port = port,
+        .path = std.mem.trimEnd(u8, rest, "/"),
+        .query = query,
+        .fragment = fragment,
+        .has_query = has_query,
+        .has_fragment = has_fragment,
+    };
+}
+
+fn validatesHttpBase(p: EndpointParts, kind: EndpointKind) !void {
+    const err: anyerror = if (kind == .base_url) error.InvalidBaseUrl else error.InvalidEndpoint;
+    if (!std.ascii.eqlIgnoreCase(p.scheme, "http") and !std.ascii.eqlIgnoreCase(p.scheme, "https")) return err;
+    if (p.has_fragment) return err;
+    if (kind == .base_url and p.has_query) return err;
+    if (p.port.len > 0) _ = std.fmt.parseInt(u16, p.port, 10) catch return err;
+}
+
+fn validateBaseUrl(raw: []const u8) !void {
+    const parts = parseEndpointUrl(raw) orelse return error.InvalidBaseUrl;
+    try validatesHttpBase(parts, .base_url);
+}
+
+fn validateProviderBaseUrls(providers: std.json.Value) !void {
+    if (providers != .object) return;
+    var it = providers.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* != .object) continue;
+        if (entry.value_ptr.object.get("baseUrl")) |base| {
+            if (base == .string) try validateBaseUrl(base.string);
+        }
+        if (entry.value_ptr.object.get("models")) |models| {
+            if (models != .array) continue;
+            for (models.array.items) |model| {
+                if (model != .object) continue;
+                if (model.object.get("baseUrl")) |base| {
+                    if (base == .string) try validateBaseUrl(base.string);
+                }
+            }
+        }
+    }
+}
+
+/// Unicode General Category Cf: invisible format controls, including BiDi
+/// overrides/isolates and LRM/RLM/ALM, that can spoof terminal output.
+fn isFormatControl(cp: u21) bool {
+    return switch (cp) {
+        0x00ad, 0x061c, 0x06dd, 0x070f, 0x08e2, 0x180e, 0xfeff, 0x110bd, 0x110cd, 0xe0001 => true,
+        0x0600...0x0605,
+        0x0890...0x0891,
+        0x200b...0x200f,
+        0x202a...0x202e,
+        0x2060...0x2064,
+        0x2066...0x206f,
+        0xfff9...0xfffb,
+        0x13430...0x1343f,
+        0x1bca0...0x1bca3,
+        0x1d173...0x1d17a,
+        0xe0020...0xe007f,
+        => true,
+        else => false,
+    };
+}
+
+pub fn isSafeIdentifier(text: []const u8) bool {
+    if (text.len == 0 or text.len > 256 or !std.unicode.utf8ValidateSlice(text)) return false;
+    const view = std.unicode.Utf8View.initUnchecked(text);
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) return false;
+        if (isFormatControl(cp)) return false;
+    }
+    return true;
+}
+
+pub fn validateProviderIdentifiers(providers: std.json.Value, err: anyerror) !void {
+    if (providers != .object) return err;
+    var it = providers.object.iterator();
+    while (it.next()) |entry| {
+        if (!isSafeIdentifier(entry.key_ptr.*)) return err;
+        if (entry.value_ptr.* != .object) continue;
+        const models = entry.value_ptr.object.get("models") orelse continue;
+        if (models != .array) continue;
+        for (models.array.items) |model| {
+            if (model != .object) continue;
+            const id = model.object.get("id") orelse continue;
+            if (id != .string or !isSafeIdentifier(id.string)) return err;
+        }
+    }
+}
+
+/// Inline provider configuration from the environment, same schema as
+/// models.json. Errors never include the raw value or resolved credentials.
+fn parseModelsEnvProviders(allocator: std.mem.Allocator, raw: []const u8) !std.json.Value {
+    if (raw.len > max_models_json_bytes) return error.ModelsEnvJsonTooLarge;
+    if (raw.len == 0) return error.InvalidModelsEnvJson;
+    const normalized = models_json.normalize(allocator, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidModelsEnvJson,
+    };
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, normalized, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidModelsEnvJson,
+    };
+    if (parsed.value != .object) return error.InvalidModelsEnvJson;
+    const providers = parsed.value.object.get("providers") orelse return error.InvalidModelsEnvJson;
+    if (providers != .object) return error.InvalidModelsEnvJson;
+    var it = providers.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* != .object) return error.InvalidModelsEnvJson;
+        if (!isSafeIdentifier(entry.key_ptr.*)) return error.InvalidModelsEnvJson;
+        const models = entry.value_ptr.object.get("models") orelse continue;
+        if (models != .array) return error.InvalidModelsEnvJson;
+        for (models.array.items) |model| {
+            if (model != .object) return error.InvalidModelsEnvJson;
+            const id = model.object.get("id") orelse return error.InvalidModelsEnvJson;
+            if (id != .string or !isSafeIdentifier(id.string)) return error.InvalidModelsEnvJson;
+        }
+    }
+    return providers;
+}
+
+/// `ZPI_MODELS_JSON` providers replace same-name providers from the models file
+/// as a whole; differently named providers from either source coexist. Fields
+/// and model arrays are never merged across sources, so env-supplied endpoints
+/// cannot inherit file credentials, headers, or models.
+fn mergeProviders(allocator: std.mem.Allocator, file: ?std.json.Value, env_providers: std.json.Value) !std.json.Value {
+    var merged: std.json.ObjectMap = .empty;
+    if (file) |file_value| {
+        if (file_value != .object) return error.InvalidModelsConfig;
+        var it = file_value.object.iterator();
+        while (it.next()) |entry| {
+            try merged.put(allocator, try allocator.dupe(u8, entry.key_ptr.*), entry.value_ptr.*);
+        }
+    }
+    var it = env_providers.object.iterator();
+    while (it.next()) |entry| {
+        try merged.put(allocator, try allocator.dupe(u8, entry.key_ptr.*), entry.value_ptr.*);
+    }
+    return .{ .object = merged };
+}
+
+/// Merged provider map (models file plus `ZPI_MODELS_JSON`), with identifiers validated.
+pub fn loadProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, models_file_override: ?[]const u8) !?std.json.Value {
+    return try loadProvidersObject(allocator, io, env, models_file_override);
+}
 
 fn loadProvidersObject(allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, models_file_override: ?[]const u8) !?std.json.Value {
-    const path = try modelsFilePath(allocator, env, models_file_override);
-    return if (path) |p| blk: {
-        const text = std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(4 * 1024 * 1024)) catch |err| {
-            if (err == error.FileNotFound and models_file_override == null and env.get("ZPI_MODELS_FILE") == null) break :blk null;
-            return err;
-        };
-        const normalized = try models_json.normalize(allocator, text);
-        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, normalized, .{ .parse_numbers = false });
-        break :blk try objectField(parsed.value, "providers");
-    } else null;
+    const file_providers: ?std.json.Value = blk: {
+        const path = try modelsFilePath(allocator, env, models_file_override);
+        if (path) |p| {
+            const text = std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(max_models_json_bytes)) catch |err| {
+                if (err == error.FileNotFound and models_file_override == null and env.get("ZPI_MODELS_FILE") == null) break :blk null;
+                return err;
+            };
+            const normalized = try models_json.normalize(allocator, text);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, normalized, .{ .parse_numbers = false });
+            const providers = try objectField(parsed.value, "providers");
+            try validateProviderIdentifiers(providers, error.InvalidModelsConfig);
+            break :blk providers;
+        }
+        break :blk null;
+    };
+    const raw = env.get("ZPI_MODELS_JSON") orelse return file_providers;
+    const env_providers = try parseModelsEnvProviders(allocator, raw);
+    try validateProviderBaseUrls(env_providers);
+    return try mergeProviders(allocator, file_providers, env_providers);
 }
 
 pub const ListModelsOptions = struct {
@@ -1773,4 +1994,126 @@ test "invalid sampling thinking and extra_body config values are rejected" {
     try deep.appendSlice(a, "}}}");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data = deep.items });
     try std.testing.expectError(error.InvalidExtraBody, load(a, std.testing.io, &env, .{ .provider = "fixture", .models_file = path }));
+}
+
+test "ZPI_MODELS_JSON alone provides providers and interpolates credentials" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try env.put("FIXTURE_ENV_KEY", "inline-secret-value");
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"inline\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:1/v1\",\"apiKey\":\"${FIXTURE_ENV_KEY}\",\"headers\":{\"X-Token\":\"$FIXTURE_ENV_KEY\"},\"models\":[{\"id\":\"m1\"}]}}}");
+
+    const selected = try load(a, std.testing.io, &env, .{ .provider = "inline", .model = "m1" });
+    try std.testing.expectEqualStrings("inline", selected.provider);
+    try std.testing.expectEqualStrings("m1", selected.model);
+    try std.testing.expectEqualStrings("http://127.0.0.1:1/v1/chat/completions", selected.endpoint);
+    try std.testing.expectEqualStrings("inline-secret-value", selected.api_key);
+    var saw_token = false;
+    for (selected.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "x-token") and std.mem.eql(u8, h.value, "inline-secret-value")) saw_token = true;
+    }
+    try std.testing.expect(saw_token);
+
+    const listed = try listModels(a, std.testing.io, &env, null);
+    var saw_inline = false;
+    for (listed) |choice| {
+        if (std.mem.eql(u8, choice.provider, "inline") and std.mem.eql(u8, choice.id, "m1")) saw_inline = true;
+    }
+    try std.testing.expect(saw_inline);
+}
+
+test "ZPI_MODELS_JSON replaces same-name providers as a whole and keeps other providers" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+    try env.put("FIXTURE_ENV_KEY", "env-secret");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"shared":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","apiKey":"file-key","headers":{"X-Old":"file","X-Keep":"file"},"models":[{"id":"m1","contextWindow":1000,"maxTokens":1000},{"id":"file-only"}]},"fileonly":{"api":"openai-completions","baseUrl":"http://127.0.0.1:8/v1","apiKey":"fileonly-key","models":[{"id":"f"}]}}}
+    });
+    try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"shared\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:7/v1\",\"headers\":{\"X-New\":\"env\"},\"models\":[{\"id\":\"m1\",\"contextWindow\":2000,\"maxTokens\":3000},{\"id\":\"env-only\"}]},\"envonly\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:6/v1\",\"apiKey\":\"${FIXTURE_ENV_KEY}\",\"models\":[{\"id\":\"e\"}]}}}");
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
+
+    // Same-name provider: env replaces the whole file provider — file apiKey, headers, and file-only model are NOT inherited.
+    const shared = try load(a, std.testing.io, &env, .{ .provider = "shared", .model = "m1", .models_file = path });
+    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", shared.endpoint);
+    try std.testing.expectEqualStrings("", shared.api_key);
+    try std.testing.expectEqual(@as(u32, 2000), shared.context_window);
+    try std.testing.expectEqual(@as(u32, 3000), shared.max_tokens);
+    var saw_new = false;
+    for (shared.headers) |h| {
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "x-old"));
+        try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "x-keep"));
+        if (std.ascii.eqlIgnoreCase(h.name, "x-new") and std.mem.eql(u8, h.value, "env")) saw_new = true;
+    }
+    try std.testing.expect(saw_new);
+
+    const listed = try listModels(a, std.testing.io, &env, path);
+    var saw_file_only_model = false;
+    var saw_env_only_model = false;
+    var saw_fileonly_provider = false;
+    var saw_envonly_provider = false;
+    for (listed) |choice| {
+        if (std.mem.eql(u8, choice.provider, "shared") and std.mem.eql(u8, choice.id, "file-only")) saw_file_only_model = true;
+        if (std.mem.eql(u8, choice.provider, "shared") and std.mem.eql(u8, choice.id, "env-only")) saw_env_only_model = true;
+        if (std.mem.eql(u8, choice.provider, "fileonly") and std.mem.eql(u8, choice.id, "f")) saw_fileonly_provider = true;
+        if (std.mem.eql(u8, choice.provider, "envonly") and std.mem.eql(u8, choice.id, "e")) saw_envonly_provider = true;
+    }
+    try std.testing.expect(!saw_file_only_model);
+    try std.testing.expect(saw_env_only_model);
+    try std.testing.expect(saw_fileonly_provider);
+    try std.testing.expect(saw_envonly_provider);
+
+    // Differently named file-only provider keeps its own credentials.
+    const fileonly = try load(a, std.testing.io, &env, .{ .provider = "fileonly", .model = "f", .models_file = path });
+    try std.testing.expectEqualStrings("fileonly-key", fileonly.api_key);
+}
+
+test "ZPI_MODELS_JSON rejects malformed JSON, oversize input, unsafe identifiers, and bad baseUrl" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try env.put("HOME", try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+
+    for ([_][]const u8{
+        "",
+        "{",
+        "{}",
+        "{\"providers\":[]}",
+        "{\"providers\":{\"p\":\"not-an-object\"}}",
+        "{\"providers\":{\"p\":{\"models\":\"not-an-array\"}}}",
+        "{\"providers\":{\"p\":{\"models\":[{\"id\":\"\"}]}}}",
+        "{\"providers\":{\"bad\u{202e}id\":{\"baseUrl\":\"http://127.0.0.1/v1\"}}}",
+        "{\"providers\":{\"p\":{\"baseUrl\":\"http://127.0.0.1/v1\",\"models\":[{\"id\":\"m\x1b[31m\"}]}}}",
+    }) |bad| {
+        try env.put("ZPI_MODELS_JSON", bad);
+        try std.testing.expectError(error.InvalidModelsEnvJson, load(a, std.testing.io, &env, .{}));
+    }
+
+    for ([_][]const u8{
+        "{\"providers\":{\"p\":{\"baseUrl\":\"ftp://example.com/v1\"}}}",
+        "{\"providers\":{\"p\":{\"baseUrl\":\"https://example.com/v1?token=1\"}}}",
+        "{\"providers\":{\"p\":{\"baseUrl\":\"https://example.com/v1#frag\"}}}",
+    }) |bad_url| {
+        try env.put("ZPI_MODELS_JSON", bad_url);
+        try std.testing.expectError(error.InvalidBaseUrl, load(a, std.testing.io, &env, .{}));
+    }
+
+    const huge = try a.alloc(u8, max_models_json_bytes + 1);
+    @memset(huge, ' ');
+    try env.put("ZPI_MODELS_JSON", huge);
+    try std.testing.expectError(error.ModelsEnvJsonTooLarge, load(a, std.testing.io, &env, .{}));
 }
