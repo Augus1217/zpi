@@ -97,4 +97,4 @@ Zpi 延续 `session/new`、`session/load`、`session/set_mode`、`session/set_co
 
 ## 待设计项
 
-[#8](https://github.com/syuchua/zpi/issues/8) 的 `read-only` 模式、`exit_plan` 计划审批、`ZPI_MODELS_JSON` 内联 Provider 注入和 `--permission-mode <interactive|once-only|deny>` 已在保留现有 `--unattended` 严格契约的前提下合入。后续批次再评估端点与凭据绑定迁移；首版仍不提供网络监听、通用客户端、自动批准、远程代码加载或任意自定义执行模式。
+[#8](https://github.com/syuchua/zpi/issues/8) / [#9](https://github.com/syuchua/zpi/pull/9) 的核心能力与安全加固（`read-only` 模式、`exit_plan` 计划审批、`ZPI_MODELS_JSON` 内联 Provider 注入、`--permission-mode <interactive|once-only|deny>` 及端点-凭据绑定加固）均已在保留现有 `--unattended` 严格契约的前提下合入。首版仍不提供网络监听、通用客户端、自动批准、远程代码加载或任意自定义执行模式。
