@@ -1,7 +1,88 @@
-//! Explicit system prompt inputs; no automatic project resource discovery.
+//! Explicit system prompt inputs plus user-profile `SYSTEM.md` and
+//! `APPEND_SYSTEM.md`; no automatic project resource discovery.
 const std = @import("std");
 pub const default_prompt = "You are a coding assistant. Use the available tools when needed. Read files before editing. Tool paths resolve from the working directory; do not assume a sandbox. Report results truthfully and concisely.";
+pub const user_file_name = "SYSTEM.md";
+pub const user_append_file_name = "APPEND_SYSTEM.md";
 pub const max_bytes = 1024 * 1024;
+
+pub const UserPrompts = struct {
+    replacement: ?[]u8 = null,
+    append: ?[]u8 = null,
+
+    pub fn deinit(self: UserPrompts, a: std.mem.Allocator) void {
+        if (self.replacement) |r| a.free(r);
+        if (self.append) |p| a.free(p);
+    }
+};
+
+/// Resolve the active user agent directory (`PI_CODING_AGENT_DIR` or
+/// `$HOME/.zpi/agent`). Returns null when neither is set.
+pub fn resolveAgentDir(a: std.mem.Allocator, launch_cwd: []const u8, home: ?[]const u8, agent_dir_env: ?[]const u8) !?[]u8 {
+    if (agent_dir_env) |agent_dir| {
+        if (agent_dir.len > 0) {
+            if (std.mem.indexOfScalar(u8, agent_dir, 0) != null or !std.unicode.utf8ValidateSlice(agent_dir)) {
+                return error.InvalidAgentDirectory;
+            }
+            if (std.mem.eql(u8, agent_dir, "~") or std.mem.startsWith(u8, agent_dir, "~/") or std.mem.startsWith(u8, agent_dir, "~\\")) {
+                const user_home = home orelse return error.MissingHome;
+                const expanded = if (agent_dir.len == 1)
+                    try a.dupe(u8, user_home)
+                else
+                    try std.fs.path.join(a, &.{ user_home, agent_dir[2..] });
+                defer a.free(expanded);
+                return try std.fs.path.resolveAlloc(a, &.{ launch_cwd, expanded });
+            }
+            return try std.fs.path.resolveAlloc(a, &.{ launch_cwd, agent_dir });
+        }
+    }
+    const user_home = home orelse return null;
+    if (user_home.len == 0) return null;
+    return try std.fs.path.join(a, &.{ user_home, ".zpi", "agent" });
+}
+
+fn loadOptionalFile(a: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
+    if (!isStatSafePath(path)) return error.InvalidSystemPrompt;
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    if (stat.kind != .file) return error.SystemPromptNotRegularFile;
+    if (stat.size > max_bytes) return error.SystemPromptTooLarge;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_bytes + 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.SystemPromptTooLarge,
+        else => return err,
+    };
+    defer a.free(bytes);
+    if (bytes.len > max_bytes) return error.SystemPromptTooLarge;
+    if (!std.unicode.utf8ValidateSlice(bytes) or std.mem.indexOfScalar(u8, bytes, 0) != null) return error.InvalidSystemPrompt;
+    const trimmed_bom = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    if (trimmed_bom.len == 0) return null;
+    return try a.dupe(u8, trimmed_bom);
+}
+
+/// Load optional `SYSTEM.md` (base replacement) and `APPEND_SYSTEM.md`
+/// (appended instructions) from the user's active agent directory.
+/// Missing or empty files return null; malformed/oversized/non-regular files
+/// fail closed. Project-local directories are never consulted here.
+pub fn loadUserPrompts(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    home: ?[]const u8,
+    agent_dir_env: ?[]const u8,
+) !UserPrompts {
+    const agent_dir = (try resolveAgentDir(a, launch_cwd, home, agent_dir_env)) orelse return .{};
+    defer a.free(agent_dir);
+    const system_path = try std.fs.path.join(a, &.{ agent_dir, user_file_name });
+    defer a.free(system_path);
+    const replacement = try loadOptionalFile(a, io, system_path);
+    errdefer if (replacement) |r| a.free(r);
+    const append_path = try std.fs.path.join(a, &.{ agent_dir, user_append_file_name });
+    defer a.free(append_path);
+    const append_text = try loadOptionalFile(a, io, append_path);
+    return .{ .replacement = replacement, .append = append_text };
+}
 
 /// Existing paths load UTF-8 file content with BOM removal; other inputs are
 /// literal text. Relative paths and `~` resolve from launch cwd and home.
@@ -129,4 +210,59 @@ test "long single-segment and multiline literal prompts bypass statFile cleanly"
     const resolved_multiline = try resolve(a, std.testing.io, dir, null, schema_instruction);
     defer a.free(resolved_multiline);
     try std.testing.expectEqualStrings(schema_instruction, resolved_multiline);
+}
+
+test "user SYSTEM.md and APPEND_SYSTEM.md load from agent dir with validation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    // Missing directory / files return null without error.
+    const empty = try loadUserPrompts(a, io, root, root, null);
+    defer empty.deinit(a);
+    try std.testing.expect(empty.replacement == null);
+    try std.testing.expect(empty.append == null);
+
+    // Default $HOME/.zpi/agent/SYSTEM.md and APPEND_SYSTEM.md with BOM stripping.
+    try tmp.dir.createDirPath(io, ".zpi/agent");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zpi/agent/SYSTEM.md", .data = "\xef\xbb\xbfCustom base prompt" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zpi/agent/APPEND_SYSTEM.md", .data = "Memory guidance" });
+    const from_home = try loadUserPrompts(a, io, root, root, null);
+    defer from_home.deinit(a);
+    try std.testing.expectEqualStrings("Custom base prompt", from_home.replacement.?);
+    try std.testing.expectEqualStrings("Memory guidance", from_home.append.?);
+
+    // PI_CODING_AGENT_DIR overrides default path (including ~/ expansion).
+    try tmp.dir.createDirPath(io, "custom-profile");
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom-profile/SYSTEM.md", .data = "Profile base" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom-profile/APPEND_SYSTEM.md", .data = "\xef\xbb\xbf" });
+    const from_env = try loadUserPrompts(a, io, root, root, "~/custom-profile");
+    defer from_env.deinit(a);
+    try std.testing.expectEqualStrings("Profile base", from_env.replacement.?);
+    try std.testing.expect(from_env.append == null);
+
+    // Fail-closed validation: NUL in env, directory as SYSTEM.md, NUL in content, oversized file.
+    try std.testing.expectError(error.InvalidAgentDirectory, loadUserPrompts(a, io, root, root, "bad\x00dir"));
+    try tmp.dir.createDirPath(io, "bad-dir/SYSTEM.md");
+    const bad_dir = try std.fs.path.join(a, &.{ root, "bad-dir" });
+    defer a.free(bad_dir);
+    try std.testing.expectError(error.SystemPromptNotRegularFile, loadUserPrompts(a, io, root, root, bad_dir));
+
+    try tmp.dir.createDirPath(io, "bad-nul");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad-nul/SYSTEM.md", .data = "bad\x00prompt" });
+    const bad_nul = try std.fs.path.join(a, &.{ root, "bad-nul" });
+    defer a.free(bad_nul);
+    try std.testing.expectError(error.InvalidSystemPrompt, loadUserPrompts(a, io, root, root, bad_nul));
+
+    try tmp.dir.createDirPath(io, "too-big");
+    const huge = try a.alloc(u8, max_bytes + 1);
+    defer a.free(huge);
+    @memset(huge, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "too-big/APPEND_SYSTEM.md", .data = huge });
+    const too_big = try std.fs.path.join(a, &.{ root, "too-big" });
+    defer a.free(too_big);
+    try std.testing.expectError(error.SystemPromptTooLarge, loadUserPrompts(a, io, root, root, too_big));
 }

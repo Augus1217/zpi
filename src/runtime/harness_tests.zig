@@ -1453,3 +1453,151 @@ test "deny_permissions enables compatibility-mode fail-stop and auto-denies unsa
         try std.testing.expect(std.mem.indexOf(u8, audit, "\"reason\":\"permission-mode-deny\"") != null);
     }
 }
+
+test "user SYSTEM.md and APPEND_SYSTEM.md customize default system prompt with CLI override and resume preservation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+    try tmp.dir.createDirPath(io, "agent");
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/SYSTEM.md", .data = "Custom Zpi base prompt" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/APPEND_SYSTEM.md", .data = "Memory rule A" });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    const projectSystem = struct {
+        fn text(alloc: std.mem.Allocator, h: *const Harness) ![]u8 {
+            const projected = try zpi.model.projectSystemPrompt(alloc, h.runtime.messages.items);
+            defer alloc.free(projected);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(alloc);
+            for (projected) |msg| {
+                if (msg.role != .system) continue;
+                for (msg.content) |part| {
+                    if (part == .text) {
+                        if (out.items.len > 0) try out.append(alloc, '\n');
+                        try out.appendSlice(alloc, part.text);
+                    }
+                }
+            }
+            return out.toOwnedSlice(alloc);
+        }
+    }.text;
+
+    // 1. New session uses SYSTEM.md + APPEND_SYSTEM.md, preserved across /new.
+    const sess_path = try std.fs.path.join(a, &.{ root, "session.jsonl" });
+    defer a.free(sess_path);
+    {
+        const h = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .session = sess_path,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h.deinit();
+        const s1 = try projectSystem(a, h);
+        defer a.free(s1);
+        try std.testing.expectEqualStrings("Custom Zpi base prompt\n\nMemory rule A", s1);
+        try h.store.ensureMaterialized();
+
+        _ = try h.newSession();
+        const s_new = try projectSystem(a, h);
+        defer a.free(s_new);
+        try std.testing.expectEqualStrings("Custom Zpi base prompt\n\nMemory rule A", s_new);
+    }
+
+    // 2. Resuming the saved session does NOT duplicate APPEND_SYSTEM.md.
+    {
+        const resumed = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .session = sess_path,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer resumed.deinit();
+        const s_res = try projectSystem(a, resumed);
+        defer a.free(s_res);
+        try std.testing.expectEqualStrings("Custom Zpi base prompt\n\nMemory rule A", s_res);
+    }
+
+    // 3. CLI --append-system-prompt appends once after SYSTEM.md + APPEND_SYSTEM.md.
+    {
+        const h_app = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .append_system_prompt = &.{"CLI extra"},
+            .no_proxy = true,
+            .no_session = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_app.deinit();
+        const s_app = try projectSystem(a, h_app);
+        defer a.free(s_app);
+        try std.testing.expectEqualStrings("Custom Zpi base prompt\n\nMemory rule A\n\nCLI extra", s_app);
+    }
+
+    // 4. Explicit CLI --system-prompt overrides both SYSTEM.md and APPEND_SYSTEM.md;
+    // empty --system-prompt "" resets to built-in default prompt.
+    {
+        const h_cli = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .system_prompt = "Strict CLI prompt",
+            .no_proxy = true,
+            .no_session = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_cli.deinit();
+        const s_cli = try projectSystem(a, h_cli);
+        defer a.free(s_cli);
+        try std.testing.expectEqualStrings("Strict CLI prompt", s_cli);
+
+        const h_reset = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .system_prompt = "",
+            .no_proxy = true,
+            .no_session = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_reset.deinit();
+        const s_reset = try projectSystem(a, h_reset);
+        defer a.free(s_reset);
+        try std.testing.expect(std.mem.indexOf(u8, s_reset, "You are a coding assistant.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s_reset, "Custom Zpi base prompt") == null);
+    }
+}

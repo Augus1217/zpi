@@ -540,6 +540,8 @@ pub const Harness = struct {
     subagent_tool: ?agent.Tool = null,
     /// Opted-in project context, framed as inert data for the system prompt.
     project_context: ?[]const u8 = null,
+    /// Arena-backed default system prompt (user SYSTEM.md / APPEND_SYSTEM.md or built-in default).
+    default_system_prompt: []const u8 = "",
     runtime: agent.Agent,
     sink: ?Sink = null,
     before_request: ?*const fn (*anyopaque) void = null,
@@ -704,6 +706,12 @@ pub const Harness = struct {
         for (options.append_system_prompt, additions) |input, *text| {
             text.* = try system_prompt.resolve(a, io, host_cwd, home, input);
         }
+        const user_prompts = try system_prompt.loadUserPrompts(a, io, host_cwd, home, environ.get("PI_CODING_AGENT_DIR"));
+        const default_base = user_prompts.replacement orelse activeDefaultPrompt();
+        self.default_system_prompt = if (user_prompts.append) |extra|
+            try system_prompt.compose(a, default_base, &.{extra})
+        else
+            default_base;
 
         self.settings = options.settings orelse try settings_mod.load(a, io, host_cwd, environ);
         if (options.max_turns == null) self.max_turns_override = self.settings.max_turns;
@@ -914,7 +922,7 @@ pub const Harness = struct {
         const previous = try self.store.projectedPathFrom(gpa, options.branch orelse self.store.active_leaf);
         defer gpa.free(previous);
         const instructions_update: ?[]const u8 = if (replacement != null or additions.len > 0) blk: {
-            var base: []const u8 = activeDefaultPrompt();
+            var base: []const u8 = self.default_system_prompt;
             var prior: std.ArrayList([]const u8) = .empty;
             defer prior.deinit(a);
             for (previous) |entry| {
@@ -1035,7 +1043,7 @@ pub const Harness = struct {
         try loadStoredMessages(&self.runtime, previous);
         if (options.branch) |id| try self.store.branch(id);
         if (self.runtime.messages.items.len == 0) {
-            try self.runtime.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
+            try self.runtime.append(.{ .role = .system, .content = &.{.{ .text = self.default_system_prompt }} });
             _ = try self.store.appendMessage(self.runtime.messages.items[0]);
         }
 
@@ -2323,7 +2331,7 @@ pub const Harness = struct {
             if (entry.message.role != .system) continue;
             try staged.append(entry.message);
         }
-        if (staged.messages.items.len == 0) try staged.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
+        if (staged.messages.items.len == 0) try staged.append(.{ .role = .system, .content = &.{.{ .text = self.default_system_prompt }} });
         for (staged.messages.items) |message| _ = try next.appendMessage(message);
         try self.attachSkills(&staged);
         self.runtime.deinit();
@@ -2430,7 +2438,7 @@ pub const Harness = struct {
 
         try loadStoredMessages(&staged, projected);
         if (staged.messages.items.len == 0) {
-            try staged.append(.{ .role = .system, .content = &.{.{ .text = activeDefaultPrompt() }} });
+            try staged.append(.{ .role = .system, .content = &.{.{ .text = self.default_system_prompt }} });
             _ = try next_store.appendMessage(staged.messages.items[0]);
         }
         try self.attachSkills(&staged);
@@ -5011,7 +5019,7 @@ pub const Harness = struct {
                 else => return error.UnsupportedSystemPrompt,
             };
         }
-        const base = if (active.items.len == 0) activeDefaultPrompt() else try std.mem.join(a, "\n", active.items);
+        const base = if (active.items.len == 0) self.default_system_prompt else try std.mem.join(a, "\n", active.items);
         const composed = try system_prompt.compose(a, base, additions);
         try runtime.append(.{ .role = .system, .content = &.{.{ .text = composed }}, .system_prompt_replace = true });
     }

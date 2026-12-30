@@ -135,7 +135,8 @@ const help = @import("manage").formatHelp(
     \\Piped stdin: UTF-8, up to 1 MiB; trimmed and prepended without a separator.
     \\Models: ~/.zpi/{[profile]s}/models.json; PI_CODING_AGENT_DIR, ZPI_MODELS_FILE,
     \\--models-file override in order. ZPI_MODELS_JSON injects inline providers (same
-    \\schema; same-name env providers replace file entries as a whole). Sessions use ~/.zpi/{[profile]s}/sessions/. Tools run with
+    \\schema; same-name env providers replace file entries as a whole). Sessions use ~/.zpi/{[profile]s}/sessions/.
+    \\Custom system prompt: place SYSTEM.md (replace default) or APPEND_SYSTEM.md (append) in ~/.zpi/{[profile]s}/ (or PI_CODING_AGENT_DIR). Tools run with
     \\your process permissions. Native plugins are experimental; pi parity remains incomplete.
     \\
 );

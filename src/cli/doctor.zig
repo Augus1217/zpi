@@ -12,6 +12,7 @@ const settings_mod = @import("settings");
 const skills = @import("skills");
 const prompt_templates = @import("prompt_templates");
 const context_files = @import("context_files");
+const system_prompt = @import("system_prompt");
 const mcp_config = @import("mcp_config");
 
 pub const Options = struct {
@@ -55,6 +56,7 @@ pub fn run(io: std.Io, a: std.mem.Allocator, env: *const std.process.Environ.Map
     if (options.no_prompt_templates) {
         try writer.writeAll("  templates: disabled by --no-prompt-templates\n");
     } else try templatesReport(io, a, writer, options);
+    try promptReport(io, a, writer, options, &warnings);
     try contextReport(io, a, writer, options);
     try mcpReport(io, a, writer, options);
     try searchReport(io, a, writer, options, &warnings);
@@ -319,6 +321,33 @@ fn templatesReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, opt
         if (trust) found.len -| base.len else 0,
         if (trust) " [project trust enabled]" else "",
     });
+}
+
+fn promptReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options, warnings: *usize) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const loaded = system_prompt.loadUserPrompts(
+        arena.allocator(),
+        io,
+        options.host_cwd,
+        options.home,
+        options.environ.get("PI_CODING_AGENT_DIR"),
+    ) catch |err| {
+        try writer.print("  prompt:   invalid ({s})\n", .{@errorName(err)});
+        warnings.* += 1;
+        return;
+    };
+    if (loaded.replacement) |rep| {
+        if (loaded.append) |app| {
+            try writer.print("  prompt:   custom SYSTEM.md ({d} B) + APPEND_SYSTEM.md ({d} B)\n", .{ rep.len, app.len });
+        } else {
+            try writer.print("  prompt:   custom SYSTEM.md ({d} B)\n", .{rep.len});
+        }
+    } else if (loaded.append) |app| {
+        try writer.print("  prompt:   default + APPEND_SYSTEM.md ({d} B)\n", .{app.len});
+    } else {
+        try writer.writeAll("  prompt:   default (place SYSTEM.md or APPEND_SYSTEM.md in agent dir to customize)\n");
+    }
 }
 
 fn contextReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {

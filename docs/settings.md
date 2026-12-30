@@ -238,6 +238,21 @@ Controls Zpi's off-context indexing for large tool outputs (see [docs/context-mo
 
 ---
 
+## Custom System Prompt (`SYSTEM.md` & `APPEND_SYSTEM.md`)
+
+You can customize Zpi's default system prompt globally without passing CLI flags on every run by placing Markdown files in your active profile directory (`~/.zpi/agent/` on Stable, `~/.zpi/nightly/` on Nightly, or `$PI_CODING_AGENT_DIR`):
+
+- **`SYSTEM.md`**: Replaces Zpi's built-in default system prompt (useful for tailoring overall behavior, memory conventions, or compact skill/tool usage instructions).
+- **`APPEND_SYSTEM.md`**: Appends persistent instructions after the base system prompt (whether built-in or from `SYSTEM.md`), without having to copy the default prompt.
+
+Precedence and behavior:
+- **New sessions**: `SYSTEM.md` (if non-empty) replaces the built-in default; `APPEND_SYSTEM.md` (if non-empty) appends after it; CLI `--append-system-prompt`, discovered skills (`--no-skills` to disable), and opt-in project context (`AGENTS.md` / `CLAUDE.md`) append after that.
+- **Explicit CLI override**: Passing `--system-prompt TEXT_OR_PATH` replaces both `SYSTEM.md` and `APPEND_SYSTEM.md` for that invocation. Pass `--system-prompt ""` to reset to Zpi's built-in default prompt.
+- **Resumed sessions**: Existing sessions keep the system prompt persisted in their transcript (so `APPEND_SYSTEM.md` is not duplicated across `-c` / `--session` resumes).
+- **Security & limits**: Only read from the user's active profile directory — never auto-discovered from untrusted project workspaces. Files must be regular UTF-8 files (BOM is stripped; empty files are ignored), up to **1 MiB** total. Run `zpi doctor` to verify whether Zpi detected your `SYSTEM.md` / `APPEND_SYSTEM.md`.
+
+---
+
 ## Default Sandbox vs Strict Sandbox
 
 | Setting | Default (`compatibility`, implicit `workspace-write`) | Strict (`--security secure` or explicit `sandboxMode` / `--sandbox`) |

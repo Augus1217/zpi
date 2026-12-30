@@ -390,6 +390,11 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "platform", .module = platform }, .{ .name = "sort", .module = sort_mod } },
     });
     recent_session.addImport("build_options", build_options_mod);
+    const system_prompt = b.createModule(.{
+        .root_source_file = b.path("src/cli/system_prompt.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const harness = b.addModule("harness", .{
         .root_source_file = b.path("src/runtime/harness.zig"),
         .target = target,
@@ -408,7 +413,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "plugins", .module = plugins },
             .{ .name = "plugin_manifest", .module = plugin_manifest },
             .{ .name = "worktree", .module = worktree },
-            .{ .name = "system_prompt", .module = b.createModule(.{ .root_source_file = b.path("src/cli/system_prompt.zig"), .target = target, .optimize = optimize }) },
+            .{ .name = "system_prompt", .module = system_prompt },
             .{ .name = "recent_session", .module = recent_session },
             .{ .name = "plan_tools", .module = b.createModule(.{ .root_source_file = b.path("src/tools/plan_tools.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "text", .module = text_mod } } }) },
         },
@@ -418,7 +423,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/cli/doctor.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "config", .module = config }, .{ .name = "settings", .module = settings }, .{ .name = "context_files", .module = context_files }, .{ .name = "error_hint", .module = error_hint }, .{ .name = "skills", .module = skills }, .{ .name = "prompt_templates", .module = prompt_templates }, .{ .name = "mcp_config", .module = mcp_config } },
+        .imports = &.{ .{ .name = "zpi", .module = core }, .{ .name = "config", .module = config }, .{ .name = "settings", .module = settings }, .{ .name = "context_files", .module = context_files }, .{ .name = "system_prompt", .module = system_prompt }, .{ .name = "error_hint", .module = error_hint }, .{ .name = "skills", .module = skills }, .{ .name = "prompt_templates", .module = prompt_templates }, .{ .name = "mcp_config", .module = mcp_config } },
     });
     doctor.addImport("build_options", build_options_mod);
     const pi_session = b.createModule(.{

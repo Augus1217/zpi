@@ -172,6 +172,9 @@ const rules = [_]Rule{
     .{ .name = "McpConfigTooLarge", .text = "mcp.json exceeds the 1 MiB limit", .exit_code = 1 },
     .{ .name = "McpServerNotFound", .text = "no MCP server with that name was found in mcp.json", .exit_code = 1 },
     .{ .name = "InvalidAgentDirectory", .text = "PI_CODING_AGENT_DIR must be a UTF-8 path without NUL bytes", .exit_code = 2 },
+    .{ .name = "InvalidSystemPrompt", .text = "system prompt and SYSTEM.md/APPEND_SYSTEM.md must be valid UTF-8 without NUL bytes", .exit_code = 2 },
+    .{ .name = "SystemPromptTooLarge", .text = "system prompt content (including SYSTEM.md/APPEND_SYSTEM.md and additions) must be 1 MiB or less", .exit_code = 2 },
+    .{ .name = "SystemPromptNotRegularFile", .text = "system prompt path (including SYSTEM.md/APPEND_SYSTEM.md) must point to a regular file, not a directory", .exit_code = 2 },
     .{ .name = "MissingHome", .text = "a ~ path needs HOME to be set", .exit_code = 2 },
     .{ .name = "FileNotFound", .text = "a referenced file is missing; check --session, --models-file, --image and @file paths", .exit_code = 2 },
     .{ .name = "AccessDenied", .text = "permission denied for a referenced path", .exit_code = 2 },
@@ -238,6 +241,7 @@ test "diagnostics keep the error-name line and add static detail only when verbo
         "IncompleteAuditLog",                 "AuditLogFailed",                    "InvalidBaseUrl",             "InvalidModelsEnvJson",
         "ModelsEnvJsonTooLarge",              "HostCommandBlockedByMode",          "BackgroundTasksActive",      "InvalidPermissionMode",
         "ConflictingPermissionMode",          "InvalidEndpoint",                   "CrossOriginRedirectBlocked", "CredentialEndpointConflict",
+        "InvalidSystemPrompt",                "SystemPromptTooLarge",              "SystemPromptNotRegularFile",
     }) |name| try std.testing.expect(hintFor(name) != null);
     try std.testing.expect(hintFor("SomeUnlistedError") == null);
     try std.testing.expect(std.mem.indexOf(u8, hintFor("HttpConnectionClosing").?.text, "before sending response headers") != null);
