@@ -3778,6 +3778,8 @@ def check_v044_modal_and_external_path(root, environment, server):
         time.sleep(0.05)
         os.write(master, b'\x1b[B\r')
         expect(b'picked beta ok', m1)
+        idle1 = expect(b'\x1b]7501;state=idle:app=zpi\x1b\\', m1)
+        expect(b'\x1b]0;zpi \xc2\xb7 v044-work\x1b\\', idle1)
 
         # 2. Automatic External Path Access modal + save to settings.json (when OS sandbox active).
         if has_sandbox:
@@ -3794,6 +3796,8 @@ def check_v044_modal_and_external_path(root, environment, server):
             row = int(cells[-1][1])
             os.write(master, f'\x1b[<0;50;{row}M\x1b[<0;50;{row}m'.encode())
             expect(b'outside read ok', m2)
+            idle2 = expect(b'\x1b]7501;state=idle:app=zpi\x1b\\', m2)
+            expect(b'\x1b]0;zpi \xc2\xb7 v044-work\x1b\\', idle2)
 
             saved = json.loads((agent_dir / 'settings.json').read_text())
             assert outside_canon in saved.get('sandboxExtraReadPaths', []), saved
@@ -3803,6 +3807,7 @@ def check_v044_modal_and_external_path(root, environment, server):
             os.write(master, b'/sandbox\r')
             expect(b'Show sandbox status', s1)
             os.write(master, b'\x1b')
+            time.sleep(0.05)
             os.write(master, b'/sandbox status\r')
             expect(outside_canon.encode(), s1)
 

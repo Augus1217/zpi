@@ -351,7 +351,8 @@ fn updateBinary(
 
     var rand: [8]u8 = undefined;
     io.random(&rand);
-    const stage_dir = try std.fmt.allocPrint(a, "{s}/.update-{x}", .{ opt_dir, &rand });
+    const stage_name = try std.fmt.allocPrint(a, ".update-{x}", .{&rand});
+    const stage_dir = try std.fs.path.join(a, &.{ opt_dir, stage_name });
     defer std.Io.Dir.cwd().deleteTree(io, stage_dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, stage_dir);
 
@@ -426,6 +427,69 @@ fn updateBinary(
     try writer.print("Updated Zpi {s} -> {s} ({s}) at {s}\n", .{ current_version, target_version, platform, link_path });
 }
 
+const win32 = if (builtin.os.tag == .windows) struct {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_NOT_SAME_DEVICE: u32 = 17;
+    const ERROR_SHARING_VIOLATION: u32 = 32;
+    const ERROR_LOCK_VIOLATION: u32 = 33;
+    const ERROR_FILE_EXISTS: u32 = 80;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    extern "kernel32" fn MoveFileExW(
+        lpExistingFileName: [*:0]const u16,
+        lpNewFileName: ?[*:0]const u16,
+        dwFlags: u32,
+    ) callconv(.winapi) i32;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+} else struct {};
+
+fn toWin32PathZ(a: std.mem.Allocator, path: []const u8) ![:0]u16 {
+    const normalized = try a.dupe(u8, path);
+    defer a.free(normalized);
+    for (normalized) |*c| {
+        if (c.* == '/') c.* = '\\';
+    }
+    return std.unicode.utf8ToUtf16LeAllocZ(a, normalized);
+}
+
+// On Windows, `std.Io.Dir.rename` opens the source with `GENERIC_WRITE`, which
+// fails with `STATUS_SHARING_VIOLATION` (`error.FileBusy`) on a running EXE.
+// `MoveFileExW` opens with `DELETE | SYNCHRONIZE`, allowing both the swap and
+// rollback of the active executable.
+fn renamePath(io: std.Io, a: std.mem.Allocator, source: []const u8, dest: []const u8, replace_existing: bool) !void {
+    if (comptime builtin.os.tag != .windows) {
+        return std.Io.Dir.cwd().rename(source, std.Io.Dir.cwd(), dest, io);
+    }
+
+    const src_w = try toWin32PathZ(a, source);
+    defer a.free(src_w);
+    const dst_w = try toWin32PathZ(a, dest);
+    defer a.free(dst_w);
+    const flags: u32 = if (replace_existing) win32.MOVEFILE_REPLACE_EXISTING else 0;
+
+    var attempt: u6 = 0;
+    while (true) {
+        if (win32.MoveFileExW(src_w.ptr, dst_w.ptr, flags) != 0) return;
+        switch (win32.GetLastError()) {
+            win32.ERROR_FILE_NOT_FOUND, win32.ERROR_PATH_NOT_FOUND => return error.FileNotFound,
+            win32.ERROR_NOT_SAME_DEVICE => return error.CrossDevice,
+            win32.ERROR_FILE_EXISTS, win32.ERROR_ALREADY_EXISTS => return error.PathAlreadyExists,
+            win32.ERROR_ACCESS_DENIED, win32.ERROR_SHARING_VIOLATION, win32.ERROR_LOCK_VIOLATION => |code| {
+                if (attempt < 5) {
+                    io.sleep(.fromMilliseconds(@as(i64, 10) << attempt), .awake) catch {};
+                    attempt += 1;
+                    continue;
+                }
+                return if (code == win32.ERROR_ACCESS_DENIED) error.AccessDenied else error.FileBusy;
+            },
+            else => return error.UpdateFailed,
+        }
+    }
+}
+
 // Stage everything on the destination volume. Windows allows renaming a
 // running executable but not overwriting it. Restore both paths on failure.
 fn installWindowsRuntime(io: std.Io, a: std.mem.Allocator, stage: []const u8, extracted: []const u8, runtime: []const u8, exe: []const u8) !void {
@@ -440,18 +504,17 @@ fn installWindowsRuntime(io: std.Io, a: std.mem.Allocator, stage: []const u8, ex
     const previous = try std.fs.path.join(a, &.{ stage, "previous" });
     const backup = try a.print("{s}.old", .{exe});
     try cwd.copyFile(source, cwd, staged, io, .{});
-    const replacing = try moveIfPresent(io, runtime, previous);
-    errdefer if (replacing) cwd.rename(previous, cwd, runtime, io) catch {};
-    try cwd.rename(extracted, cwd, runtime, io);
-    errdefer cwd.rename(runtime, cwd, extracted, io) catch {};
-    const had_exe = try moveIfPresent(io, exe, backup);
-    errdefer if (had_exe) cwd.rename(backup, cwd, exe, io) catch {};
-    try cwd.rename(staged, cwd, exe, io);
+    const replacing = try moveIfPresent(io, a, runtime, previous, false);
+    errdefer if (replacing) renamePath(io, a, previous, runtime, false) catch {};
+    try renamePath(io, a, extracted, runtime, false);
+    errdefer renamePath(io, a, runtime, extracted, false) catch {};
+    const had_exe = try moveIfPresent(io, a, exe, backup, true);
+    errdefer if (had_exe) renamePath(io, a, backup, exe, true) catch {};
+    try renamePath(io, a, staged, exe, true);
 }
 
-fn moveIfPresent(io: std.Io, source: []const u8, dest: []const u8) !bool {
-    const cwd = std.Io.Dir.cwd();
-    cwd.rename(source, cwd, dest, io) catch |err| switch (err) {
+fn moveIfPresent(io: std.Io, a: std.mem.Allocator, source: []const u8, dest: []const u8, replace_existing: bool) !bool {
+    renamePath(io, a, source, dest, replace_existing) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
@@ -494,6 +557,21 @@ test "Windows runtime switch rejects incomplete installs and rolls back a failed
     try tmp.dir.access(io, "runtime/share/zpi/zpi-plugin-host.mjs", .{});
     try std.testing.expectEqualStrings("after", try tmp.dir.readFileAlloc(io, "zpi-nightly.exe", a, .limited(100)));
     try std.testing.expectEqualStrings("before", try tmp.dir.readFileAlloc(io, "zpi-nightly.exe.old", a, .limited(100)));
+
+    // A second consecutive update cleanly replaces an existing `.old` backup file.
+    const stage2 = try std.fs.path.join(a, &.{ root, "stage2" });
+    const extracted2 = try std.fs.path.join(a, &.{ stage2, "candidate" });
+    try tmp.dir.createDirPath(io, "stage2/candidate/bin");
+    try tmp.dir.createDirPath(io, "stage2/candidate/share/zpi");
+    try tmp.dir.writeFile(io, .{ .sub_path = "stage2/candidate/bin/zpi.exe", .data = "after2" });
+    for ([_][]const u8{ "pi-sdk.mjs", "ts-host.mjs", "zpi-plugin-host.mjs" }) |name| {
+        const path = try std.fs.path.join(a, &.{ "stage2/candidate/share/zpi", name });
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "host2" });
+    }
+    try installWindowsRuntime(io, a, stage2, extracted2, runtime, exe);
+    try std.testing.expectEqualStrings("host2", try tmp.dir.readFileAlloc(io, "runtime/share/zpi/zpi-plugin-host.mjs", a, .limited(100)));
+    try std.testing.expectEqualStrings("after2", try tmp.dir.readFileAlloc(io, "zpi-nightly.exe", a, .limited(100)));
+    try std.testing.expectEqualStrings("after", try tmp.dir.readFileAlloc(io, "zpi-nightly.exe.old", a, .limited(100)));
 }
 
 test "nightly discovery requires the rolling prerelease" {
