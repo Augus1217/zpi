@@ -14,7 +14,11 @@ pub fn formatSkillsStatusAlloc(self: anytype, a: std.mem.Allocator) ![]u8 {
         0;
 
     if (self.discovered_skills.len == 0) {
-        try out.appendSlice(a, "No skills discovered.\nSearched user roots: ~/.agents/skills, ~/.zpi/agent/skills, ~/.claude/skills, ~/.codex/skills, ~/.opencode/skills");
+        if (self.settings.skills.discover_external) {
+            try out.appendSlice(a, "No skills discovered.\nSearched user roots: ~/.agents/skills, ~/.zpi/agent/skills, ~/.claude/skills, ~/.codex/skills, ~/.opencode/skills");
+        } else {
+            try out.appendSlice(a, "No skills discovered.\nSearched user roots: ~/.agents/skills, ~/.zpi/agent/skills (external roots disabled)");
+        }
         if (self.settings.skill_paths.len > 0) {
             try out.print(a, " + {d} settings skillPaths", .{self.settings.skill_paths.len});
         }
@@ -25,10 +29,24 @@ pub fn formatSkillsStatusAlloc(self: anytype, a: std.mem.Allocator) ![]u8 {
         return out.toOwnedSlice(a);
     }
 
-    try out.print(a, "Loaded skills ({d}):\n", .{self.discovered_skills.len});
+    const summary = self.skills_prompt_summary;
+    switch (summary.effective_mode) {
+        .full => try out.print(a, "Loaded skills ({d}) [prompt: full]:\n", .{self.discovered_skills.len}),
+        .tiered => try out.print(a, "Loaded skills ({d}) [prompt: tiered — {d} hot, {d} cold via skill_search]:\n", .{
+            self.discovered_skills.len,
+            summary.hot_count,
+            summary.cold_count,
+        }),
+        .off => try out.print(a, "Loaded skills ({d}) [prompt: off]:\n", .{self.discovered_skills.len}),
+    }
     for (self.discovered_skills) |sk| {
         try out.print(a, "  • {s}  [{s}", .{ sk.name, sk.source_label });
-        if (sk.disable_model_invocation) try out.appendSlice(a, ", manual-only");
+        if (sk.disable_model_invocation) {
+            try out.appendSlice(a, ", manual-only");
+        } else if (skills.isDisabled(sk, self.settings.skills.disabled)) {
+            try out.appendSlice(a, ", disabled-for-model");
+        }
+        if (skills.isPinned(sk, self.settings.skills.pinned)) try out.appendSlice(a, ", pinned");
         if (!sk.user_invocable) try out.appendSlice(a, ", model-only");
         if (sk.allowed_tools.len > 0) try out.print(a, ", {d} allowed-tools", .{sk.allowed_tools.len});
         try out.appendSlice(a, "]");

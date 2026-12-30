@@ -497,6 +497,8 @@ pub const Harness = struct {
     discovered_skills: []Skill,
     trust_project_skills: bool = false,
     skills_prompt: []const u8,
+    skills_prompt_summary: skills.PromptSummary = .{},
+    skill_search_ctx: SkillSearchContext = .{},
     discovered_templates: []const Template,
     discovered_mcp_prompts: []const zpi.mcp_tools.DiscoveredPrompt = &.{},
     base_discovered_mcp_prompts: []const zpi.mcp_tools.DiscoveredPrompt = &.{},
@@ -825,10 +827,21 @@ pub const Harness = struct {
             .settings_paths = self.settings.skill_paths,
             .explicit_paths = options.skills,
             .trust_project = self.trust_project_skills,
+            .discover_external = self.settings.skills.discover_external,
             .enabled = !options.no_skills,
         });
         errdefer skills.freeSkills(a, self.discovered_skills);
-        self.skills_prompt = try skills.formatPrompt(a, self.discovered_skills);
+        self.skill_search_ctx = .{
+            .discovered = self.discovered_skills,
+            .disabled = self.settings.skills.disabled,
+        };
+        const skill_plan = skills.classifyPrompt(self.discovered_skills, .{
+            .mode = toSkillsPromptMode(self.settings.skills.prompt_mode),
+            .tiered_threshold = self.settings.skills.tiered_threshold,
+            .max_description_bytes = self.settings.skills.max_description_bytes,
+            .pinned = self.settings.skills.pinned,
+            .disabled = self.settings.skills.disabled,
+        });
 
         self.discovered_templates = try prompt_templates.discover(a, io, .{
             .launch_cwd = host_cwd,
@@ -888,7 +901,7 @@ pub const Harness = struct {
             .temp_dir = self.tool_set.temp_dir,
             .fail_stop = self.deny_permissions,
         };
-        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 7);
+        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 8);
         @memcpy(builtins[0..self.tool_set.tools.len], self.tool_set.tools);
         builtins[self.tool_set.tools.len] = try plan_tools.makeTodoTool(a, &self.todo_ctx);
         builtins[self.tool_set.tools.len + 1] = try plan_tools.makeAskUserTool(a, &self.ask_ctx);
@@ -897,6 +910,7 @@ pub const Harness = struct {
         builtins[self.tool_set.tools.len + 4] = try zpi.context_store.makeReadTool(a, &self.context_store);
         builtins[self.tool_set.tools.len + 5] = try zpi.code_mode.makeCodeExecTool(a, &self.code_bridge);
         builtins[self.tool_set.tools.len + 6] = try plan_tools.makeExitPlanTool(a, &self.exit_plan_ctx);
+        builtins[self.tool_set.tools.len + 7] = try makeSkillSearchTool(a, &self.skill_search_ctx);
         self.subagent_tool = builtins[self.tool_set.tools.len + 2];
         var registered_tools: []const agent.Tool = builtins;
         self.native_modules = try a.alloc(zpi.native_runtime.Module, options.native_plugins.len);
@@ -975,11 +989,12 @@ pub const Harness = struct {
         self.tool_selection = saved_selection;
         const selected = try tool_selection.select(a, candidates, saved_selection);
         // exit_plan is only advertised in Plan Mode while a plan approval callback is
-        // registered; keep it out of the default tool list.
+        // registered; skill_search is only advertised when tiered skill disclosure is active.
         var default_list: std.ArrayList(agent.Tool) = .empty;
         var plan_list: std.ArrayList(agent.Tool) = .empty;
         var plan_no_exit_list: std.ArrayList(agent.Tool) = .empty;
         var read_only_list: std.ArrayList(agent.Tool) = .empty;
+        var has_skill_search_tool = false;
         for (selected) |index| {
             const t = registered_tools[index];
             // Restricted modes bypass extension gate/result hooks entirely: the
@@ -987,6 +1002,9 @@ pub const Harness = struct {
             // observe or rewrite plan/read-only tool calls.
             const native = zpi.extension_tools.unwrapBuiltin(t);
             const is_exit_plan = native.builtin and std.mem.eql(u8, native.definition.name, "exit_plan");
+            const is_skill_search = native.builtin and std.mem.eql(u8, native.definition.name, "skill_search");
+            if (is_skill_search and skill_plan.effective_mode != .tiered) continue;
+            if (is_skill_search) has_skill_search_tool = true;
             if (!is_exit_plan) try default_list.append(a, t);
             if (isPlanModeSafeTool(native)) {
                 try plan_list.append(a, native);
@@ -994,6 +1012,16 @@ pub const Harness = struct {
             }
             if (isReadOnlyModeSafeTool(native)) try read_only_list.append(a, native);
         }
+        const formatted_skills = try skills.formatPromptWithOptions(a, self.discovered_skills, .{
+            .mode = toSkillsPromptMode(self.settings.skills.prompt_mode),
+            .tiered_threshold = self.settings.skills.tiered_threshold,
+            .max_description_bytes = self.settings.skills.max_description_bytes,
+            .pinned = self.settings.skills.pinned,
+            .disabled = self.settings.skills.disabled,
+            .has_search_tool = has_skill_search_tool,
+        });
+        self.skills_prompt = formatted_skills.text;
+        self.skills_prompt_summary = formatted_skills.summary;
         self.enabled_tools = try default_list.toOwnedSlice(a);
         self.base_enabled_tools = self.enabled_tools;
         self.all_enabled_tools = self.enabled_tools;
@@ -1974,6 +2002,7 @@ pub const Harness = struct {
         try candidates.append(allocator, .{ .name = "todo", .builtin = true });
         try candidates.append(allocator, .{ .name = "ask_user", .builtin = true });
         try candidates.append(allocator, .{ .name = "exit_plan", .builtin = true });
+        try candidates.append(allocator, .{ .name = "skill_search", .builtin = true });
         if (self.subagent_tool) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
         for (self.plugin_tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = false });
         for (self.native_modules[0..self.native_loaded]) |*module| {
@@ -5210,6 +5239,125 @@ pub const Harness = struct {
         self.fallback_state = null;
         self.model_mutex.unlock(self.io);
         if (old) |fb| fb.destroy(self.gpa);
+    }
+
+    const SkillSearchContext = struct {
+        discovered: []const Skill = &.{},
+        disabled: []const []const u8 = &.{},
+    };
+
+    fn toSkillsPromptMode(mode: settings_mod.SkillPromptMode) skills.PromptMode {
+        return switch (mode) {
+            .auto => .auto,
+            .full => .full,
+            .tiered => .tiered,
+            .off => .off,
+        };
+    }
+
+    fn makeSkillSearchTool(a: std.mem.Allocator, ctx: *SkillSearchContext) !agent.Tool {
+        const schema_json =
+            \\{"type":"object","properties":{"query":{"type":"string","description":"Keyword, topic, or skill name to search for (max 256 bytes). Omit or pass an empty string to list available skills."},"limit":{"type":"integer","minimum":1,"maximum":32,"description":"Maximum number of matching skills to return (default 8, max 32)."}},"additionalProperties":false}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, schema_json, .{});
+        try agent.schema.validateDefinition(a, parsed.value);
+        return .{
+            .definition = .{
+                .name = "skill_search",
+                .description = "Search installed skills listed under <other_skills> by name or keyword to retrieve their description, argument hint, and SKILL.md location for loading with the read tool.",
+                .parameters = parsed.value,
+            },
+            .capability = .filesystem_read,
+            .builtin = true,
+            .read_only_concurrent = true,
+            .context = ctx,
+            .execute = executeSkillSearch,
+        };
+    }
+
+    fn executeSkillSearch(context: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyerror!agent.ToolResult {
+        const sctx: *const SkillSearchContext = @ptrCast(@alignCast(context orelse return error.SkillSearchUnavailable));
+        if (args != .object) return error.ExpectedObject;
+
+        var key_it = args.object.iterator();
+        while (key_it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (!std.mem.eql(u8, k, "query") and !std.mem.eql(u8, k, "limit")) {
+                return .{
+                    .text = try std.fmt.allocPrint(ctx.allocator, "Unknown argument: {s}", .{k}),
+                    .is_error = true,
+                };
+            }
+        }
+
+        var query: []const u8 = "";
+        if (args.object.get("query")) |qv| {
+            if (qv != .string) return error.ExpectedString;
+            if (qv.string.len > 256) {
+                return .{
+                    .text = try ctx.allocator.dupe(u8, "query exceeds maximum length of 256 bytes"),
+                    .is_error = true,
+                };
+            }
+            if (!std.unicode.utf8ValidateSlice(qv.string) or std.mem.indexOfScalar(u8, qv.string, 0) != null) {
+                return .{
+                    .text = try ctx.allocator.dupe(u8, "query must be valid UTF-8 without NUL bytes"),
+                    .is_error = true,
+                };
+            }
+            query = qv.string;
+        }
+
+        var limit: usize = 8;
+        if (args.object.get("limit")) |lv| {
+            const raw = switch (lv) {
+                .integer => |n| n,
+                .number_string => |s| std.fmt.parseInt(i64, s, 10) catch {
+                    return .{
+                        .text = try ctx.allocator.dupe(u8, "limit must be an integer between 1 and 32"),
+                        .is_error = true,
+                    };
+                },
+                else => {
+                    return .{
+                        .text = try ctx.allocator.dupe(u8, "limit must be an integer between 1 and 32"),
+                        .is_error = true,
+                    };
+                },
+            };
+            if (raw < 1 or raw > 32) {
+                return .{
+                    .text = try ctx.allocator.dupe(u8, "limit must be between 1 and 32"),
+                    .is_error = true,
+                };
+            }
+            limit = @intCast(raw);
+        }
+
+        const hits = try skills.searchSkillsAlloc(ctx.allocator, sctx.discovered, sctx.disabled, query, limit);
+        defer ctx.allocator.free(hits);
+
+        if (hits.len == 0) {
+            return .{ .text = try ctx.allocator.dupe(u8, "No matching skills found.") };
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(ctx.allocator);
+        try out.print(ctx.allocator, "Found {d} matching skill(s):\n", .{hits.len});
+        for (hits) |hit| {
+            const sk = sctx.discovered[hit.index];
+            try out.print(ctx.allocator, "- {s} [{s}]\n  description: {s}\n  location: {s}\n", .{
+                sk.name,
+                sk.source_label,
+                sk.description,
+                sk.path,
+            });
+            if (sk.argument_hint) |hint| {
+                try out.print(ctx.allocator, "  argument-hint: {s}\n", .{hint});
+            }
+        }
+        try out.appendSlice(ctx.allocator, "Use the read tool on a skill's location to load its full instructions.");
+        return .{ .text = try out.toOwnedSlice(ctx.allocator) };
     }
 
     fn firstMessageText(message: zpi.model.Message) []const u8 {

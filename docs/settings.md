@@ -68,6 +68,14 @@ In the TUI or an ACP session, `/reload` rereads the current provider and literal
   "skillPaths": [
     "~/shared-skills"
   ],
+  "skills": {
+    "promptMode": "auto",
+    "tieredThreshold": 16,
+    "maxDescriptionBytes": 200,
+    "pinned": [],
+    "disabled": [],
+    "discoverExternal": true
+  },
 
   // Context management
   "contextMode": {
@@ -150,7 +158,28 @@ Example with OpenRouter upstream pinning and reasoning-effort aliases:
 | `shell` | `string` | `"auto"` | Windows agent shell selection. `"auto"` prefers PowerShell 7 and then Git Bash. `"pwsh"` and `"git-bash"` require that shell. Overridden by `--shell`. Windows PowerShell 5.1 and CMD are excluded as agent shells. |
 | `plugins` | `string[]` | `[]` | Up to 8 local plugin manifest/directory paths (`~/` and paths relative to `settings.json` are supported). Managed by `zpi plugin install\|add\|remove`; skipped per run with `--no-plugins`. ACP always ignores this list. Use [`--mode acp --plugin PATH`](../packages/zpi-acp-sdk/README.md) for each trusted Worker. |
 | `skillPaths` | `string[]` | `[]` | Up to 32 additional `SKILL.md` directories or files (`~/` and paths relative to `settings.json` are supported), loaded alongside `~/.agents/skills`, `~/.zpi/agent/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.opencode/skills`. Skipped with `--no-skills`. |
+| `skills` | `object` | `{}` | Controls tiered skill prompt disclosure (`L0` / `L1` / `L2`), description truncation, pinned/disabled skills, and external root scanning. See [Tiered Skill Disclosure (`skills`)](#tiered-skill-disclosure-skills). |
 | `hooks` | `object` | `{}` | Local shell lifecycle hooks with optional arrays `preToolUse`, `postToolUse`, and `stop` (max 16 rules per event). Each rule accepts `{ "command": "...", "matcher": "*", "timeoutMs": 10000, "validate": false }` (`timeoutMs`: `100`–`60000`). `hooks.maxStopRetries` (`0`–`3`, default `1`) bounds opt-in `stop` validation retries. |
+
+#### Tiered Skill Disclosure (`skills`)
+
+When many `SKILL.md` files are installed across user directories, injecting every full XML entry into the system prompt consumes tokens on every turn. Zpi automatically switches from full disclosure to tiered disclosure (`L0` / `L1` / `L2`) once visible skills exceed `tieredThreshold`:
+
+- **`full`** (default when visible skills `<= tieredThreshold`): injects `<skill>` XML entries for all visible skills (truncating long descriptions at `maxDescriptionBytes`). `skill_search` is **not** registered (zero extra tool schema tokens).
+- **`tiered`** (automatic in `"auto"` when visible skills `> tieredThreshold`, or always when `"promptMode": "tiered"`):
+  - **Hot skills** (`pinned`, trusted `project:*` skills, and CLI `--skill` explicit skills) keep full `<skill>` XML entries with description and `SKILL.md` path (**L1**).
+  - **Cold skills** (remaining user skills) appear only as a compact comma-separated name index inside `<other_skills>` (**L0**).
+  - The built-in read-only `skill_search` tool is enabled automatically (including in Plan Mode and Read-Only Mode) so the model can query cold skills on demand to fetch their description and path (**L1**), then load `SKILL.md` with `read` (**L2**).
+- **`off`**: omits `<available_skills>` from the system prompt and does not register `skill_search`; manual `/skill:<name>` expansion still works.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `skills.promptMode` | `string` | `"auto"` | `"auto"` (switches to tiered above `tieredThreshold`), `"full"`, `"tiered"`, or `"off"`. |
+| `skills.tieredThreshold` | `integer` | `16` | Visible skill count above which `"auto"` activates tiered mode (`1`–`256`). |
+| `skills.maxDescriptionBytes` | `integer` | `200` | UTF-8-safe byte cap for each `<description>` emitted into the system prompt (`32`–`1024`). |
+| `skills.pinned` | `string[]` | `[]` | Up to 64 skill names always kept in the hot `<skill>` tier during tiered disclosure. |
+| `skills.disabled` | `string[]` | `[]` | Up to 256 skill names hidden from the system prompt and `skill_search` (still invocable manually with `/skill:<name>`). |
+| `skills.discoverExternal` | `boolean` | `true` | Scan `~/.claude/skills`, `~/.codex/skills`, and `~/.opencode/skills` in addition to `~/.agents/skills`, `~/.zpi/agent/skills`, and `skillPaths`. Set `false` to skip external ecosystems. |
 
 ### Tiered Model Routing & Fallbacks (`routing`)
 
@@ -242,11 +271,13 @@ Controls Zpi's off-context indexing for large tool outputs (see [docs/context-mo
 
 You can customize Zpi's default system prompt globally without passing CLI flags on every run by placing Markdown files in your active profile directory (`~/.zpi/agent/` on Stable, `~/.zpi/nightly/` on Nightly, or `$PI_CODING_AGENT_DIR`):
 
-- **`SYSTEM.md`**: Replaces Zpi's built-in default system prompt (useful for tailoring overall behavior, memory conventions, or compact skill/tool usage instructions).
+- **`SYSTEM.md`**: Replaces Zpi's built-in default system prompt (useful for tailoring overall behavior, memory conventions, or compact skill/tool usage instructions). Zpi's built-in default prompt is:
+  > `You are a coding assistant. Use the available tools when needed. Read files before editing. Tool paths resolve from the working directory; do not assume a sandbox. Report results truthfully and concisely.`
+  (On Windows, Zpi also appends a one-line note naming the active `bash` shell.)
 - **`APPEND_SYSTEM.md`**: Appends persistent instructions after the base system prompt (whether built-in or from `SYSTEM.md`), without having to copy the default prompt.
 
 Precedence and behavior:
-- **New sessions**: `SYSTEM.md` (if non-empty) replaces the built-in default; `APPEND_SYSTEM.md` (if non-empty) appends after it; CLI `--append-system-prompt`, discovered skills (`--no-skills` to disable), and opt-in project context (`AGENTS.md` / `CLAUDE.md`) append after that.
+- **New sessions**: `SYSTEM.md` (if non-empty) replaces the built-in default; `APPEND_SYSTEM.md` (if non-empty) appends after it; CLI `--append-system-prompt`, discovered skills (`--no-skills` to disable), and opt-in project context (`AGENTS.md` / `CLAUDE.md`) append after that. Deleting or emptying `SYSTEM.md` (or `APPEND_SYSTEM.md`) immediately restores Zpi's built-in default on new sessions.
 - **Explicit CLI override**: Passing `--system-prompt TEXT_OR_PATH` replaces both `SYSTEM.md` and `APPEND_SYSTEM.md` for that invocation. Pass `--system-prompt ""` to reset to Zpi's built-in default prompt.
 - **Resumed sessions**: Existing sessions keep the system prompt persisted in their transcript (so `APPEND_SYSTEM.md` is not duplicated across `-c` / `--session` resumes).
 - **Security & limits**: Only read from the user's active profile directory — never auto-discovered from untrusted project workspaces. Files must be regular UTF-8 files (BOM is stripped; empty files are ignored), up to **1 MiB** total. Run `zpi doctor` to verify whether Zpi detected your `SYSTEM.md` / `APPEND_SYSTEM.md`.

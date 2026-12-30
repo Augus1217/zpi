@@ -53,6 +53,17 @@ pub const Routing = struct {
     }
 };
 
+pub const SkillPromptMode = enum { auto, full, tiered, off };
+
+pub const SkillsConfig = struct {
+    prompt_mode: SkillPromptMode = .auto,
+    tiered_threshold: u16 = 16,
+    max_description_bytes: u16 = 200,
+    pinned: []const []const u8 = &.{},
+    disabled: []const []const u8 = &.{},
+    discover_external: bool = true,
+};
+
 pub const Settings = struct {
     default_provider: ?[]const u8 = null,
     default_model: ?[]const u8 = null,
@@ -73,6 +84,7 @@ pub const Settings = struct {
     default_tools: ?[]const []const u8 = null,
     plugins: []const []const u8 = &.{},
     skill_paths: []const []const u8 = &.{},
+    skills: SkillsConfig = .{},
     hooks: ShellHooks = .{},
     routing: Routing = .{},
     transcript_max_lines: usize = 32_768,
@@ -326,6 +338,46 @@ fn parseObject(allocator: std.mem.Allocator, root: std.json.Value) !Settings {
             list[i] = item.string;
         }
         out.skill_paths = list;
+    }
+    if (obj.get("skills")) |v| {
+        if (v != .object) return error.InvalidSettings;
+        const sobj = v.object;
+        if (sobj.get("promptMode")) |pm| {
+            if (pm != .string) return error.InvalidSettings;
+            out.skills.prompt_mode = std.meta.stringToEnum(SkillPromptMode, pm.string) orelse return error.InvalidSettings;
+        }
+        if (sobj.get("tieredThreshold")) |tt| {
+            const val = try parseNonNegativeInt(tt);
+            if (val < 1 or val > 256) return error.InvalidSettings;
+            out.skills.tiered_threshold = @intCast(val);
+        }
+        if (sobj.get("maxDescriptionBytes")) |md| {
+            const val = try parseNonNegativeInt(md);
+            if (val < 32 or val > 1024) return error.InvalidSettings;
+            out.skills.max_description_bytes = @intCast(val);
+        }
+        if (sobj.get("pinned")) |pv| {
+            if (pv != .array or pv.array.items.len > 64) return error.InvalidSettings;
+            var list = try allocator.alloc([]const u8, pv.array.items.len);
+            for (pv.array.items, 0..) |item, i| {
+                if (item != .string or item.string.len == 0 or std.mem.indexOfScalar(u8, item.string, 0) != null or !std.unicode.utf8ValidateSlice(item.string)) return error.InvalidSettings;
+                list[i] = item.string;
+            }
+            out.skills.pinned = list;
+        }
+        if (sobj.get("disabled")) |dv| {
+            if (dv != .array or dv.array.items.len > 256) return error.InvalidSettings;
+            var list = try allocator.alloc([]const u8, dv.array.items.len);
+            for (dv.array.items, 0..) |item, i| {
+                if (item != .string or item.string.len == 0 or std.mem.indexOfScalar(u8, item.string, 0) != null or !std.unicode.utf8ValidateSlice(item.string)) return error.InvalidSettings;
+                list[i] = item.string;
+            }
+            out.skills.disabled = list;
+        }
+        if (sobj.get("discoverExternal")) |de| {
+            if (de != .bool) return error.InvalidSettings;
+            out.skills.discover_external = de.bool;
+        }
     }
     if (obj.get("routing")) |v| {
         if (v != .object) return error.InvalidSettings;
@@ -810,4 +862,68 @@ test "settings parses skillPaths and tiered routing without leaking into project
     try std.testing.expectEqualStrings("ollama/qwen3-coder:low", s.routing.subagent_read_only.?);
     try std.testing.expectEqual(@as(usize, 2), s.routing.fallbacks.len);
     try std.testing.expectEqualStrings("openai/gpt-5-mini", s.routing.fallbacks[1]);
+}
+
+test "settings parses skills config defaults, overrides, and rejects invalid values" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "settings.json",
+        .data =
+        \\{
+        \\  "skills": {
+        \\    "promptMode": "tiered",
+        \\    "tieredThreshold": 8,
+        \\    "maxDescriptionBytes": 160,
+        \\    "pinned": ["zig-0-17", "github"],
+        \\    "disabled": ["noisy-skill"],
+        \\    "discoverExternal": false
+        \\  }
+        \\}
+        ,
+    });
+    const dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(dir);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", dir);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try load(arena.allocator(), std.testing.io, ".", &env);
+    try std.testing.expectEqual(SkillPromptMode.tiered, s.skills.prompt_mode);
+    try std.testing.expectEqual(@as(u16, 8), s.skills.tiered_threshold);
+    try std.testing.expectEqual(@as(u16, 160), s.skills.max_description_bytes);
+    try std.testing.expectEqual(@as(usize, 2), s.skills.pinned.len);
+    try std.testing.expectEqualStrings("zig-0-17", s.skills.pinned[0]);
+    try std.testing.expectEqualStrings("github", s.skills.pinned[1]);
+    try std.testing.expectEqual(@as(usize, 1), s.skills.disabled.len);
+    try std.testing.expectEqualStrings("noisy-skill", s.skills.disabled[0]);
+    try std.testing.expect(!s.skills.discover_external);
+
+    // Defaults when skills object is omitted.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = "{}" });
+    const defaults = try load(arena.allocator(), std.testing.io, ".", &env);
+    try std.testing.expectEqual(SkillPromptMode.auto, defaults.skills.prompt_mode);
+    try std.testing.expectEqual(@as(u16, 16), defaults.skills.tiered_threshold);
+    try std.testing.expectEqual(@as(u16, 200), defaults.skills.max_description_bytes);
+    try std.testing.expectEqual(@as(usize, 0), defaults.skills.pinned.len);
+    try std.testing.expectEqual(@as(usize, 0), defaults.skills.disabled.len);
+    try std.testing.expect(defaults.skills.discover_external);
+
+    // Fail-closed validation on invalid skills fields.
+    const invalid_cases = [_][]const u8{
+        "{\"skills\": \"tiered\"}",
+        "{\"skills\": {\"promptMode\": \"compact\"}}",
+        "{\"skills\": {\"tieredThreshold\": 0}}",
+        "{\"skills\": {\"tieredThreshold\": 257}}",
+        "{\"skills\": {\"maxDescriptionBytes\": 16}}",
+        "{\"skills\": {\"maxDescriptionBytes\": 2048}}",
+        "{\"skills\": {\"pinned\": [\"\"]}}",
+        "{\"skills\": {\"disabled\": [123]}}",
+        "{\"skills\": {\"discoverExternal\": \"no\"}}",
+    };
+    for (invalid_cases) |json_text| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "settings.json", .data = json_text });
+        try std.testing.expectError(error.InvalidSettings, load(arena.allocator(), std.testing.io, ".", &env));
+    }
 }

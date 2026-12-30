@@ -1601,3 +1601,141 @@ test "user SYSTEM.md and APPEND_SYSTEM.md customize default system prompt with C
         try std.testing.expect(std.mem.indexOf(u8, s_reset, "Custom Zpi base prompt") == null);
     }
 }
+
+test "tiered skill disclosure switches by threshold, exposes skill_search across modes, and supports off mode" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+
+    try tmp.dir.createDirPath(io, "agent/skills/alpha-pinned");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/skills/alpha-pinned/SKILL.md",
+        .data = "---\nname: alpha-pinned\ndescription: Pinned primary workflow.\n---\nAlpha instructions.\n",
+    });
+    try tmp.dir.createDirPath(io, "agent/skills/beta-cold");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/skills/beta-cold/SKILL.md",
+        .data = "---\nname: beta-cold\ndescription: Extract financial PDF tables.\n---\nBeta instructions.\n",
+    });
+    try tmp.dir.createDirPath(io, "agent/skills/gamma-cold");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/skills/gamma-cold/SKILL.md",
+        .data = "---\nname: gamma-cold\ndescription: Kubernetes cluster diagnostics.\n---\nGamma instructions.\n",
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    const hasTool = struct {
+        fn check(tools: []const agent.Tool, name: []const u8) bool {
+            for (tools) |t| if (std.mem.eql(u8, t.definition.name, name)) return true;
+            return false;
+        }
+    }.check;
+
+    // 1. Default auto mode with 3 skills (<= 16): full prompt, NO skill_search tool.
+    {
+        const h = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_session = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h.deinit();
+        try std.testing.expectEqual(@import("skills").EffectivePromptMode.full, h.skills_prompt_summary.effective_mode);
+        try std.testing.expect(std.mem.indexOf(u8, h.skills_prompt, "<name>beta-cold</name>") != null);
+        try std.testing.expect(!hasTool(h.all_enabled_tools, "skill_search"));
+        try std.testing.expect(!hasTool(h.plan_tools_slice, "skill_search"));
+        try std.testing.expect(!hasTool(h.read_only_tools_slice, "skill_search"));
+    }
+
+    // 2. Auto mode with tieredThreshold = 2 (< 3 skills) and pinned = ["alpha-pinned"]:
+    //    tiered prompt + skill_search enabled in default, plan, and read_only modes.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/settings.json",
+        .data = "{\"skills\":{\"promptMode\":\"auto\",\"tieredThreshold\":2,\"pinned\":[\"alpha-pinned\"]}}",
+    });
+    {
+        const h = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_session = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h.deinit();
+        try std.testing.expectEqual(@import("skills").EffectivePromptMode.tiered, h.skills_prompt_summary.effective_mode);
+        try std.testing.expectEqual(@as(usize, 1), h.skills_prompt_summary.hot_count);
+        try std.testing.expectEqual(@as(usize, 2), h.skills_prompt_summary.cold_count);
+        try std.testing.expect(std.mem.indexOf(u8, h.skills_prompt, "<name>alpha-pinned</name>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h.skills_prompt, "<other_skills count=\"2\">") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h.skills_prompt, "beta-cold") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h.skills_prompt, "Extract financial PDF tables.") == null);
+        try std.testing.expect(hasTool(h.all_enabled_tools, "skill_search"));
+        try std.testing.expect(hasTool(h.plan_tools_slice, "skill_search"));
+        try std.testing.expect(hasTool(h.read_only_tools_slice, "skill_search"));
+
+        // Execute skill_search and verify it returns the cold skill's SKILL.md path.
+        const search_tool = for (h.all_enabled_tools) |t| {
+            if (std.mem.eql(u8, t.definition.name, "skill_search")) break t;
+        } else return error.TestUnexpectedResult;
+
+        var call_arena = std.heap.ArenaAllocator.init(a);
+        defer call_arena.deinit();
+        const args = try std.json.parseFromSlice(std.json.Value, call_arena.allocator(), "{\"query\":\"PDF tables\",\"limit\":4}", .{});
+        const res = try search_tool.execute(search_tool.context, .{
+            .allocator = call_arena.allocator(),
+            .io = io,
+            .cwd = root,
+        }, args.value);
+        const expected_skill_path = try std.fs.path.join(call_arena.allocator(), &.{ agent_dir, "skills", "beta-cold", "SKILL.md" });
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.text, "beta-cold") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.text, expected_skill_path) != null);
+
+        // /skills status reflects tiered mode and pinned tag.
+        const status = try h.formatSkillsStatusAlloc(a);
+        defer a.free(status);
+        try std.testing.expect(std.mem.indexOf(u8, status, "[prompt: tiered — 1 hot, 2 cold via skill_search]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, status, "pinned") != null);
+    }
+
+    // 3. Off mode: empty skills prompt, no skill_search, but /skill:<name> expansion still works.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/settings.json",
+        .data = "{\"skills\":{\"promptMode\":\"off\"}}",
+    });
+    {
+        const h = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_session = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h.deinit();
+        try std.testing.expectEqual(@import("skills").EffectivePromptMode.off, h.skills_prompt_summary.effective_mode);
+        try std.testing.expectEqualStrings("", h.skills_prompt);
+        try std.testing.expect(!hasTool(h.all_enabled_tools, "skill_search"));
+        const expanded = (try @import("skills").expandCommand(a, io, "/skill:beta-cold check", h.discovered_skills)).?;
+        defer a.free(expanded);
+        try std.testing.expect(std.mem.indexOf(u8, expanded, "Beta instructions.") != null);
+    }
+}

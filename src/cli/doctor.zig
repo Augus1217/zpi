@@ -261,7 +261,9 @@ fn mcpReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: 
 
 fn skillsReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
     const project_cwd = options.cwd orelse options.host_cwd;
-    const loaded_settings = settings_mod.load(a, io, options.host_cwd, options.environ) catch settings_mod.Settings{};
+    var settings_arena = std.heap.ArenaAllocator.init(a);
+    defer settings_arena.deinit();
+    const loaded_settings = settings_mod.load(settings_arena.allocator(), io, options.host_cwd, options.environ) catch settings_mod.Settings{};
     const trust = options.trust_project or options.trust_project_skills;
     const found = skills.discoverWithOptions(a, io, .{
         .launch_cwd = options.host_cwd,
@@ -271,6 +273,7 @@ fn skillsReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, option
         .settings_paths = loaded_settings.skill_paths,
         .explicit_paths = options.skills,
         .trust_project = trust,
+        .discover_external = loaded_settings.skills.discover_external,
         .enabled = true,
     }) catch |err| {
         try writer.print("  skills:   unavailable ({s})\n", .{@errorName(err)});
@@ -287,6 +290,26 @@ fn skillsReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, option
         project_count,
         if (trust) " [project trust enabled]" else "",
     });
+    if (found.len > 0) {
+        const prompt_mode: skills.PromptMode = switch (loaded_settings.skills.prompt_mode) {
+            .auto => .auto,
+            .full => .full,
+            .tiered => .tiered,
+            .off => .off,
+        };
+        const summary = skills.classifyPrompt(found, .{
+            .mode = prompt_mode,
+            .tiered_threshold = loaded_settings.skills.tiered_threshold,
+            .max_description_bytes = loaded_settings.skills.max_description_bytes,
+            .pinned = loaded_settings.skills.pinned,
+            .disabled = loaded_settings.skills.disabled,
+        });
+        switch (summary.effective_mode) {
+            .full => try writer.writeAll(" [prompt: full]"),
+            .tiered => try writer.print(" [prompt: tiered ({d} hot, {d} cold)]", .{ summary.hot_count, summary.cold_count }),
+            .off => try writer.writeAll(" [prompt: off]"),
+        }
+    }
     if (untrusted > 0) {
         try writer.print(" ({d} untrusted project skill(s); pass --trust-project-skills)", .{untrusted});
     }

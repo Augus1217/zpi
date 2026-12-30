@@ -33,7 +33,37 @@ pub const DiscoverOptions = struct {
     settings_paths: []const []const u8 = &.{},
     explicit_paths: []const []const u8 = &.{},
     trust_project: bool = false,
+    discover_external: bool = true,
     enabled: bool = true,
+};
+
+pub const PromptMode = enum { auto, full, tiered, off };
+pub const EffectivePromptMode = enum { full, tiered, off };
+
+pub const PromptOptions = struct {
+    mode: PromptMode = .auto,
+    tiered_threshold: u16 = 16,
+    max_description_bytes: u16 = 200,
+    pinned: []const []const u8 = &.{},
+    disabled: []const []const u8 = &.{},
+    has_search_tool: bool = false,
+};
+
+pub const PromptSummary = struct {
+    effective_mode: EffectivePromptMode = .off,
+    total_visible: usize = 0,
+    hot_count: usize = 0,
+    cold_count: usize = 0,
+};
+
+pub const PromptResult = struct {
+    text: []u8,
+    summary: PromptSummary,
+};
+
+pub const SearchHit = struct {
+    index: usize,
+    score: u32,
 };
 
 pub const project_skill_roots = [_]struct { rel: []const []const u8, label: []const u8 }{
@@ -93,7 +123,7 @@ pub fn discoverWithOptions(a: std.mem.Allocator, io: std.Io, opts: DiscoverOptio
         defer a.free(skills_dir);
         try scanDirectory(a, io, skills_dir, "user:.zpi", 0, &remaining, &visited, &result);
     }
-    if (opts.enabled and opts.home != null) {
+    if (opts.enabled and opts.discover_external and opts.home != null) {
         const extra_user_roots = [_]struct { rel: []const []const u8, label: []const u8 }{
             .{ .rel = &.{ opts.home.?, ".claude", "skills" }, .label = "user:.claude" },
             .{ .rel = &.{ opts.home.?, ".codex", "skills" }, .label = "user:.codex" },
@@ -500,34 +530,237 @@ fn collectSubFiles(
     }
 }
 
-pub fn formatPrompt(a: std.mem.Allocator, skills: []const Skill) ![]u8 {
+pub fn isDisabled(skill: Skill, disabled: []const []const u8) bool {
+    if (skill.disable_model_invocation) return true;
+    for (disabled) |name| {
+        if (std.mem.eql(u8, skill.name, name)) return true;
+    }
+    return false;
+}
+
+pub fn isPinned(skill: Skill, pinned: []const []const u8) bool {
+    for (pinned) |name| {
+        if (std.mem.eql(u8, skill.name, name)) return true;
+    }
+    return false;
+}
+
+pub fn isHotSkill(skill: Skill, pinned: []const []const u8) bool {
+    return isPinned(skill, pinned) or
+        std.mem.startsWith(u8, skill.source_label, "project:") or
+        std.mem.eql(u8, skill.source_label, "explicit");
+}
+
+pub fn classifyPrompt(skill_list: []const Skill, opts: PromptOptions) PromptSummary {
+    var visible: usize = 0;
+    for (skill_list) |skill| {
+        if (!isDisabled(skill, opts.disabled)) visible += 1;
+    }
+    if (visible == 0 or opts.mode == .off) {
+        return .{ .effective_mode = .off, .total_visible = visible, .hot_count = 0, .cold_count = 0 };
+    }
+    const effective: EffectivePromptMode = switch (opts.mode) {
+        .off => .off,
+        .full => .full,
+        .tiered => .tiered,
+        .auto => if (visible > opts.tiered_threshold) .tiered else .full,
+    };
+    if (effective == .full) {
+        return .{
+            .effective_mode = .full,
+            .total_visible = visible,
+            .hot_count = visible,
+            .cold_count = 0,
+        };
+    }
+    var hot: usize = 0;
+    for (skill_list) |skill| {
+        if (!isDisabled(skill, opts.disabled) and isHotSkill(skill, opts.pinned)) hot += 1;
+    }
+    return .{
+        .effective_mode = .tiered,
+        .total_visible = visible,
+        .hot_count = hot,
+        .cold_count = visible - hot,
+    };
+}
+
+pub fn formatPrompt(a: std.mem.Allocator, skill_list: []const Skill) ![]u8 {
+    const res = try formatPromptWithOptions(a, skill_list, .{
+        .mode = .full,
+        .max_description_bytes = 0,
+    });
+    return res.text;
+}
+
+pub fn formatPromptWithOptions(a: std.mem.Allocator, skill_list: []const Skill, opts: PromptOptions) !PromptResult {
+    const summary = classifyPrompt(skill_list, opts);
+    if (summary.effective_mode == .off) {
+        return .{ .text = try a.dupe(u8, ""), .summary = summary };
+    }
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    var visible: usize = 0;
-    for (skills) |skill| {
-        if (!skill.disable_model_invocation) visible += 1;
-    }
-    if (visible == 0) return a.dupe(u8, "");
-    try out.appendSlice(a, "The following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n");
-    for (skills) |skill| {
-        if (skill.disable_model_invocation) continue;
-        try out.appendSlice(a, "  <skill>\n    <name>");
-        try escapeXml(a, &out, skill.name);
-        try out.appendSlice(a, "</name>\n    <description>");
-        try escapeXml(a, &out, skill.description);
-        try out.appendSlice(a, "</description>\n    <location>");
-        try escapeXml(a, &out, skill.path);
-        try out.appendSlice(a, "</location>\n");
-        if (skill.argument_hint) |hint| {
-            try out.appendSlice(a, "    <argument-hint>");
-            try escapeXml(a, &out, hint);
-            try out.appendSlice(a, "</argument-hint>\n");
+
+    if (summary.effective_mode == .full) {
+        try out.appendSlice(a, "The following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>\n");
+        for (skill_list) |skill| {
+            if (isDisabled(skill, opts.disabled)) continue;
+            try appendSkillXml(a, &out, skill, opts.max_description_bytes);
+            if (out.items.len > 1024 * 1024) return error.SkillPromptTooLarge;
         }
-        try out.appendSlice(a, "  </skill>\n");
+        try out.appendSlice(a, "</available_skills>");
+        return .{ .text = try out.toOwnedSlice(a), .summary = summary };
+    }
+
+    if (opts.has_search_tool) {
+        try out.appendSlice(a, "The following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's SKILL.md when the task matches its description.\nFor skills listed under <other_skills>, call `skill_search` first to retrieve their description and file path, then load matching SKILL.md files with read.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n");
+    } else {
+        try out.appendSlice(a, "The following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's SKILL.md when the task matches its description.\nAdditional installed skills are listed by name under <other_skills>; users can also invoke any skill directly via `/skill:<name>`.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n");
+    }
+    try out.print(a, "<available_skills mode=\"tiered\" total=\"{d}\" hot=\"{d}\" cold=\"{d}\">\n", .{
+        summary.total_visible,
+        summary.hot_count,
+        summary.cold_count,
+    });
+    for (skill_list) |skill| {
+        if (isDisabled(skill, opts.disabled) or !isHotSkill(skill, opts.pinned)) continue;
+        try appendSkillXml(a, &out, skill, opts.max_description_bytes);
         if (out.items.len > 1024 * 1024) return error.SkillPromptTooLarge;
     }
+    if (summary.cold_count > 0) {
+        try out.print(a, "  <other_skills count=\"{d}\">", .{summary.cold_count});
+        var first = true;
+        for (skill_list) |skill| {
+            if (isDisabled(skill, opts.disabled) or isHotSkill(skill, opts.pinned)) continue;
+            if (!first) try out.appendSlice(a, ", ");
+            first = false;
+            try escapeXml(a, &out, skill.name);
+            if (out.items.len > 1024 * 1024) return error.SkillPromptTooLarge;
+        }
+        try out.appendSlice(a, "</other_skills>\n");
+    }
     try out.appendSlice(a, "</available_skills>");
-    return out.toOwnedSlice(a);
+    if (out.items.len > 1024 * 1024) return error.SkillPromptTooLarge;
+    return .{ .text = try out.toOwnedSlice(a), .summary = summary };
+}
+
+fn appendSkillXml(a: std.mem.Allocator, out: *std.ArrayList(u8), skill: Skill, max_description_bytes: u16) !void {
+    try out.appendSlice(a, "  <skill>\n    <name>");
+    try escapeXml(a, out, skill.name);
+    try out.appendSlice(a, "</name>\n    <description>");
+    try appendTruncatedDescriptionXml(a, out, skill.description, max_description_bytes);
+    try out.appendSlice(a, "</description>\n    <location>");
+    try escapeXml(a, out, skill.path);
+    try out.appendSlice(a, "</location>\n");
+    if (skill.argument_hint) |hint| {
+        try out.appendSlice(a, "    <argument-hint>");
+        try escapeXml(a, out, hint);
+        try out.appendSlice(a, "</argument-hint>\n");
+    }
+    try out.appendSlice(a, "  </skill>\n");
+}
+
+fn appendTruncatedDescriptionXml(a: std.mem.Allocator, out: *std.ArrayList(u8), desc: []const u8, max_bytes: u16) !void {
+    const limit: usize = if (max_bytes == 0) desc.len else @intCast(max_bytes);
+    if (desc.len <= limit) {
+        try escapeXml(a, out, desc);
+        return;
+    }
+    const body_limit = if (limit > 3) limit - 3 else limit;
+    const clipped = std.mem.trimEnd(u8, clipUtf8(desc, body_limit), " \t\r\n");
+    try escapeXml(a, out, clipped);
+    if (limit > 3) try out.appendSlice(a, "...");
+}
+
+pub fn searchSkillsAlloc(
+    a: std.mem.Allocator,
+    skill_list: []const Skill,
+    disabled: []const []const u8,
+    query: []const u8,
+    limit_raw: usize,
+) ![]SearchHit {
+    const limit: usize = if (limit_raw == 0) 8 else @min(limit_raw, 32);
+    const trimmed = std.mem.trim(u8, query, " \t\r\n");
+
+    var hits: std.ArrayList(SearchHit) = .empty;
+    errdefer hits.deinit(a);
+
+    if (trimmed.len == 0) {
+        for (skill_list, 0..) |skill, idx| {
+            if (isDisabled(skill, disabled)) continue;
+            try hits.append(a, .{ .index = idx, .score = 1 });
+            if (hits.items.len >= limit) break;
+        }
+        return hits.toOwnedSlice(a);
+    }
+
+    var tokens: [16][]const u8 = undefined;
+    var token_count: usize = 0;
+    var tok_it = std.mem.tokenizeAny(u8, trimmed, " \t\r\n,;/|:");
+    while (tok_it.next()) |tok| {
+        if (token_count >= tokens.len) break;
+        tokens[token_count] = tok;
+        token_count += 1;
+    }
+
+    for (skill_list, 0..) |skill, idx| {
+        if (isDisabled(skill, disabled)) continue;
+        var score: u32 = 0;
+        if (eqlIgnoreCaseAscii(skill.name, trimmed)) {
+            score += 100;
+        } else if (containsIgnoreCaseAscii(skill.name, trimmed)) {
+            score += 50;
+        }
+        for (tokens[0..token_count]) |tok| {
+            if (containsIgnoreCaseAscii(skill.name, tok)) score += 25;
+            if (containsIgnoreCaseAscii(skill.description, tok)) score += 10;
+            if (containsIgnoreCaseAscii(skill.source_label, tok) or
+                (skill.argument_hint != null and containsIgnoreCaseAscii(skill.argument_hint.?, tok)))
+            {
+                score += 4;
+            }
+        }
+        if (score > 0) {
+            if (std.mem.startsWith(u8, skill.source_label, "project:") or std.mem.eql(u8, skill.source_label, "explicit")) {
+                score += 2;
+            }
+            try hits.append(a, .{ .index = idx, .score = score });
+        }
+    }
+
+    std.mem.sort(SearchHit, hits.items, {}, struct {
+        fn lessThan(_: void, lhs: SearchHit, rhs: SearchHit) bool {
+            if (lhs.score != rhs.score) return lhs.score > rhs.score;
+            return lhs.index < rhs.index;
+        }
+    }.lessThan);
+
+    if (hits.items.len > limit) {
+        hits.shrinkRetainingCapacity(limit);
+    }
+    return hits.toOwnedSlice(a);
+}
+
+fn eqlIgnoreCaseAscii(lhs: []const u8, rhs: []const u8) bool {
+    if (lhs.len != rhs.len) return false;
+    for (lhs, rhs) |a_byte, b_byte| {
+        const la = if (a_byte < 128) std.ascii.toLower(a_byte) else a_byte;
+        const lb = if (b_byte < 128) std.ascii.toLower(b_byte) else b_byte;
+        if (la != lb) return false;
+    }
+    return true;
+}
+
+fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    const last_start = haystack.len - needle.len;
+    var i: usize = 0;
+    while (i <= last_start) : (i += 1) {
+        if (eqlIgnoreCaseAscii(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
 }
 
 fn resolveAgentDir(a: std.mem.Allocator, cwd: []const u8, home: ?[]const u8, env: ?[]const u8) ![]u8 {
@@ -1271,4 +1504,173 @@ test "skills expansion caps output size, preserves Windows quoted paths, clips m
         a.free(bundled);
     }
     try std.testing.expect(bundled.len <= max_bundled_resources);
+}
+
+test "skills tiered disclosure, discoverExternal gate, UTF-8 description truncation, and search ranking" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    try tmp.dir.createDirPath(io, "home/.agents/skills/core-agents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.agents/skills/core-agents/SKILL.md",
+        .data = "---\nname: core-agents\ndescription: Core agents skill.\n---\nBody\n",
+    });
+    try tmp.dir.createDirPath(io, "home/.claude/skills/ext-claude");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.claude/skills/ext-claude/SKILL.md",
+        .data = "---\nname: ext-claude\ndescription: External Claude skill.\n---\nBody\n",
+    });
+
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    defer a.free(home);
+
+    // discover_external = false skips ~/.claude, ~/.codex, ~/.opencode.
+    const no_ext = try discoverWithOptions(a, io, .{
+        .launch_cwd = root,
+        .cwd = root,
+        .home = home,
+        .agent_dir_env = null,
+        .discover_external = false,
+    });
+    defer freeSkills(a, no_ext);
+    try std.testing.expectEqual(@as(usize, 1), no_ext.len);
+    try std.testing.expectEqualStrings("core-agents", no_ext[0].name);
+
+    // Build synthetic skills covering user, project, explicit, pinned, disabled, and CJK.
+    const long_cjk = "中文描述信息用于测试UTF8截断边界确保不会截断半个多字节字符并且正确添加省略号提示";
+    const sample = [_]Skill{
+        .{
+            .name = "pinned-user",
+            .description = long_cjk,
+            .path = "/u/pinned-user/SKILL.md",
+            .base_dir = "/u/pinned-user",
+            .source_label = "user:.zpi",
+        },
+        .{
+            .name = "proj-rule",
+            .description = "Project workflow guidelines for Cloudflare Workers deployment.",
+            .path = "/p/.agents/skills/proj-rule/SKILL.md",
+            .base_dir = "/p/.agents/skills/proj-rule",
+            .source_label = "project:.agents",
+        },
+        .{
+            .name = "explicit-tool",
+            .description = "Explicitly loaded helper.",
+            .path = "/e/explicit-tool/SKILL.md",
+            .base_dir = "/e/explicit-tool",
+            .source_label = "explicit",
+        },
+        .{
+            .name = "cold-pdf",
+            .description = "Extract tables and text from PDF documents.",
+            .path = "/u/cold-pdf/SKILL.md",
+            .base_dir = "/u/cold-pdf",
+            .source_label = "user:.claude",
+            .argument_hint = "<file.pdf>",
+        },
+        .{
+            .name = "cold-zig",
+            .description = "Zig 0.17 编译器升级与迁移指南。",
+            .path = "/u/cold-zig/SKILL.md",
+            .base_dir = "/u/cold-zig",
+            .source_label = "user:.agents",
+        },
+        .{
+            .name = "muted-skill",
+            .description = "Should be hidden by settings.skills.disabled.",
+            .path = "/u/muted-skill/SKILL.md",
+            .base_dir = "/u/muted-skill",
+            .source_label = "user:.codex",
+        },
+    };
+    const pinned = [_][]const u8{"pinned-user"};
+    const disabled = [_][]const u8{"muted-skill"};
+
+    // 1. auto mode with threshold >= visible (5 <= 16) => full mode.
+    const full_res = try formatPromptWithOptions(a, &sample, .{
+        .mode = .auto,
+        .tiered_threshold = 16,
+        .max_description_bytes = 40,
+        .pinned = &pinned,
+        .disabled = &disabled,
+        .has_search_tool = false,
+    });
+    defer a.free(full_res.text);
+    try std.testing.expectEqual(EffectivePromptMode.full, full_res.summary.effective_mode);
+    try std.testing.expectEqual(@as(usize, 5), full_res.summary.total_visible);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(full_res.text));
+    try std.testing.expect(std.mem.indexOf(u8, full_res.text, "muted-skill") == null);
+    try std.testing.expect(std.mem.indexOf(u8, full_res.text, "<other_skills") == null);
+    try std.testing.expect(std.mem.indexOf(u8, full_res.text, "...") != null);
+
+    // 2. auto mode with threshold < visible (5 > 3) => tiered mode.
+    const tiered_res = try formatPromptWithOptions(a, &sample, .{
+        .mode = .auto,
+        .tiered_threshold = 3,
+        .max_description_bytes = 40,
+        .pinned = &pinned,
+        .disabled = &disabled,
+        .has_search_tool = true,
+    });
+    defer a.free(tiered_res.text);
+    try std.testing.expectEqual(EffectivePromptMode.tiered, tiered_res.summary.effective_mode);
+    try std.testing.expectEqual(@as(usize, 5), tiered_res.summary.total_visible);
+    try std.testing.expectEqual(@as(usize, 3), tiered_res.summary.hot_count);
+    try std.testing.expectEqual(@as(usize, 2), tiered_res.summary.cold_count);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(tiered_res.text));
+    try std.testing.expect(std.mem.indexOf(u8, tiered_res.text, "call `skill_search`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered_res.text, "<available_skills mode=\"tiered\" total=\"5\" hot=\"3\" cold=\"2\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered_res.text, "<name>pinned-user</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered_res.text, "<name>proj-rule</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered_res.text, "<name>explicit-tool</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered_res.text, "<other_skills count=\"2\">cold-pdf, cold-zig</other_skills>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered_res.text, "/u/cold-pdf/SKILL.md") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered_res.text, "muted-skill") == null);
+
+    // 3. tiered mode without search tool omits skill_search instruction.
+    const tiered_no_tool = try formatPromptWithOptions(a, &sample, .{
+        .mode = .tiered,
+        .pinned = &pinned,
+        .disabled = &disabled,
+        .has_search_tool = false,
+    });
+    defer a.free(tiered_no_tool.text);
+    try std.testing.expect(std.mem.indexOf(u8, tiered_no_tool.text, "skill_search") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tiered_no_tool.text, "/skill:<name>") != null);
+
+    // 4. off mode produces empty prompt.
+    const off_res = try formatPromptWithOptions(a, &sample, .{ .mode = .off, .disabled = &disabled });
+    defer a.free(off_res.text);
+    try std.testing.expectEqual(EffectivePromptMode.off, off_res.summary.effective_mode);
+    try std.testing.expectEqualStrings("", off_res.text);
+
+    // 5. searchSkillsAlloc: exact name, case-insensitive, CJK, disabled exclusion, empty query.
+    const pdf_hits = try searchSkillsAlloc(a, &sample, &disabled, "PDF tables", 8);
+    defer a.free(pdf_hits);
+    try std.testing.expectEqual(@as(usize, 1), pdf_hits.len);
+    try std.testing.expectEqual(@as(usize, 3), pdf_hits[0].index);
+
+    const exact_hits = try searchSkillsAlloc(a, &sample, &disabled, "COLD-PDF", 8);
+    defer a.free(exact_hits);
+    try std.testing.expectEqual(@as(usize, 1), exact_hits.len);
+    try std.testing.expect(exact_hits[0].score >= 100);
+
+    const cjk_hits = try searchSkillsAlloc(a, &sample, &disabled, "迁移指南", 8);
+    defer a.free(cjk_hits);
+    try std.testing.expectEqual(@as(usize, 1), cjk_hits.len);
+    try std.testing.expectEqual(@as(usize, 4), cjk_hits[0].index);
+
+    const muted_hits = try searchSkillsAlloc(a, &sample, &disabled, "muted-skill", 8);
+    defer a.free(muted_hits);
+    try std.testing.expectEqual(@as(usize, 0), muted_hits.len);
+
+    const list_hits = try searchSkillsAlloc(a, &sample, &disabled, "  ", 2);
+    defer a.free(list_hits);
+    try std.testing.expectEqual(@as(usize, 2), list_hits.len);
+    try std.testing.expectEqual(@as(usize, 0), list_hits[0].index);
+    try std.testing.expectEqual(@as(usize, 1), list_hits[1].index);
 }
