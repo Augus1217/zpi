@@ -718,8 +718,8 @@ def main() -> None:
             assert r.returncode == 0, (r.stdout, r.stderr)
             assert "Native /models:  1 model(s) across 1 provider(s)" in r.stdout, r.stdout
 
-            # Custom provider onboarding binds its saved key to the normalized endpoint
-            # (falls back cleanly to manual Model ID when /models is unavailable).
+            # Custom provider onboarding (piped non-TTY) preserves the legacy Model ID -> API key order
+            # without network probing and binds its saved key to the normalized endpoint.
             init_agent = root / "init-agent"
             init_agent.mkdir()
             init_env = dict(base_env, PI_CODING_AGENT_DIR=str(init_agent))
@@ -727,7 +727,7 @@ def main() -> None:
                 ["init"],
                 init_env,
                 proj_dir,
-                stdin_data=f"7\ninitrelay\n{base}/init-relay/v1/\n1\ninit-key-secret\ninit-model\n",
+                stdin_data=f"7\ninitrelay\n{base}/init-relay/v1/\n1\ninit-model\ninit-key-secret\n",
             )
             assert r.returncode == 0, (r.stdout, r.stderr)
             assert "init-key-secret" not in r.stdout and "init-key-secret" not in r.stderr
@@ -740,12 +740,13 @@ def main() -> None:
             init_req = [x for x in state.recorded_requests if x["path"] == "/init-relay/v1/chat/completions"][-1]
             assert init_req["headers"].get("authorization") == "Bearer init-key-secret", init_req["headers"]
 
-            # Custom provider onboarding auto-probes /models, supports /filter selection, and caches models.
+            # Custom provider onboarding with explicit --probe-models auto-probes /models,
+            # supports /filter selection, and caches discovered models.
             probe_agent = root / "probe-init-agent"
             probe_agent.mkdir()
             probe_env = dict(base_env, PI_CODING_AGENT_DIR=str(probe_agent))
             r = run_zpi(
-                ["init"],
+                ["init", "--probe-models", "--no-proxy"],
                 probe_env,
                 proj_dir,
                 stdin_data=f"7\nproberelay\n{base}/probe-relay/v1\n1\nprobe-init-secret\n/sonnet\n1\n",

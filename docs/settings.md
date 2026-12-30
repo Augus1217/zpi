@@ -13,7 +13,7 @@ Zpi loads user preferences from the active profile's `settings.json`. Stable use
 
 | Change | How to apply it |
 | --- | --- |
-| First launch with no credentials | Finish the wizard. The TUI immediately uses the saved provider and model unless a CLI override applies. For a relay, select **7 → Custom provider**, enter the base URL (for example `https://relay.example/v1`), select the API protocol, enter the key (optional), and pick a discovered model from `/models` (or type a model ID manually). |
+| First launch with no credentials | Finish the wizard. The TUI immediately uses the saved provider and model unless a CLI override applies. In an interactive terminal, selecting **7 → Custom provider** prompts for the base URL (for example `https://relay.example/v1`), API protocol, and optional API key, then probes `<base_url>/models` so you can pick a discovered model (or enter one manually). Non-TTY/piped `zpi init` preserves the scripted order (model ID before API key) without network probing unless `--probe-models` is passed; pass `--no-probe` (or `ZPI_NO_MODEL_PROBE=1`) to skip discovery and `--no-proxy` to bypass `HTTP(S)_PROXY`. |
 | Edit the active definition in `models.json` or rotate credentials in `auth.json` | Run `/reload` or `/reload models`. Check the model, source and CLI overrides with `/reload status`. |
 | Add a model or switch providers | Run `/model --list` to refresh the catalog, then `/model provider/id` to select a model. |
 | Change the launch default | Run `zpi models set-default provider/id` or `zpi init` in a separate terminal. Use `/model provider/id` to switch an existing session. A resumed session can restore its saved model. |

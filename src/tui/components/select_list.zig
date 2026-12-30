@@ -697,6 +697,72 @@ const RowLayout = struct {
     right_align_secondary: bool = false,
 };
 
+/// Returns the longest ` · `-delimited prefix of `secondary` that fits within
+/// `max_cols` terminal columns, or `""` when even the first segment does not fit.
+fn fitSecondarySegments(secondary: []const u8, max_cols: usize) []const u8 {
+    if (secondary.len == 0 or max_cols == 0) return "";
+    if (terminal.visibleWidth(secondary) <= max_cols) return secondary;
+    const sep = " \xc2\xb7 ";
+    var best: []const u8 = "";
+    var search_from: usize = 0;
+    while (std.mem.indexOfPos(u8, secondary, search_from, sep)) |pos| {
+        const candidate = secondary[0..pos];
+        if (terminal.visibleWidth(candidate) <= max_cols) {
+            best = candidate;
+            search_from = pos + sep.len;
+        } else {
+            break;
+        }
+    }
+    return best;
+}
+
+/// Appends a single-line sanitized string clipped in the middle (`head…tail`) when
+/// it exceeds `max_cols` so trailing model version suffixes remain distinguishable.
+fn appendMiddleClippedText(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    max_cols: usize,
+) !usize {
+    if (max_cols == 0) return 0;
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(allocator);
+    const total_w = try terminal.appendClippedText(&clean, allocator, text, std.math.maxInt(usize));
+    if (total_w <= max_cols) {
+        try out.appendSlice(allocator, clean.items);
+        return total_w;
+    }
+    if (max_cols <= 5) {
+        return try terminal.appendClippedText(out, allocator, clean.items, max_cols);
+    }
+
+    const head_budget = (max_cols - 1) / 3;
+    var head_end: usize = 0;
+    var head_w: usize = 0;
+    while (head_end < clean.items.len) {
+        const step = terminal.decodeUtf8Step(clean.items[head_end..]);
+        const cw = terminal.codepointWidth(step.cp);
+        if (head_w + cw > head_budget) break;
+        head_w += cw;
+        head_end += step.len;
+    }
+
+    const tail_budget = max_cols - 1 - head_w;
+    var tail_start: usize = 0;
+    var rem_w: usize = total_w;
+    while (tail_start < clean.items.len and rem_w > tail_budget) {
+        const step = terminal.decodeUtf8Step(clean.items[tail_start..]);
+        rem_w -|= terminal.codepointWidth(step.cp);
+        tail_start += step.len;
+    }
+
+    try out.appendSlice(allocator, clean.items[0..head_end]);
+    try out.appendSlice(allocator, "\xe2\x80\xa6");
+    try out.appendSlice(allocator, clean.items[tail_start..]);
+    return head_w + 1 + rem_w;
+}
+
 /// Shared row formatter for both floating drawer cards and inline list views so
 /// marker placement, indentation, field ordering, clipping, and theme styling
 /// remain consistent across presentations.
@@ -710,71 +776,75 @@ fn appendFormattedRow(
     layout: RowLayout,
 ) !void {
     const start_len = out.items.len;
-    const use_right_align = layout.right_align_secondary and layout.secondary.len > 0 and layout.tertiary.len == 0 and width >= 36;
-    if (use_right_align) {
+    if (layout.right_align_secondary and layout.tertiary.len == 0) {
         const prefix_w = terminal.visibleWidth(layout.marker) + layout.indent.len;
         const content_budget = width -| prefix_w;
-        if (content_budget >= 16) {
-            const sec_raw_w = terminal.visibleWidth(layout.secondary);
-            const max_sec_w = @min(sec_raw_w, content_budget / 2);
-            const primary_budget = content_budget -| max_sec_w -| 2;
+        const primary_w = terminal.visibleWidth(layout.primary);
+        const chosen_sec = if (layout.secondary.len > 0 and primary_w + 2 < content_budget)
+            fitSecondarySegments(layout.secondary, content_budget -| primary_w -| 2)
+        else
+            "";
 
-            var sec_buf: std.ArrayList(u8) = .empty;
-            defer sec_buf.deinit(allocator);
-
-            if (is_selected and th.mode != .none) {
-                try th.appendOpen(out, allocator, theme.Theme.selection_row);
-                _ = try terminal.appendClippedText(out, allocator, layout.marker, width);
-                const left_after_marker = terminal.visibleWidth(out.items[start_len..]);
-                const vis_indent = layout.indent[0..@min(layout.indent.len, width -| left_after_marker)];
-                try out.appendSlice(allocator, vis_indent);
-                _ = try terminal.appendClippedText(out, allocator, layout.primary, primary_budget);
-                const actual_left_w = terminal.visibleWidth(out.items[start_len..]);
-                const avail_for_sec = width -| actual_left_w;
-                if (avail_for_sec > 2) {
-                    const sec_limit = @min(max_sec_w, avail_for_sec -| 2);
-                    const sec_w = try terminal.appendClippedText(&sec_buf, allocator, layout.secondary, sec_limit);
-                    const gap = width -| actual_left_w -| sec_w;
-                    for (0..gap) |_| try out.append(allocator, ' ');
-                    try out.appendSlice(allocator, sec_buf.items);
-                }
-                if (layout.pad_to_width) {
-                    const cw = terminal.visibleWidth(out.items[start_len..]);
-                    for (0..width -| cw) |_| try out.append(allocator, ' ');
-                }
-                try th.appendClose(out, allocator);
-                return;
-            }
-
-            try th.appendOpen(out, allocator, if (is_active) theme.Theme.tool_ok else theme.Theme.muted);
+        if (is_selected and th.mode != .none) {
+            try th.appendOpen(out, allocator, theme.Theme.selection_row);
             _ = try terminal.appendClippedText(out, allocator, layout.marker, width);
-            try th.appendClose(out, allocator);
-
             const left_after_marker = terminal.visibleWidth(out.items[start_len..]);
             const vis_indent = layout.indent[0..@min(layout.indent.len, width -| left_after_marker)];
             try out.appendSlice(allocator, vis_indent);
-
-            try th.appendOpen(out, allocator, if (is_active) theme.Theme.panel_title else theme.Theme.panel_value);
-            _ = try terminal.appendClippedText(out, allocator, layout.primary, primary_budget);
-            try th.appendClose(out, allocator);
-
-            const actual_left_w = terminal.visibleWidth(out.items[start_len..]);
-            const avail_for_sec = width -| actual_left_w;
-            if (avail_for_sec > 2) {
-                const sec_limit = @min(max_sec_w, avail_for_sec -| 2);
-                const sec_w = try terminal.appendClippedText(&sec_buf, allocator, layout.secondary, sec_limit);
-                const gap = width -| actual_left_w -| sec_w;
-                for (0..gap) |_| try out.append(allocator, ' ');
-                try th.appendOpen(out, allocator, theme.Theme.muted);
-                try out.appendSlice(allocator, sec_buf.items);
-                try th.appendClose(out, allocator);
+            const primary_budget = width -| terminal.visibleWidth(out.items[start_len..]);
+            if (chosen_sec.len > 0) {
+                _ = try terminal.appendClippedText(out, allocator, layout.primary, primary_budget);
+                const actual_left_w = terminal.visibleWidth(out.items[start_len..]);
+                const sec_w = terminal.visibleWidth(chosen_sec);
+                if (actual_left_w + 2 + sec_w <= width) {
+                    const gap = width - actual_left_w - sec_w;
+                    for (0..gap) |_| try out.append(allocator, ' ');
+                    _ = try terminal.appendClippedText(out, allocator, chosen_sec, sec_w);
+                }
+            } else {
+                _ = try appendMiddleClippedText(out, allocator, layout.primary, primary_budget);
             }
             if (layout.pad_to_width) {
                 const cw = terminal.visibleWidth(out.items[start_len..]);
                 for (0..width -| cw) |_| try out.append(allocator, ' ');
             }
+            try th.appendClose(out, allocator);
             return;
         }
+
+        try th.appendOpen(out, allocator, if (is_active) theme.Theme.tool_ok else theme.Theme.muted);
+        _ = try terminal.appendClippedText(out, allocator, layout.marker, width);
+        try th.appendClose(out, allocator);
+
+        const left_after_marker = terminal.visibleWidth(out.items[start_len..]);
+        const vis_indent = layout.indent[0..@min(layout.indent.len, width -| left_after_marker)];
+        try out.appendSlice(allocator, vis_indent);
+
+        const primary_budget = width -| terminal.visibleWidth(out.items[start_len..]);
+        try th.appendOpen(out, allocator, if (is_active) theme.Theme.panel_title else theme.Theme.panel_value);
+        if (chosen_sec.len > 0) {
+            _ = try terminal.appendClippedText(out, allocator, layout.primary, primary_budget);
+        } else {
+            _ = try appendMiddleClippedText(out, allocator, layout.primary, primary_budget);
+        }
+        try th.appendClose(out, allocator);
+
+        if (chosen_sec.len > 0) {
+            const actual_left_w = terminal.visibleWidth(out.items[start_len..]);
+            const sec_w = terminal.visibleWidth(chosen_sec);
+            if (actual_left_w + 2 + sec_w <= width) {
+                const gap = width - actual_left_w - sec_w;
+                for (0..gap) |_| try out.append(allocator, ' ');
+                try th.appendOpen(out, allocator, theme.Theme.muted);
+                _ = try terminal.appendClippedText(out, allocator, chosen_sec, sec_w);
+                try th.appendClose(out, allocator);
+            }
+        }
+        if (layout.pad_to_width) {
+            const cw = terminal.visibleWidth(out.items[start_len..]);
+            for (0..width -| cw) |_| try out.append(allocator, ' ');
+        }
+        return;
     }
 
     var remaining = width;
@@ -1466,4 +1536,43 @@ test "multi-token fuzzy search, right-aligned metadata, counts, placeholder, and
         try std.testing.expect(std.unicode.utf8ValidateSlice(line));
         try std.testing.expectEqual(@as(usize, 44), terminal.visibleWidth(line));
     }
+
+    // Narrow 46-column inline view preserves full model IDs (both sonnet-4-6 and sonnet-4-5 distinguishable)
+    // while trimming secondary metadata cleanly at segment boundaries; ultra-narrow 24-column view
+    // drops metadata and middle-clips to preserve trailing version suffixes.
+    const narrow_items = [_]Item{
+        .{ .id = "anthropic/claude-sonnet-4-6", .role = "200k · $3/$15 · R V" },
+        .{ .id = "anthropic/claude-sonnet-4-5", .role = "200k · $3/$15 · R V" },
+    };
+    const NarrowAdapter = struct {
+        fn item(ctx: *const anyopaque, idx: usize) Item {
+            const slice: *const [2]Item = @ptrCast(@alignCast(ctx));
+            return slice[idx];
+        }
+    };
+    const narrow_src = Source{ .context = &narrow_items, .len = narrow_items.len, .active = 0, .item = NarrowAdapter.item };
+    var narrow_list = FilteredList.init(a);
+    defer narrow_list.deinit();
+    try narrow_list.rebuild(narrow_src, true);
+
+    const inline_46 = try renderLinesAlloc(a, narrow_src, &narrow_list, .{ 0, 2 }, .{ .row = 20, .col = 46 }, false, true, opts, theme.Theme.init(.none));
+    defer {
+        for (inline_46) |line| a.free(line);
+        a.free(inline_46);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, inline_46[2], "anthropic/claude-sonnet-4-6") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inline_46[2], "200k · $3/$15") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inline_46[3], "anthropic/claude-sonnet-4-5") != null);
+    try std.testing.expect(terminal.visibleWidth(inline_46[2]) <= 46);
+    try std.testing.expect(terminal.visibleWidth(inline_46[3]) <= 46);
+
+    const inline_24 = try renderLinesAlloc(a, narrow_src, &narrow_list, .{ 0, 2 }, .{ .row = 20, .col = 24 }, false, true, opts, theme.Theme.init(.none));
+    defer {
+        for (inline_24) |line| a.free(line);
+        a.free(inline_24);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, inline_24[2], "sonnet-4-6") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inline_24[3], "sonnet-4-5") != null);
+    try std.testing.expect(terminal.visibleWidth(inline_24[2]) <= 24);
+    try std.testing.expect(terminal.visibleWidth(inline_24[3]) <= 24);
 }

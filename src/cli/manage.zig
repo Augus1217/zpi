@@ -350,6 +350,7 @@ pub fn runModels(
     if (std.mem.eql(u8, args[0], "sync")) {
         var provider_filter: ?[]const u8 = null;
         var include_models_dev = true;
+        var no_proxy = false;
         var models_dev_url: []const u8 = env.get("ZPI_MODELS_DEV_URL") orelse catalog.default_models_dev_url;
         var models_file: ?[]const u8 = null;
         var i: usize = 1;
@@ -363,6 +364,8 @@ pub fn runModels(
                 provider_filter = arg["--provider=".len..];
             } else if (std.mem.eql(u8, arg, "--no-models-dev")) {
                 include_models_dev = false;
+            } else if (std.mem.eql(u8, arg, "--no-proxy")) {
+                no_proxy = true;
             } else if (std.mem.eql(u8, arg, "--models-dev-url")) {
                 i += 1;
                 if (i >= args.len) return error.MissingValue;
@@ -384,6 +387,7 @@ pub fn runModels(
             .include_models_dev = include_models_dev,
             .models_dev_url = models_dev_url,
             .targets = targets,
+            .proxy_policy = if (no_proxy) .none else .system,
         });
         try writer.print("Synced model catalog to {s}\n", .{report.cache_path});
         try writer.print("  Native /models:  {d} model(s) across {d} provider(s)\n", .{ report.native_models, report.native_providers });
@@ -1146,10 +1150,26 @@ fn sanitizePluginId(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-const OnboardingOptions = struct {
+pub const ProbeMode = enum { auto, force, disabled };
+
+pub const OnboardingOptions = struct {
     explicit_init: bool = false,
-    probe_models: bool = true,
+    probe_mode: ProbeMode = .auto,
+    no_proxy: bool = false,
 };
+
+fn probeDisabledByEnv(env: *const std.process.Environ.Map) bool {
+    const val = env.get("ZPI_NO_MODEL_PROBE") orelse return false;
+    return val.len > 0 and !std.mem.eql(u8, val, "0");
+}
+
+fn shouldProbeModels(opts: OnboardingOptions, is_tty: bool, env: *const std.process.Environ.Map) bool {
+    return switch (opts.probe_mode) {
+        .force => true,
+        .disabled => false,
+        .auto => is_tty and !probeDisabledByEnv(env),
+    };
+}
 
 /// Explicit `zpi init` interactive setup wizard (can be re-run anytime).
 pub fn runInit(
@@ -1163,7 +1183,8 @@ pub fn runInit(
 ) !void {
     return runInitWithOptions(io, a, launch_cwd, env, input_file, args, writer, .{
         .explicit_init = true,
-        .probe_models = true,
+        .probe_mode = .auto,
+        .no_proxy = false,
     });
 }
 
@@ -1177,23 +1198,42 @@ fn runInitWithOptions(
     writer: *std.Io.Writer,
     opts: OnboardingOptions,
 ) !void {
-    if (args.len > 0) {
-        if (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) {
+    var effective = opts;
+    var saw_probe = false;
+    var saw_no_probe = false;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             try writer.writeAll(comptime formatHelp(
-                \\Usage: {[cmd]s} init
+                \\Usage: {[cmd]s} init [--probe-models | --no-probe] [--no-proxy]
                 \\
                 \\Interactive setup wizard to configure a provider credential (API key or OAuth),
-                \\auto-discover models via /models, choose a default model, and check OS sandbox availability.
+                \\auto-discover models via /models (in interactive TTYs, or with --probe-models),
+                \\choose a default model, and check OS sandbox availability.
+                \\
+                \\Options:
+                \\  --probe-models  Probe <base_url>/models even on non-TTY stdin (API key before model)
+                \\  --no-probe      Skip automatic /models probing (also ZPI_NO_MODEL_PROBE=1)
+                \\  --no-proxy      Bypass HTTP(S)_PROXY during /models discovery
                 \\
                 \\Credentials are stored in ~/.zpi/{[profile]s}/auth.json (mode 0600) and defaults in
                 \\~/.zpi/{[profile]s}/settings.json.
                 \\
             ));
             return;
+        } else if (std.mem.eql(u8, arg, "--probe-models")) {
+            saw_probe = true;
+            effective.probe_mode = .force;
+        } else if (std.mem.eql(u8, arg, "--no-probe")) {
+            saw_no_probe = true;
+            effective.probe_mode = .disabled;
+        } else if (std.mem.eql(u8, arg, "--no-proxy")) {
+            effective.no_proxy = true;
+        } else {
+            return error.InvalidManageArguments;
         }
-        return error.InvalidManageArguments;
     }
-    const ok = try runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, opts);
+    if (saw_probe and saw_no_probe) return error.InvalidManageArguments;
+    const ok = try runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, effective);
     if (!ok) {
         try writer.writeAll("Setup canceled.\n");
     }
@@ -1210,10 +1250,21 @@ pub fn runFirstRunOnboarding(
     input_file: std.Io.File,
     writer: *std.Io.Writer,
 ) !bool {
-    return runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, .{
-        .explicit_init = false,
-        .probe_models = true,
-    });
+    return runFirstRunOnboardingWithOptions(io, a, launch_cwd, env, input_file, writer, .{});
+}
+
+pub fn runFirstRunOnboardingWithOptions(
+    io: std.Io,
+    a: std.mem.Allocator,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    input_file: std.Io.File,
+    writer: *std.Io.Writer,
+    opts: OnboardingOptions,
+) !bool {
+    var effective = opts;
+    effective.explicit_init = false;
+    return runFirstRunOnboardingImpl(io, a, launch_cwd, env, input_file, writer, effective);
 }
 
 fn runFirstRunOnboardingImpl(
@@ -1334,7 +1385,7 @@ fn runFirstRunOnboardingImpl(
     }
 
     var selected_model: []const u8 = chosen.default_model;
-    if (is_tty and opts.probe_models and !std.mem.eql(u8, chosen.provider, "openai-codex")) {
+    if (shouldProbeModels(opts, is_tty, env) and !std.mem.eql(u8, chosen.provider, "openai-codex")) {
         if (catalog.findProvider(chosen.provider)) |builtin| {
             var probe_cred: []const u8 = saved_secret;
             var probe_oauth_bearer = false;
@@ -1376,6 +1427,8 @@ fn runFirstRunOnboardingImpl(
                     .is_oauth_bearer = probe_oauth_bearer,
                     .extra_headers = probe_headers,
                     .subscription = builtin.subscription,
+                    .preserve_builtin_api = true,
+                    .proxy_policy = if (opts.no_proxy) .none else .system,
                 }, 5_000)) |discovered| {
                     if (discovered.len > 0) {
                         if (try selectOnboardingModel(io, a, input_file, writer, discovered, chosen.default_model)) |picked| {
@@ -1499,8 +1552,14 @@ fn selectOnboardingModel(
 ) !?[]const u8 {
     if (entries.len == 0) return null;
 
-    var ordered = try a.alloc(usize, entries.len);
-    for (ordered, 0..) |*slot, i| slot.* = i;
+    var ordered_list: std.ArrayList(usize) = .empty;
+    defer ordered_list.deinit(a);
+    for (entries, 0..) |entry, i| {
+        if (!config.isSafeIdentifier(entry.id)) continue;
+        try ordered_list.append(a, i);
+    }
+    if (ordered_list.items.len == 0) return null;
+    const ordered = ordered_list.items;
     if (preferred_default) |pref| {
         for (ordered, 0..) |idx, pos| {
             if (std.ascii.eqlIgnoreCase(entries[idx].id, pref)) {
@@ -1528,9 +1587,9 @@ fn selectOnboardingModel(
         }
 
         if (filter_query.len == 0) {
-            try writer.print("\nDiscovered {d} model(s):\n", .{entries.len});
+            try writer.print("\nDiscovered {d} model(s):\n", .{ordered.len});
         } else {
-            try writer.print("\nFiltered models ({d}/{d}) matching \"{s}\":\n", .{ visible.items.len, entries.len, filter_query });
+            try writer.print("\nFiltered models ({d}/{d}) matching \"{s}\":\n", .{ visible.items.len, ordered.len, filter_query });
         }
 
         const show_count = @min(visible.items.len, page_limit);
@@ -1553,7 +1612,7 @@ fn selectOnboardingModel(
             try writer.writeByte('\n');
         }
         if (visible.items.len > show_count) {
-            try writer.print("  ... and {d} more (type '/keyword' to filter, 'all' to show more, or a model ID)\n", .{visible.items.len - show_count});
+            try writer.print("  ... and {d} more (type '/keyword' to filter, 'all' to show all {d}, or a model ID)\n", .{ visible.items.len - show_count, visible.items.len });
         }
         if (visible.items.len == 0) {
             try writer.writeAll("  (no matches — type '/' to clear filter, or enter a literal model ID)\n");
@@ -1575,13 +1634,15 @@ fn selectOnboardingModel(
             continue;
         }
         if (std.ascii.eqlIgnoreCase(trimmed, "all")) {
-            page_limit = 64;
+            page_limit = @max(visible.items.len, page_limit);
             continue;
         }
         if (std.fmt.parseInt(usize, trimmed, 10)) |num| {
-            if (num >= 1 and num <= visible.items.len) {
+            if (num >= 1 and num <= show_count) {
                 return entries[visible.items[num - 1]].id;
             }
+            try writer.print("Selection out of range (1-{d}). Type 'all' to show more, '/filter', or a model ID.\n", .{show_count});
+            continue;
         } else |_| {}
         if (config.isSafeIdentifier(trimmed)) {
             return try a.dupe(u8, trimmed);
@@ -1653,19 +1714,25 @@ fn runCustomProviderOnboarding(
     else
         .openai_completions;
 
-    const secret = blk: {
-        const saved = if (try input_file.isTty(io)) try terminal.hideEcho(input_file.handle) else null;
-        defer if (saved) |mode| terminal.restore(input_file.handle, mode) catch {};
-        try writer.writeAll("API key (input hidden; press Enter if relay needs none): ");
-        try writer.flush();
-        const raw_key = (try readOnboardingLine(a, io, input_file)) orelse return false;
-        try writer.writeByte('\n');
-        break :blk std.mem.trim(u8, raw_key, " \t\r\n");
-    };
-
+    const is_tty = try input_file.isTty(io);
+    const do_probe = shouldProbeModels(opts, is_tty, env);
     var discovered_models: []catalog.ModelEntry = &.{};
     var model_id: []const u8 = "";
-    if (opts.probe_models) {
+    var secret: []const u8 = "";
+
+    if (do_probe) {
+        // Interactive discovery (or explicit `--probe-models`): prompt API key first
+        // so `/models` can authenticate, then present a filterable model selector.
+        secret = blk: {
+            const saved = if (is_tty) try terminal.hideEcho(input_file.handle) else null;
+            defer if (saved) |mode| terminal.restore(input_file.handle, mode) catch {};
+            try writer.writeAll("API key (input hidden; press Enter if relay needs none): ");
+            try writer.flush();
+            const raw_key = (try readOnboardingLine(a, io, input_file)) orelse return false;
+            try writer.writeByte('\n');
+            break :blk std.mem.trim(u8, raw_key, " \t\r\n");
+        };
+
         const probe_url = try buildModelsProbeUrl(a, normalized_base_url);
         const redacted_base = try config.redactEndpoint(a, normalized_base_url);
         const redacted_probe = try buildModelsProbeUrl(a, redacted_base);
@@ -1676,6 +1743,8 @@ fn runCustomProviderOnboarding(
             .api = probe_api,
             .models_url = probe_url,
             .credential = secret,
+            .preserve_builtin_api = false,
+            .proxy_policy = if (opts.no_proxy) .none else .system,
         }, 5_000)) |discovered| {
             if (discovered.len > 0) {
                 discovered_models = discovered;
@@ -1686,9 +1755,21 @@ fn runCustomProviderOnboarding(
         } else |err| {
             try writer.print("Could not fetch /models ({s}); enter model ID manually.\n", .{@errorName(err)});
         }
-    }
 
-    if (model_id.len == 0) {
+        if (model_id.len == 0) {
+            try writer.writeAll("Model ID (e.g. gpt-4o / claude-sonnet-4-6): ");
+            try writer.flush();
+            const raw_model = (try readOnboardingLine(a, io, input_file)) orelse return false;
+            model_id = std.mem.trim(u8, raw_model, " \t\r\n");
+            if (!config.isSafeIdentifier(model_id)) {
+                try writer.writeAll("Model ID cannot be empty or contain control or format characters.\n");
+                try writer.flush();
+                return false;
+            }
+        }
+    } else {
+        // Non-TTY / `--no-probe` / `ZPI_NO_MODEL_PROBE=1`: preserve the scripted
+        // input contract (Model ID before API key) and perform zero network IO.
         try writer.writeAll("Model ID (e.g. gpt-4o / claude-sonnet-4-6): ");
         try writer.flush();
         const raw_model = (try readOnboardingLine(a, io, input_file)) orelse return false;
@@ -1698,6 +1779,16 @@ fn runCustomProviderOnboarding(
             try writer.flush();
             return false;
         }
+
+        secret = blk: {
+            const saved = if (is_tty) try terminal.hideEcho(input_file.handle) else null;
+            defer if (saved) |mode| terminal.restore(input_file.handle, mode) catch {};
+            try writer.writeAll("API key (input hidden; press Enter if relay needs none): ");
+            try writer.flush();
+            const raw_key = (try readOnboardingLine(a, io, input_file)) orelse return false;
+            try writer.writeByte('\n');
+            break :blk std.mem.trim(u8, raw_key, " \t\r\n");
+        };
     }
 
     const models_path = try resolveModelsFilePath(a, launch_cwd, env, null);
@@ -2082,14 +2173,20 @@ fn collectSyncTargets(
             break :blk try std.fmt.allocPrint(a, "{s}/models", .{trimmed});
         };
 
+        const has_explicit_api = if (providers_obj) |po| blk: {
+            const entry = po.get(bp.id) orelse break :blk false;
+            break :blk entry == .object and entry.object.get("api") != null;
+        } else false;
+
         try targets.append(a, .{
             .provider = bp.id,
-            .api = selection.api,
+            .api = if (has_explicit_api) selection.api else bp.api,
             .models_url = models_url,
             .credential = selection.api_key,
             .is_oauth_bearer = selection.use_oauth_bearer,
             .extra_headers = selection.headers,
             .subscription = bp.subscription,
+            .preserve_builtin_api = !has_explicit_api,
         });
     }
 
@@ -2379,7 +2476,7 @@ const auth_help = formatHelp(
 const models_help = formatHelp(
     \\Usage:
     \\  {[cmd]s} models list [--provider NAME] [--models-file PATH] [--all]
-    \\  {[cmd]s} models sync [--provider NAME] [--no-models-dev] [--models-dev-url URL] [--models-file PATH]
+    \\  {[cmd]s} models sync [--provider NAME] [--no-models-dev] [--models-dev-url URL] [--models-file PATH] [--no-proxy]
     \\  {[cmd]s} models set-default <provider>/<model>
     \\
 );
@@ -3147,7 +3244,7 @@ test "custom provider onboarding stores normalized base URL and binds auth endpo
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\ncustomrelay\nHTTP://127.0.0.1:9/v1/\n1\ninit-secret-key\ninit-model\n",
+        .data = "7\ncustomrelay\nHTTP://127.0.0.1:9/v1/\n1\ninit-model\ninit-secret-key\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -3207,7 +3304,7 @@ test "repeated init replaces stale models.json apiKey with saved auth credential
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\ncustomrelay\nhttp://127.0.0.1:9/v1\n1\nnew-custom-key\ninit-model\n1\nnew-openai-key\n",
+        .data = "7\ncustomrelay\nhttp://127.0.0.1:9/v1\n1\ninit-model\nnew-custom-key\n1\nnew-openai-key\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -3290,7 +3387,7 @@ test "custom init clears endpoint-bound credentials and headers when base url ch
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\n\nm\n",
+        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nm\n\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -3371,7 +3468,7 @@ test "custom init keeps same-endpoint credentials and headers" {
     });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_keep.txt",
-        .data = "7\nsame\nHTTP://127.0.0.1:9/v1/\n1\n\nm\n",
+        .data = "7\nsame\nHTTP://127.0.0.1:9/v1/\n1\nm\n\n",
     });
     const keep_input = try tmp.dir.openFile(std.testing.io, "answers_keep.txt", .{});
     defer keep_input.close(std.testing.io);
@@ -3392,7 +3489,7 @@ test "custom init keeps same-endpoint credentials and headers" {
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_new.txt",
-        .data = "7\nsame\nhttp://127.0.0.1:9/v1\n1\nnew-same-key\nm\n",
+        .data = "7\nsame\nhttp://127.0.0.1:9/v1\n1\nm\nnew-same-key\n",
     });
     const new_input = try tmp.dir.openFile(std.testing.io, "answers_new.txt", .{});
     defer new_input.close(std.testing.io);
@@ -3435,7 +3532,7 @@ test "custom init keeps old models credential when auth save fails" {
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nnew-relay-key\nm\n",
+        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nm\nnew-relay-key\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -3482,7 +3579,7 @@ test "custom init restores previous auth when models write fails" {
 
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers.txt",
-        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nnew-relay-key\nm\n",
+        .data = "7\nrelay\nhttp://127.0.0.1:10/v1\n1\nm\nnew-relay-key\n",
     });
     const input = try tmp.dir.openFile(std.testing.io, "answers.txt", .{});
     defer input.close(std.testing.io);
@@ -3699,7 +3796,7 @@ test "built-in init preserves custom-endpoint auth credential across repeated in
     // the key only in auth.json and leaves no models.json apiKey.
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_custom.txt",
-        .data = "7\nopenai\nhttp://127.0.0.1:9/v1\n1\ncustom-openai-key\ninit-model\n",
+        .data = "7\nopenai\nhttp://127.0.0.1:9/v1\n1\ninit-model\ncustom-openai-key\n",
     });
     const custom_input = try tmp.dir.openFile(std.testing.io, "answers_custom.txt", .{});
     defer custom_input.close(std.testing.io);
@@ -3750,15 +3847,12 @@ test "built-in init preserves custom-endpoint auth credential across repeated in
     const same_models_path = try std.fs.path.join(a, &.{ same_dir, "models.json" });
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_same_custom.txt",
-        .data = "7\nopenai\nhttps://api.openai.com/v1\n1\nold-same-endpoint-key\nsame-model\n",
+        .data = "7\nopenai\nhttps://api.openai.com/v1\n1\nsame-model\nold-same-endpoint-key\n",
     });
     const same_custom_input = try tmp.dir.openFile(std.testing.io, "answers_same_custom.txt", .{});
     defer same_custom_input.close(std.testing.io);
     out.clearRetainingCapacity();
-    try runInitWithOptions(std.testing.io, a, ".", &env, same_custom_input, &.{}, &out.writer, .{
-        .explicit_init = true,
-        .probe_models = false,
-    });
+    try runInit(std.testing.io, a, ".", &env, same_custom_input, &.{}, &out.writer);
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_same_builtin.txt",
         .data = "1\nreplacement-openai-key\n",
@@ -3947,7 +4041,7 @@ test "init conflict message and custom provider output redact URL userinfo" {
     _ = env.swapRemove("ANTHROPIC_BASE_URL");
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "answers_custom.txt",
-        .data = "7\nrelay\nhttps://relay-user:relay-pass-123@127.0.0.1:9/v1\n1\nrelay-api-key-secret\nrelay-model\n",
+        .data = "7\nrelay\nhttps://relay-user:relay-pass-123@127.0.0.1:9/v1\n1\nrelay-model\nrelay-api-key-secret\n",
     });
     const custom_input = try tmp.dir.openFile(std.testing.io, "answers_custom.txt", .{});
     defer custom_input.close(std.testing.io);
@@ -4158,7 +4252,7 @@ test "custom provider init auto-probes /models, supports /filter selection, and 
 
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
-    try runInit(io, a, ".", &env, input, &.{}, &out.writer);
+    try runInit(io, a, ".", &env, input, &.{ "--probe-models", "--no-proxy" }, &out.writer);
 
     try std.testing.expect(state.saw_bearer.load(.monotonic));
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "probe-secret-123") == null);
@@ -4184,4 +4278,104 @@ test "custom provider init auto-probes /models, supports /filter selection, and 
         }
     }
     try std.testing.expect(saw_sonnet);
+}
+
+test "selectOnboardingModel skips unsafe IDs, bounds numeric selection to shown rows, and reveals all > 64 models" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var entries: std.ArrayList(catalog.ModelEntry) = .empty;
+    // Inject one unsafe model ID plus 70 valid models.
+    try entries.append(a, .{ .provider = "relay", .id = "bad\nid", .api = .openai_completions });
+    for (1..71) |idx| {
+        try entries.append(a, .{
+            .provider = "relay",
+            .id = try std.fmt.allocPrint(a, "model-{d:0>3}", .{idx}),
+            .api = .openai_completions,
+        });
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Typing "all" expands past 64 so row 70 ("model-070") becomes selectable.
+    try tmp.dir.writeFile(io, .{ .sub_path = "choices.txt", .data = "all\n70\n" });
+    const input = try tmp.dir.openFile(io, "choices.txt", .{});
+    defer input.close(io);
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const picked = (try selectOnboardingModel(io, a, input, &out.writer, entries.items, null)).?;
+    try std.testing.expectEqualStrings("model-070", picked);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Discovered 70 model(s):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "'all' to show all 70") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "70) model-070") != null);
+
+    // Out-of-range numeric selection (20 when only 1..15 are shown) is rejected and re-prompted
+    // rather than indexing hidden entries or saving "20" as a model ID.
+    try tmp.dir.writeFile(io, .{ .sub_path = "hidden_idx.txt", .data = "20\n2\n" });
+    const hidden_input = try tmp.dir.openFile(io, "hidden_idx.txt", .{});
+    defer hidden_input.close(io);
+    out.clearRetainingCapacity();
+    const hidden_picked = (try selectOnboardingModel(io, a, hidden_input, &out.writer, entries.items, null)).?;
+    try std.testing.expectEqualStrings("model-002", hidden_picked);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Selection out of range (1-15)") != null);
+}
+
+test "built-in openai probe cached via mergeIntoCache preserves gpt-5 responses API in config.load" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        fn run(ctx: @This()) void {
+            var stream = ctx.srv.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+            var rbuf: [4096]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var reader = stream.reader(ctx.io, &rbuf);
+            var writer = stream.writer(ctx.io, &wbuf);
+            var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+            var req = http_server.receiveHead() catch return;
+            req.respond("{\"data\":[{\"id\":\"gpt-5\"},{\"id\":\"gpt-4o\"}]}", .{
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            }) catch {};
+        }
+    };
+
+    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io }});
+    defer thread.join();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+    try env.put("OPENAI_API_KEY", "sk-test-openai");
+
+    const probe_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/models", .{port});
+    const discovered = try catalog.probeNativeModels(a, io, &env, .{
+        .provider = "openai",
+        .api = .openai_completions,
+        .models_url = probe_url,
+        .credential = "sk-test-openai",
+        .preserve_builtin_api = true,
+        .proxy_policy = .none,
+    }, 3_000);
+    _ = try catalog.mergeIntoCache(a, io, &env, discovered);
+
+    const gpt5_sel = try config.load(a, io, &env, .{ .provider = "openai", .model = "gpt-5" });
+    try std.testing.expectEqual(config.Api.openai_responses, gpt5_sel.api);
+    const gpt4o_sel = try config.load(a, io, &env, .{ .provider = "openai", .model = "gpt-4o" });
+    try std.testing.expectEqual(config.Api.openai_completions, gpt4o_sel.api);
 }

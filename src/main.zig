@@ -384,7 +384,9 @@ fn run(init: std.process.Init) !void {
             if (err == error.MissingProviderCredential or err == error.ProviderNotConfigured) {
                 var ob_buf: [2048]u8 = undefined;
                 var ob_writer = std.Io.File.stdout().writerStreaming(init.io, &ob_buf);
-                const configured = try manage.runFirstRunOnboarding(init.io, a, host_cwd, init.environ_map, std.Io.File.stdin(), &ob_writer.interface);
+                const configured = try manage.runFirstRunOnboardingWithOptions(init.io, a, host_cwd, init.environ_map, std.Io.File.stdin(), &ob_writer.interface, .{
+                    .no_proxy = options.no_proxy,
+                });
                 if (!configured) return err;
                 // Only the model defaults changed. Keep the security and plugin
                 // settings captured before the interactive wizard.

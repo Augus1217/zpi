@@ -470,7 +470,7 @@ def main():
             }
             ob_out, ob_rc = run_pty(
                 [str(binary), "--no-session", "--tui-mode", "regular", "--cwd", str(ws)],
-                env=ob_env,
+                env={**ob_env, "ZPI_NO_MODEL_PROBE": "1"},
                 interactions=[
                     (None, b"Welcome to Zpi"),
                     (b"1\n", b"Paste openai API key"),

@@ -198,13 +198,15 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     };
 
     // Layer 1: Compiled-in curated Model Catalog metadata (contextWindow, maxTokens, cost, api).
-    var exact_catalog_match = false;
+    var exact_builtin_match = false;
+    var catalog_max_tokens_set = false;
     if (catalog.findBuiltinModel(provider, result.model)) |bm| {
         result.api = bm.api;
         result.context_window = bm.context_window;
         result.max_tokens = bm.max_tokens;
+        catalog_max_tokens_set = bm.max_tokens > 0;
         result.cost = bm.cost;
-        exact_catalog_match = true;
+        exact_builtin_match = true;
     }
 
     // Layer 2: Cached dynamic catalog (~/.zpi/agent/models-cache.json, non-blocking).
@@ -213,9 +215,11 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
         if (std.mem.eql(u8, cm.provider, provider) and std.mem.eql(u8, cm.id, result.model)) {
             result.api = cm.api;
             if (cm.context_window > 0) result.context_window = cm.context_window;
-            if (cm.max_tokens > 0) result.max_tokens = cm.max_tokens;
+            if (cm.max_tokens > 0) {
+                result.max_tokens = cm.max_tokens;
+                catalog_max_tokens_set = true;
+            }
             if (cm.cost) |c| result.cost = c;
-            exact_catalog_match = true;
             break;
         }
     }
@@ -271,7 +275,8 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                     if (!std.mem.eql(u8, first_model, result.model)) {
                         result.model = first_model;
                         // Re-evaluate exact catalog match for the newly chosen default model.
-                        exact_catalog_match = false;
+                        exact_builtin_match = false;
+                        catalog_max_tokens_set = false;
                         result.context_window = 0;
                         result.max_tokens = 16384;
                         result.cost = null;
@@ -279,16 +284,19 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                             if (!has_provider_api) result.api = bm.api;
                             result.context_window = bm.context_window;
                             result.max_tokens = bm.max_tokens;
+                            catalog_max_tokens_set = bm.max_tokens > 0;
                             result.cost = bm.cost;
-                            exact_catalog_match = true;
+                            exact_builtin_match = true;
                         }
                         for (cached_models) |cm| {
                             if (std.mem.eql(u8, cm.provider, provider) and std.mem.eql(u8, cm.id, result.model)) {
                                 if (!has_provider_api) result.api = cm.api;
                                 if (cm.context_window > 0) result.context_window = cm.context_window;
-                                if (cm.max_tokens > 0) result.max_tokens = cm.max_tokens;
+                                if (cm.max_tokens > 0) {
+                                    result.max_tokens = cm.max_tokens;
+                                    catalog_max_tokens_set = true;
+                                }
                                 if (cm.cost) |c| result.cost = c;
-                                exact_catalog_match = true;
                                 break;
                             }
                         }
@@ -371,18 +379,24 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
     }
     if (model_override) |model| result.model = model;
 
-    // Cross-provider metadata fallback (cache -> built-in) for custom relays or unlisted models.
-    // Never modifies `result.api` or explicit `models.json` / `modelOverrides` fields.
-    if (!exact_catalog_match) {
-        const cross_match = catalog.findModelMetadataById(cached_models, result.model) orelse catalog.findBuiltinModelById(result.model);
-        if (cross_match) |cm| {
+    // Cross-provider metadata fallback (ranked cache vs built-in, per-field) for
+    // custom relays or unlisted models. Never modifies `result.api`, never copies
+    // metered pricing onto subscription providers, and never overrides explicit
+    // `models.json` / `modelOverrides` fields.
+    const is_subscription_provider = if (builtin_prov) |bp| bp.subscription else false;
+    if (!exact_builtin_match) {
+        const cross = catalog.pickMetadataCandidates(cached_models, result.model);
+        for ([_]?catalog.ModelEntry{ cross.primary, cross.secondary }) |maybe_cm| {
+            const cm = maybe_cm orelse continue;
             if (result.context_window == 0 and cm.context_window > 0) result.context_window = cm.context_window;
-            if (result.max_tokens == 16384 and cm.max_tokens > 0) result.max_tokens = cm.max_tokens;
-            if (result.cost == null) {
-                if (cm.cost) |c| {
-                    if (!c.isZero()) result.cost = c;
-                }
+            if (!catalog_max_tokens_set and cm.max_tokens > 0) {
+                result.max_tokens = cm.max_tokens;
+                catalog_max_tokens_set = true;
             }
+            applyCrossProviderCost(&result.cost, cm.cost, is_subscription_provider);
+        }
+        if (is_subscription_provider and result.cost == null) {
+            result.cost = .{};
         }
     }
     if (matched_configured_model and result.context_window == 0) {
@@ -881,36 +895,40 @@ fn endpointsMatch(a: []const u8, b: []const u8) bool {
         std.mem.eql(u8, left.fragment, right.fragment);
 }
 
-/// Unicode General Category Cf: invisible format controls, including BiDi
-/// overrides/isolates and LRM/RLM/ALM, that can spoof terminal output.
-fn isFormatControl(cp: u21) bool {
-    return switch (cp) {
-        0x00ad, 0x061c, 0x06dd, 0x070f, 0x08e2, 0x180e, 0xfeff, 0x110bd, 0x110cd, 0xe0001 => true,
-        0x0600...0x0605,
-        0x0890...0x0891,
-        0x200b...0x200f,
-        0x202a...0x202e,
-        0x2060...0x2064,
-        0x2066...0x206f,
-        0xfff9...0xfffb,
-        0x13430...0x1343f,
-        0x1bca0...0x1bca3,
-        0x1d173...0x1d17a,
-        0xe0020...0xe007f,
-        => true,
-        else => false,
-    };
+pub fn isSafeIdentifier(text: []const u8) bool {
+    return catalog.isSafeModelId(text);
 }
 
-pub fn isSafeIdentifier(text: []const u8) bool {
-    if (text.len == 0 or text.len > 256 or !std.unicode.utf8ValidateSlice(text)) return false;
-    const view = std.unicode.Utf8View.initUnchecked(text);
-    var it = view.iterator();
-    while (it.nextCodepoint()) |cp| {
-        if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) return false;
-        if (isFormatControl(cp)) return false;
+fn applyCrossProviderCost(target: *?ModelCost, source_cost: ?ModelCost, is_subscription: bool) void {
+    if (is_subscription or target.* != null) return;
+    if (source_cost) |c| {
+        if (!c.isZero()) target.* = c;
     }
-    return true;
+}
+
+const ModelDisplayOverride = struct {
+    context_window: ?u32 = null,
+    cost: ?ModelCost = null,
+};
+
+fn findModelDisplayOverride(providers: ?std.json.Value, provider: []const u8, model_id: []const u8) ?ModelDisplayOverride {
+    const configured = providers orelse return null;
+    if (configured != .object) return null;
+    const prov_entry = configured.object.get(provider) orelse return null;
+    if (prov_entry != .object) return null;
+    const overrides = prov_entry.object.get("modelOverrides") orelse return null;
+    if (overrides != .object) return null;
+    const model_ovr = overrides.object.get(model_id) orelse return null;
+    if (model_ovr != .object) return null;
+    var out: ModelDisplayOverride = .{};
+    if (model_ovr.object.get("contextWindow")) |cw| {
+        out.context_window = contextWindowLimit(cw) catch null;
+    }
+    if (model_ovr.object.get("cost")) |cv| {
+        out.cost = parseCost(cv) catch null;
+    }
+    if (out.context_window == null and out.cost == null) return null;
+    return out;
 }
 
 pub fn validateProviderIdentifiers(providers: std.json.Value, err: anyerror) !void {
@@ -1072,8 +1090,12 @@ pub fn listModelsFiltered(
                 const id_val = m.object.get("id") orelse continue;
                 if (id_val != .string or id_val.string.len == 0) continue;
                 const m_api = if (m.object.get("api")) |api| (parseApi(str(api) catch continue) catch continue) else prov_api;
-                const m_ctx: u32 = if (m.object.get("contextWindow")) |cw| (contextWindowLimit(cw) catch 0) else 0;
-                const m_cost: ?ModelCost = if (m.object.get("cost")) |cv| (parseCost(cv) catch null) else null;
+                var m_ctx: u32 = if (m.object.get("contextWindow")) |cw| (contextWindowLimit(cw) catch 0) else 0;
+                var m_cost: ?ModelCost = if (m.object.get("cost")) |cv| (parseCost(cv) catch null) else null;
+                if (findModelDisplayOverride(providers, prov_name, id_val.string)) |ovr| {
+                    if (ovr.context_window) |cw| m_ctx = cw;
+                    if (ovr.cost) |c| m_cost = c;
+                }
                 try appendOrBackfillChoice(allocator, &choices, .{
                     .provider = prov_name,
                     .id = id_val.string,
@@ -1151,30 +1173,42 @@ pub fn listModelsFiltered(
         }
     }
 
-    // Backfill missing metadata (context window, cost, reasoning/vision) on custom choices
-    // via exact cache match first, then cross-provider cache / built-in model-ID lookup.
+    // Apply modelOverrides across all choices, then backfill missing metadata on custom
+    // choices via exact cache -> exact built-in -> ranked cross-provider lookup (per-field).
     for (choices.items) |*choice| {
+        if (findModelDisplayOverride(providers, choice.provider, choice.id)) |ovr| {
+            if (ovr.context_window) |cw| choice.context_window = cw;
+            if (ovr.cost) |c| choice.cost = c;
+        }
         if (choice.source != .custom) continue;
-        var exact_cache: ?catalog.ModelEntry = null;
+
+        const is_sub = if (catalog.findProvider(choice.provider)) |bp| bp.subscription else false;
         for (cached) |cm| {
             if (std.mem.eql(u8, cm.provider, choice.provider) and std.mem.eql(u8, cm.id, choice.id)) {
-                exact_cache = cm;
+                if (choice.context_window == 0 and cm.context_window > 0) choice.context_window = cm.context_window;
+                if (choice.cost == null and cm.cost != null) choice.cost = cm.cost;
+                choice.reasoning = choice.reasoning or cm.reasoning;
+                choice.vision = choice.vision or cm.vision;
                 break;
             }
         }
-        const matched = exact_cache orelse
-            catalog.findModelMetadataById(cached, choice.id) orelse
-            catalog.findBuiltinModelById(choice.id);
-        if (matched) |m| {
+        if (catalog.findBuiltinModel(choice.provider, choice.id)) |bm| {
+            if (choice.context_window == 0 and bm.context_window > 0) choice.context_window = bm.context_window;
+            if (choice.cost == null and bm.cost != null) choice.cost = bm.cost;
+            choice.reasoning = choice.reasoning or bm.reasoning;
+            choice.vision = choice.vision or bm.vision;
+            continue;
+        }
+        const cross = catalog.pickMetadataCandidates(cached, choice.id);
+        for ([_]?catalog.ModelEntry{ cross.primary, cross.secondary }) |maybe_m| {
+            const m = maybe_m orelse continue;
             if (choice.context_window == 0 and m.context_window > 0) choice.context_window = m.context_window;
-            if (choice.cost == null) {
-                if (m.cost) |c| {
-                    const is_sub = if (catalog.findProvider(choice.provider)) |bp| bp.subscription else false;
-                    if (!c.isZero() or is_sub) choice.cost = c;
-                }
-            }
+            applyCrossProviderCost(&choice.cost, m.cost, is_sub);
             choice.reasoning = choice.reasoning or m.reasoning;
             choice.vision = choice.vision or m.vision;
+        }
+        if (is_sub and choice.cost == null) {
+            choice.cost = .{};
         }
     }
 
@@ -3140,4 +3174,84 @@ test "custom relay models backfill cross-provider metadata while preserving api 
         }
     }
     try std.testing.expect(saw_46 and saw_45);
+}
+
+test "metadata resolution honors subscription guard, per-field fallback, exact built-in, and modelOverrides" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const models_path = try std.fs.path.join(a, &.{ dir, "models.json" });
+    try env.put("PI_CODING_AGENT_DIR", dir);
+
+    // Cache has ONLY a zero-cost github-copilot/gpt-4.1 entry (128k, $0/$0).
+    // A custom relay's gpt-4.1 must still resolve OpenAI's 1M context and $2/$8 pricing.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models-cache.json", .data =
+        \\{"version":1,"updatedAt":1,"models":[
+        \\  {"provider":"github-copilot","id":"gpt-4.1","api":"openai-completions","contextWindow":128000,"maxTokens":16384,"cost":{"input":0,"output":0}}
+        \\]}
+    });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{
+        \\  "providers": {
+        \\    "relay": {
+        \\      "api": "openai-completions",
+        \\      "baseUrl": "https://relay.example/v1",
+        \\      "apiKey": "relay-secret",
+        \\      "models": [{"id": "gpt-4.1"}, {"id": "claude-sonnet-4-6"}],
+        \\      "modelOverrides": {
+        \\        "claude-sonnet-4-6": {"contextWindow": 50000, "cost": {"input": 1.0, "output": 2.0}}
+        \\      }
+        \\    },
+        \\    "github-copilot": {
+        \\      "models": [{"id": "gpt-4.1"}, {"id": "gpt-5"}]
+        \\    }
+        \\  }
+        \\}
+    });
+
+    // 1. Custom relay gpt-4.1 beats $0 subscription cache entry and gets OpenAI's 1M + $2/$8.
+    const relay_41 = try load(a, std.testing.io, &env, .{ .provider = "relay", .model = "gpt-4.1", .models_file = models_path });
+    try std.testing.expectEqual(@as(u32, 1_047_576), relay_41.context_window);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), relay_41.cost.?.input, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 8.0), relay_41.cost.?.output, 0.001);
+
+    // 2. Unlisted subscription model (github-copilot/gpt-5) inherits 400k context but stays $0 (not OpenAI's $1.25/$10).
+    const copilot_5 = try load(a, std.testing.io, &env, .{ .provider = "github-copilot", .model = "gpt-5", .models_file = models_path });
+    try std.testing.expectEqual(@as(u32, 400_000), copilot_5.context_window);
+    try std.testing.expect(copilot_5.cost != null and copilot_5.cost.?.isZero());
+
+    // 3. listModelsFiltered with hide_builtin_models=true honors modelOverrides, exact built-in (Copilot 128k),
+    //    subscription guard (Copilot gpt-5 = $0), and per-field fallback (relay gpt-4.1 = 1M + $2/$8).
+    const listed = try listModelsFiltered(a, std.testing.io, &env, models_path, .{ .hide_builtin_models = true });
+    try std.testing.expectEqual(@as(usize, 4), listed.len);
+    var checked: usize = 0;
+    for (listed) |choice| {
+        if (std.mem.eql(u8, choice.provider, "relay") and std.mem.eql(u8, choice.id, "gpt-4.1")) {
+            checked += 1;
+            try std.testing.expectEqual(@as(u32, 1_047_576), choice.context_window);
+            try std.testing.expectApproxEqAbs(@as(f64, 2.0), choice.cost.?.input, 0.001);
+        } else if (std.mem.eql(u8, choice.provider, "relay") and std.mem.eql(u8, choice.id, "claude-sonnet-4-6")) {
+            checked += 1;
+            try std.testing.expectEqual(@as(u32, 50_000), choice.context_window);
+            try std.testing.expectApproxEqAbs(@as(f64, 1.0), choice.cost.?.input, 0.001);
+            try std.testing.expectApproxEqAbs(@as(f64, 2.0), choice.cost.?.output, 0.001);
+            try std.testing.expect(choice.reasoning);
+            try std.testing.expect(choice.vision);
+        } else if (std.mem.eql(u8, choice.provider, "github-copilot") and std.mem.eql(u8, choice.id, "gpt-4.1")) {
+            checked += 1;
+            try std.testing.expectEqual(@as(u32, 128_000), choice.context_window);
+            try std.testing.expect(choice.cost != null and choice.cost.?.isZero());
+        } else if (std.mem.eql(u8, choice.provider, "github-copilot") and std.mem.eql(u8, choice.id, "gpt-5")) {
+            checked += 1;
+            try std.testing.expectEqual(@as(u32, 400_000), choice.context_window);
+            try std.testing.expect(choice.cost != null and choice.cost.?.isZero());
+            try std.testing.expect(choice.reasoning);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), checked);
 }

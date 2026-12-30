@@ -6,8 +6,43 @@
 //! 3. User `models.json` overrides (applied in `config.zig`, highest priority).
 const std = @import("std");
 const http_headers = @import("http_headers");
+const http_transport = @import("http_transport");
 const models_json = @import("models_json");
 const mcp_config = @import("mcp_config");
+
+/// Unicode General Category Cf: invisible format controls, including BiDi
+/// overrides/isolates and LRM/RLM/ALM, that can spoof terminal output.
+fn isFormatControl(cp: u21) bool {
+    return switch (cp) {
+        0x00ad, 0x061c, 0x06dd, 0x070f, 0x08e2, 0x180e, 0xfeff, 0x110bd, 0x110cd, 0xe0001 => true,
+        0x0600...0x0605,
+        0x0890...0x0891,
+        0x200b...0x200f,
+        0x202a...0x202e,
+        0x2060...0x2064,
+        0x2066...0x206f,
+        0xfff9...0xfffb,
+        0x13430...0x1343f,
+        0x1bca0...0x1bca3,
+        0x1d173...0x1d17a,
+        0xe0020...0xe007f,
+        => true,
+        else => false,
+    };
+}
+
+/// Validates provider and model identifiers identically to `config.isSafeIdentifier`:
+/// non-empty, <= 256 bytes, valid UTF-8, and free of control / invisible format chars.
+pub fn isSafeModelId(text: []const u8) bool {
+    if (text.len == 0 or text.len > 256 or !std.unicode.utf8ValidateSlice(text)) return false;
+    const view = std.unicode.Utf8View.initUnchecked(text);
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f)) return false;
+        if (isFormatControl(cp)) return false;
+    }
+    return true;
+}
 
 pub const Api = enum {
     openai_completions,
@@ -455,6 +490,18 @@ const MetadataCandidateScore = struct {
     }
 };
 
+fn scoreMetadataCandidate(entry: ModelEntry, model_id: []const u8) ?MetadataCandidateScore {
+    const rank = matchModelIdRank(entry.id, model_id);
+    if (rank == 0) return null;
+    return .{
+        .rank_tier = if (rank >= 2) 2 else rank,
+        .has_cost = if (entry.cost != null and !entry.cost.?.isZero()) 1 else 0,
+        .provider_priority = canonicalProviderPriority(entry.provider),
+        .exact_rank = rank,
+        .has_context = if (entry.context_window > 0) 1 else 0,
+    };
+}
+
 /// Finds the best cross-provider metadata match for `model_id` across `entries`.
 /// Prefers non-date-stripped matches, non-zero pricing over subscription `$0` entries,
 /// and canonical first-party providers over aggregators/relays.
@@ -468,15 +515,7 @@ pub fn findModelMetadataById(entries: []const ModelEntry, model_id: []const u8) 
         .has_context = 0,
     };
     for (entries) |entry| {
-        const rank = matchModelIdRank(entry.id, model_id);
-        if (rank == 0) continue;
-        const score: MetadataCandidateScore = .{
-            .rank_tier = if (rank >= 2) 2 else rank,
-            .has_cost = if (entry.cost != null and !entry.cost.?.isZero()) 1 else 0,
-            .provider_priority = canonicalProviderPriority(entry.provider),
-            .exact_rank = rank,
-            .has_context = if (entry.context_window > 0) 1 else 0,
-        };
+        const score = scoreMetadataCandidate(entry, model_id) orelse continue;
         if (best == null or score.betterThan(best_score)) {
             best = entry;
             best_score = score;
@@ -490,23 +529,42 @@ pub fn findBuiltinModelById(model_id: []const u8) ?ModelEntry {
     return findModelMetadataById(&builtin_models, model_id);
 }
 
-/// Backfills missing/default metadata on `entry` from `source` without altering
-/// `entry.provider`, `entry.id`, or `entry.api`. Returns true when any field changed.
+pub const MetadataCandidates = struct {
+    primary: ?ModelEntry = null,
+    secondary: ?ModelEntry = null,
+};
+
+/// Returns the best cross-provider candidates across `cached` and `builtin_models`,
+/// ranked by match quality, paid pricing availability, and canonical provider priority
+/// (breaking ties in favor of fresher cached entries), so callers can fill missing
+/// fields from `primary` and fall back per-field to `secondary`.
+pub fn pickMetadataCandidates(cached: []const ModelEntry, model_id: []const u8) MetadataCandidates {
+    const c_opt = findModelMetadataById(cached, model_id);
+    const b_opt = findBuiltinModelById(model_id);
+    if (c_opt == null) return .{ .primary = b_opt, .secondary = null };
+    if (b_opt == null) return .{ .primary = c_opt, .secondary = null };
+    const c_score = scoreMetadataCandidate(c_opt.?, model_id).?;
+    const b_score = scoreMetadataCandidate(b_opt.?, model_id).?;
+    if (b_score.betterThan(c_score)) {
+        return .{ .primary = b_opt, .secondary = c_opt };
+    }
+    return .{ .primary = c_opt, .secondary = b_opt };
+}
+
+/// Backfills missing (`0` / `null`) metadata on `entry` from `source` without altering
+/// `entry.provider`, `entry.id`, `entry.api`, or explicitly advertised limits / zero pricing.
+/// Returns true when any field changed.
 pub fn enrichEntry(entry: *ModelEntry, source: ModelEntry, is_subscription: bool) bool {
     var changed = false;
-    if ((entry.context_window == 0 or entry.context_window == 128_000) and
-        source.context_window > 0 and source.context_window != entry.context_window)
-    {
+    if (entry.context_window == 0 and source.context_window > 0) {
         entry.context_window = source.context_window;
         changed = true;
     }
-    if ((entry.max_tokens == 0 or entry.max_tokens == 16_384) and
-        source.max_tokens > 0 and source.max_tokens != entry.max_tokens)
-    {
+    if (entry.max_tokens == 0 and source.max_tokens > 0) {
         entry.max_tokens = source.max_tokens;
         changed = true;
     }
-    if (!is_subscription and (entry.cost == null or entry.cost.?.isZero())) {
+    if (!is_subscription and entry.cost == null) {
         if (source.cost) |c| {
             if (!c.isZero()) {
                 entry.cost = c;
@@ -523,6 +581,15 @@ pub fn enrichEntry(entry: *ModelEntry, source: ModelEntry, is_subscription: bool
         changed = true;
     }
     return changed;
+}
+
+fn applyDefaultLimits(entry: *ModelEntry) void {
+    if (entry.context_window == 0) {
+        entry.context_window = if (entry.api == .gemini_generate_content) 1_048_576 else 128_000;
+    }
+    if (entry.max_tokens == 0) {
+        entry.max_tokens = if (entry.api == .gemini_generate_content) 65_536 else 16_384;
+    }
 }
 
 pub fn resolveEnvApiKey(defaults: ProviderDefaults, env: *const std.process.Environ.Map) ?[]const u8 {
@@ -570,10 +637,10 @@ pub fn loadCacheFromPath(allocator: std.mem.Allocator, io: std.Io, path: []const
         if (item != .object) continue;
         const prov = jsonString(item, "provider") orelse continue;
         const id = jsonString(item, "id") orelse continue;
-        if (prov.len == 0 or id.len == 0) continue;
+        if (!isSafeModelId(prov) or !isSafeModelId(id)) continue;
         const api = parseApiString(jsonString(item, "api") orelse "openai-completions") orelse .openai_completions;
-        const ctx_win = jsonU32(item, "contextWindow") orelse 128_000;
-        const max_tok = jsonU32(item, "maxTokens") orelse 16_384;
+        const ctx_win = jsonU32(item, "contextWindow") orelse 0;
+        const max_tok = jsonU32(item, "maxTokens") orelse 0;
         const reasoning = jsonBool(item, "reasoning") orelse false;
         const vision = jsonBool(item, "vision") orelse false;
         const cost = if (item.object.get("cost")) |cv| parseFlatCost(cv) else null;
@@ -648,6 +715,11 @@ pub const ProviderSyncTarget = struct {
     is_oauth_bearer: bool = false,
     extra_headers: []const std.http.Header = &.{},
     subscription: bool = false,
+    /// When true (built-in providers without an explicit `models.json` `api` override),
+    /// exact compiled-in model APIs (e.g. `openai/gpt-5` -> `.openai_responses`) are
+    /// preserved instead of collapsing to the provider-wide default API.
+    preserve_builtin_api: bool = false,
+    proxy_policy: http_transport.ProxyPolicy = .system,
 };
 
 pub const SyncOptions = struct {
@@ -656,6 +728,7 @@ pub const SyncOptions = struct {
     models_dev_url: []const u8 = default_models_dev_url,
     targets: []const ProviderSyncTarget = &.{},
     timeout_ms: i64 = 30_000,
+    proxy_policy: http_transport.ProxyPolicy = .system,
 };
 
 pub const SyncReport = struct {
@@ -695,10 +768,12 @@ pub fn sync(
     }
 
     // 1. Native provider `/models` endpoints first.
-    for (opts.targets) |target| {
+    for (opts.targets) |raw_target| {
         if (canonical_filter) |filter| {
-            if (!std.mem.eql(u8, target.provider, filter)) continue;
+            if (!std.mem.eql(u8, raw_target.provider, filter)) continue;
         }
+        var target = raw_target;
+        if (opts.proxy_policy == .none) target.proxy_policy = .none;
         const native_entries = fetchNativeModels(allocator, io, env, target) catch |err| {
             try warnings.append(allocator, try std.fmt.allocPrint(allocator, "native /models sync failed for {s}: {s}", .{ target.provider, @errorName(err) }));
             continue;
@@ -706,7 +781,13 @@ pub fn sync(
         if (native_entries.len > 0) {
             report.native_providers += 1;
             report.native_models += native_entries.len;
-            for (native_entries) |entry| {
+            for (native_entries) |raw_entry| {
+                var entry = raw_entry;
+                if (target.preserve_builtin_api) {
+                    if (findBuiltinModel(entry.provider, entry.id)) |bm| {
+                        entry.api = bm.api;
+                    }
+                }
                 try upsertModel(allocator, &merged, entry);
             }
         }
@@ -715,7 +796,7 @@ pub fn sync(
     // 2. Optional `models.dev/api.json` enrichment (including cross-provider ID matching
     //    for custom relays) and curated built-in catalog expansion.
     if (opts.include_models_dev) {
-        const body = httpGetJson(allocator, io, env, opts.models_dev_url, &.{}) catch |err| blk: {
+        const body = httpGetJson(allocator, io, env, opts.models_dev_url, &.{}, opts.proxy_policy) catch |err| blk: {
             try warnings.append(allocator, try std.fmt.allocPrint(allocator, "models.dev fetch failed: {s}", .{@errorName(err)}));
             break :blk null;
         };
@@ -736,17 +817,15 @@ pub fn sync(
                         if (!std.mem.eql(u8, existing_entry.provider, filter)) continue;
                     }
                     const is_sub = providerIsSubscription(existing_entry.provider, opts.targets);
-                    const matched: ?ModelEntry = if (findEntryIndex(md_curated, existing_entry.provider, existing_entry.id)) |idx|
-                        md_curated[idx]
-                    else if (findEntryIndex(md_lookup, existing_entry.provider, existing_entry.id)) |idx|
-                        md_lookup[idx]
-                    else
-                        findModelMetadataById(md_lookup, existing_entry.id);
-                    if (matched) |m| {
-                        if (enrichEntry(existing_entry, m, is_sub)) {
-                            report.models_dev_enriched += 1;
-                        }
+                    var enriched_any = false;
+                    if (findEntryIndex(md_curated, existing_entry.provider, existing_entry.id)) |idx| {
+                        if (enrichEntry(existing_entry, md_curated[idx], is_sub)) enriched_any = true;
+                    } else if (findEntryIndex(md_lookup, existing_entry.provider, existing_entry.id)) |idx| {
+                        if (enrichEntry(existing_entry, md_lookup[idx], is_sub)) enriched_any = true;
+                    } else if (findModelMetadataById(md_lookup, existing_entry.id)) |m| {
+                        if (enrichEntry(existing_entry, m, is_sub)) enriched_any = true;
                     }
+                    if (enriched_any) report.models_dev_enriched += 1;
                 }
             }
 
@@ -760,18 +839,21 @@ pub fn sync(
         }
     }
 
-    // 3. Offline compiled-in fallback enrichment for anything still missing metadata.
+    // 3. Offline compiled-in fallback enrichment and post-enrichment default limits.
     for (merged.items) |*existing_entry| {
         if (canonical_filter) |filter| {
             if (!std.mem.eql(u8, existing_entry.provider, filter)) continue;
         }
         const is_sub = providerIsSubscription(existing_entry.provider, opts.targets);
-        if (findBuiltinModel(existing_entry.provider, existing_entry.id) orelse findBuiltinModelById(existing_entry.id)) |b| {
+        if (findBuiltinModel(existing_entry.provider, existing_entry.id)) |b| {
+            _ = enrichEntry(existing_entry, b, is_sub);
+        } else if (findBuiltinModelById(existing_entry.id)) |b| {
             _ = enrichEntry(existing_entry, b, is_sub);
         }
         if (is_sub and existing_entry.cost == null) {
             existing_entry.cost = .{};
         }
+        applyDefaultLimits(existing_entry);
     }
 
     report.total_cached = merged.items.len;
@@ -802,11 +884,13 @@ pub fn mergeIntoCache(
         try upsertModel(allocator, &merged, item);
     }
     for (entries) |entry| {
+        if (!isSafeModelId(entry.provider) or !isSafeModelId(entry.id)) continue;
         var next = entry;
         if (findEntryIndex(merged.items, entry.provider, entry.id)) |idx| {
             const is_sub = if (findProvider(entry.provider)) |d| d.subscription else false;
             _ = enrichEntry(&next, merged.items[idx], is_sub);
         }
+        applyDefaultLimits(&next);
         try upsertModel(allocator, &merged, next);
     }
     return try saveCache(allocator, io, env, merged.items);
@@ -873,19 +957,24 @@ pub fn probeNativeModels(
 
     for (fetched, 0..) |entry, i| {
         var enriched = entry;
+        const exact_builtin = findBuiltinModel(enriched.provider, enriched.id);
+        if (target.preserve_builtin_api) {
+            if (exact_builtin) |bm| enriched.api = bm.api;
+        }
         if (findEntryIndex(cached, enriched.provider, enriched.id)) |idx| {
             _ = enrichEntry(&enriched, cached[idx], target.subscription);
-        } else if (findModelMetadataById(cached, enriched.id)) |cm| {
-            _ = enrichEntry(&enriched, cm, target.subscription);
         }
-        if (findBuiltinModel(enriched.provider, enriched.id)) |bm| {
+        if (exact_builtin) |bm| {
             _ = enrichEntry(&enriched, bm, target.subscription);
-        } else if (findBuiltinModelById(enriched.id)) |bm| {
-            _ = enrichEntry(&enriched, bm, target.subscription);
+        } else {
+            const cross = pickMetadataCandidates(cached, enriched.id);
+            if (cross.primary) |m| _ = enrichEntry(&enriched, m, target.subscription);
+            if (cross.secondary) |m| _ = enrichEntry(&enriched, m, target.subscription);
         }
         if (target.subscription and enriched.cost == null) {
             enriched.cost = .{};
         }
+        applyDefaultLimits(&enriched);
         const dup_provider = try allocator.dupe(u8, enriched.provider);
         errdefer allocator.free(dup_provider);
         const dup_id = try allocator.dupe(u8, enriched.id);
@@ -957,7 +1046,7 @@ fn fetchNativeModelsWithAbort(
         try headers.append(allocator, h);
     }
 
-    const body = try httpGetJsonWithAbort(allocator, io, env, target.models_url, headers.items, abort_socket);
+    const body = try httpGetJsonWithAbort(allocator, io, env, target.models_url, headers.items, target.proxy_policy, abort_socket);
     return switch (target.api) {
         .gemini_generate_content => try parseGeminiModelsResponse(allocator, target.provider, body),
         .anthropic_messages => try parseOpenAiLikeModelsResponse(allocator, target.provider, .anthropic_messages, body),
@@ -981,7 +1070,7 @@ pub fn parseOpenAiLikeModelsResponse(
         if (out.items.len >= max_models_per_provider) break;
         if (item != .object) continue;
         const id = jsonString(item, "id") orelse continue;
-        if (id.len == 0 or id.len > 256) continue;
+        if (!isSafeModelId(id)) continue;
 
         var ctx_window: u32 = jsonU32(item, "context_length") orelse jsonU32(item, "context_window") orelse 0;
         var max_tokens: u32 = jsonU32(item, "max_completion_tokens") orelse jsonU32(item, "max_output_tokens") orelse 0;
@@ -1025,8 +1114,8 @@ pub fn parseOpenAiLikeModelsResponse(
             .provider = try allocator.dupe(u8, provider),
             .id = try allocator.dupe(u8, id),
             .api = default_api,
-            .context_window = if (ctx_window > 0) ctx_window else 128_000,
-            .max_tokens = if (max_tokens > 0) max_tokens else 16_384,
+            .context_window = ctx_window,
+            .max_tokens = max_tokens,
             .cost = cost,
             .source = .cache,
         });
@@ -1050,7 +1139,7 @@ pub fn parseGeminiModelsResponse(
         if (item != .object) continue;
         const raw_name = jsonString(item, "name") orelse continue;
         const id = if (std.mem.startsWith(u8, raw_name, "models/")) raw_name["models/".len..] else raw_name;
-        if (id.len == 0 or id.len > 256) continue;
+        if (!isSafeModelId(id)) continue;
 
         // Filter out embedding-only models when supportedGenerationMethods is provided.
         if (item.object.get("supportedGenerationMethods")) |methods| {
@@ -1066,8 +1155,8 @@ pub fn parseGeminiModelsResponse(
             }
         }
 
-        const ctx_win = jsonU32(item, "inputTokenLimit") orelse 1_048_576;
-        const max_tok = jsonU32(item, "outputTokenLimit") orelse 65_536;
+        const ctx_win = jsonU32(item, "inputTokenLimit") orelse 0;
+        const max_tok = jsonU32(item, "outputTokenLimit") orelse 0;
         try out.append(allocator, .{
             .provider = try allocator.dupe(u8, provider),
             .id = try allocator.dupe(u8, id),
@@ -1088,8 +1177,8 @@ fn parseModelsDevEntry(
     model_id: []const u8,
     m_val: std.json.Value,
 ) !ModelEntry {
-    var ctx_window: u32 = 128_000;
-    var max_tokens: u32 = 16_384;
+    var ctx_window: u32 = 0;
+    var max_tokens: u32 = 0;
     if (m_val.object.get("limit")) |lim| {
         if (lim == .object) {
             if (jsonU32(lim, "context")) |c| if (c > 0) {
@@ -1168,14 +1257,15 @@ pub fn parseModelsDevCatalog(
         while (it.next()) |kv| {
             if (count >= max_models_per_provider) break;
             const model_id = kv.key_ptr.*;
-            if (model_id.len == 0 or model_id.len > 256) continue;
+            if (!isSafeModelId(model_id)) continue;
             const m_val = kv.value_ptr.*;
             if (m_val != .object) continue;
 
             // For openai-codex, only pick codex models from models.dev's `openai` provider.
             if (std.mem.eql(u8, prov.id, "openai-codex") and std.ascii.findIgnoreCase(model_id, "codex") == null) continue;
 
-            try out.append(allocator, try parseModelsDevEntry(allocator, prov.id, prov.api, prov.subscription, model_id, m_val));
+            const model_api = if (findBuiltinModel(prov.id, model_id)) |bm| bm.api else prov.api;
+            try out.append(allocator, try parseModelsDevEntry(allocator, prov.id, model_api, prov.subscription, model_id, m_val));
             count += 1;
         }
     }
@@ -1213,10 +1303,11 @@ pub fn parseModelsDevLookup(
         while (it.next()) |kv| {
             if (count >= max_models_dev_lookup_per_provider or out.items.len >= max_models_dev_lookup_entries) break;
             const model_id = kv.key_ptr.*;
-            if (model_id.len == 0 or model_id.len > 256) continue;
+            if (!isSafeModelId(model_id)) continue;
             const m_val = kv.value_ptr.*;
             if (m_val != .object) continue;
-            try out.append(allocator, try parseModelsDevEntry(allocator, canonical_prov, prov.api, is_sub, model_id, m_val));
+            const model_api = if (findBuiltinModel(canonical_prov, model_id)) |bm| bm.api else prov.api;
+            try out.append(allocator, try parseModelsDevEntry(allocator, canonical_prov, model_api, is_sub, model_id, m_val));
             count += 1;
         }
     }
@@ -1239,7 +1330,7 @@ pub fn parseModelsDevLookup(
         while (it.next()) |kv| {
             if (count >= max_models_dev_lookup_per_provider or out.items.len >= max_models_dev_lookup_entries) break;
             const model_id = kv.key_ptr.*;
-            if (model_id.len == 0 or model_id.len > 256) continue;
+            if (!isSafeModelId(model_id)) continue;
             const m_val = kv.value_ptr.*;
             if (m_val != .object) continue;
             try out.append(allocator, try parseModelsDevEntry(allocator, canonical_prov, .openai_completions, is_sub, model_id, m_val));
@@ -1388,8 +1479,9 @@ fn httpGetJson(
     env: *const std.process.Environ.Map,
     url: []const u8,
     headers: []const std.http.Header,
+    proxy_policy: http_transport.ProxyPolicy,
 ) ![]u8 {
-    return httpGetJsonWithAbort(allocator, io, env, url, headers, null);
+    return httpGetJsonWithAbort(allocator, io, env, url, headers, proxy_policy, null);
 }
 
 fn httpGetJsonWithAbort(
@@ -1398,6 +1490,7 @@ fn httpGetJsonWithAbort(
     env: *const std.process.Environ.Map,
     url: []const u8,
     headers: []const std.http.Header,
+    proxy_policy: http_transport.ProxyPolicy,
     abort_socket: ?*AbortSocket,
 ) ![]u8 {
     try http_headers.validateAll(headers);
@@ -1412,7 +1505,16 @@ fn httpGetJsonWithAbort(
         defer client.deinit();
         var proxy_arena = std.heap.ArenaAllocator.init(allocator);
         defer proxy_arena.deinit();
-        client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
+        if (proxy_policy == .system) {
+            const is_https = std.ascii.eqlIgnoreCase(current_uri.scheme, "https");
+            var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+            const origin_host = std.Io.net.HostName.fromUri(current_uri, &host_buf) catch return error.InvalidEndpoint;
+            const origin_port: u16 = current_uri.port orelse if (is_https) 443 else 80;
+            const bypass_loopback_http = !is_https and http_transport.isLoopbackHost(origin_host.bytes);
+            if (!bypass_loopback_http and !http_transport.shouldBypassProxy(env, origin_host.bytes, origin_port)) {
+                client.initDefaultProxies(proxy_arena.allocator(), env) catch {};
+            }
+        }
 
         var req = try client.request(.GET, current_uri, .{
             .extra_headers = headers,
@@ -1801,17 +1903,17 @@ test "catalog blocks cross-origin redirects whenever any extra header is present
 
     var cross_err: ?anyerror = null;
     var cross_body: ?[]u8 = null;
-    if (httpGetJson(a, io, &env, cross_url, &extra_headers)) |body| {
+    if (httpGetJson(a, io, &env, cross_url, &extra_headers, .system)) |body| {
         cross_body = body;
     } else |err| {
         cross_err = err;
     }
     var same_body: ?[]u8 = null;
-    if (httpGetJson(a, io, &env, same_url, &extra_headers)) |body| {
+    if (httpGetJson(a, io, &env, same_url, &extra_headers, .system)) |body| {
         same_body = body;
     } else |_| {}
     var plain_body: ?[]u8 = null;
-    if (httpGetJson(a, io, &env, plain_url, &.{})) |body| {
+    if (httpGetJson(a, io, &env, plain_url, &.{}, .system)) |body| {
         plain_body = body;
     } else |_| {}
     redirect_thread.join();
@@ -2040,4 +2142,86 @@ test "probeNativeModels discovers models, enriches offline, and enforces timeout
         .models_url = slow_url,
         .credential = "sk-probe",
     }, 150));
+}
+
+test "probeNativeModels preserves explicit 128k/16k limits, zero pricing, built-in APIs, ID validation, and proxy bypass" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    const addr = std.Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        fn run(ctx: @This()) void {
+            var served: usize = 0;
+            while (served < 2) : (served += 1) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch return;
+                if (std.mem.eql(u8, req.head.target, "/relay/models")) {
+                    req.respond(
+                        \\{"data":[{"id":"gpt-5","context_length":128000,"max_output_tokens":16384,"pricing":{"prompt":"0","completion":"0"}},{"id":"bad\nid"},{"id":"bidi\u202emodel"}]}
+                    , .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                } else {
+                    req.respond(
+                        \\{"data":[{"id":"gpt-5"},{"id":"gpt-4o"}]}
+                    , .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch {};
+                }
+            }
+        }
+    };
+
+    var thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io }});
+    defer thread.join();
+
+    // Even with a broken HTTP_PROXY set, loopback HTTP / proxy_policy=.none bypasses it.
+    var env = std.process.Environ.Map.init(a);
+    try env.put("HTTP_PROXY", "http://127.0.0.1:1");
+    const relay_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/relay/models", .{port});
+    const openai_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/openai/models", .{port});
+
+    // 1. Custom relay advertising explicit 128k/16k and $0 pricing keeps those values and drops unsafe IDs.
+    const relay_entries = try probeNativeModels(a, io, &env, .{
+        .provider = "my-relay",
+        .api = .openai_completions,
+        .models_url = relay_url,
+        .credential = "sk-relay",
+        .proxy_policy = .none,
+    }, 3_000);
+    try std.testing.expectEqual(@as(usize, 1), relay_entries.len);
+    try std.testing.expectEqualStrings("gpt-5", relay_entries[0].id);
+    try std.testing.expectEqual(Api.openai_completions, relay_entries[0].api);
+    try std.testing.expectEqual(@as(u32, 128_000), relay_entries[0].context_window);
+    try std.testing.expectEqual(@as(u32, 16_384), relay_entries[0].max_tokens);
+    try std.testing.expect(relay_entries[0].cost != null and relay_entries[0].cost.?.isZero());
+    try std.testing.expect(relay_entries[0].reasoning);
+
+    // 2. Built-in OpenAI probe with preserve_builtin_api restores gpt-5 to openai_responses.
+    const openai_entries = try probeNativeModels(a, io, &env, .{
+        .provider = "openai",
+        .api = .openai_completions,
+        .models_url = openai_url,
+        .credential = "sk-openai",
+        .preserve_builtin_api = true,
+        .proxy_policy = .system,
+    }, 3_000);
+    try std.testing.expectEqual(@as(usize, 2), openai_entries.len);
+    try std.testing.expectEqual(Api.openai_responses, openai_entries[0].api);
+    try std.testing.expectEqual(@as(u32, 400_000), openai_entries[0].context_window);
+    try std.testing.expectEqual(Api.openai_completions, openai_entries[1].api);
 }
