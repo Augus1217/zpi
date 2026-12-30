@@ -1209,17 +1209,63 @@ def test_v034_downloads_zig_init_and_self_update(zpi_bin: Path, tmp: Path):
     print("[PASS] test_v034_downloads_zig_init_and_self_update")
 
 
+def _is_under_system_temp(path: Path) -> bool:
+    """Return True if path lives under any system temp tree allowed by default compatibility workspace-write mode."""
+    p = path.resolve()
+    raw_roots = [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+        "/run/user",
+    ]
+    tmpdir = os.environ.get("TMPDIR", "")
+    if tmpdir:
+        raw_roots.append(tmpdir)
+    for raw in raw_roots:
+        for candidate in (Path(raw), Path(raw).resolve()):
+            if p == candidate or str(p).startswith(str(candidate) + os.sep):
+                return True
+    return False
+
+
 def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
     """Verify default subagent, compatibility workspace-write + /tmp sandbox, and settings.json sandbox options."""
     agent_dir = tmp / "agent_v036"
     home_dir = tmp / "home_v036"
     ws = tmp / "ws_v036"
-    cache_tmp = ROOT / ".zig-cache" / "tmp"
-    cache_tmp.mkdir(parents=True, exist_ok=True)
-    outside_td = tempfile.TemporaryDirectory(prefix="zpi-outside-v036-", dir=str(cache_tmp))
-    outside = Path(outside_td.name)
     for d in (agent_dir, home_dir, ws):
         d.mkdir(parents=True, exist_ok=True)
+    ws_canon = ws.resolve()
+
+    # Pick an outside-workspace directory that does NOT sit under /tmp or $TMPDIR
+    # (which compatibility workspace-write mode intentionally allows), even when the
+    # repo itself is cloned under /tmp.
+    outside_td = None
+    outside_in_system_temp = False
+    cleanup_parent = None
+    for candidate, should_cleanup in (
+        (ROOT / ".zig-cache" / "tmp", False),
+        (Path.home() / ".cache" / "zpi-test-outside", True),
+    ):
+        cand_canon = candidate.resolve()
+        if _is_under_system_temp(cand_canon) or cand_canon == ws_canon or str(cand_canon).startswith(str(ws_canon) + os.sep):
+            continue
+        try:
+            cand_canon.mkdir(parents=True, exist_ok=True)
+            outside_td = tempfile.TemporaryDirectory(prefix="zpi-outside-v036-", dir=str(cand_canon))
+            cleanup_parent = cand_canon if should_cleanup else None
+            break
+        except OSError:
+            continue
+    if outside_td is None:
+        cache_tmp = ROOT / ".zig-cache" / "tmp"
+        cache_tmp.mkdir(parents=True, exist_ok=True)
+        outside_td = tempfile.TemporaryDirectory(prefix="zpi-outside-v036-", dir=str(cache_tmp))
+        outside_in_system_temp = True
+    outside = Path(outside_td.name)
     env = base_env(agent_dir, home_dir)
 
     # 1. Verify doctor reports default-on subagent (isolation: auto) and default workspace-write sandbox.
@@ -1277,7 +1323,10 @@ def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
         assert "subagent" in seen_tools, seen_tools
         assert tmp_probe.exists() and tmp_probe.read_text("utf-8") == "ok", "default compatibility sandbox should allow /tmp writes"
         if "sandbox:  unavailable" not in r_doc.stdout:
-            assert not outside_target.exists(), f"default workspace-write sandbox failed to block write to {outside_target}"
+            if outside_in_system_temp:
+                print(f"[INFO] skipping outside-write block check because no non-temp directory was writable ({outside})")
+            else:
+                assert not outside_target.exists(), f"default workspace-write sandbox failed to block write to {outside_target}"
 
         # 3. Verify settings.json sandboxExtraWritePaths allows writing to configured outside path.
         (agent_dir / "settings.json").write_text(
@@ -1317,6 +1366,11 @@ def test_v036_default_subagent_and_workspace_sandbox(zpi_bin: Path, tmp: Path):
         if tmp_probe.exists():
             tmp_probe.unlink()
         outside_td.cleanup()
+        if cleanup_parent is not None:
+            try:
+                cleanup_parent.rmdir()
+            except OSError:
+                pass
 
     print("[PASS] test_v036_default_subagent_and_workspace_sandbox")
 
