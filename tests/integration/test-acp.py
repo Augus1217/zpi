@@ -20,6 +20,9 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         tool_results = [m for m in messages if m["role"] == "tool"]
+        last_user_idx = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=-1)
+        turn_results = [m for m in messages[last_user_idx + 1:] if m["role"] == "tool"]
+        tool_names = [t["function"]["name"] for t in request.get("tools", [])]
         user_texts = [m.get("content", "") for m in messages if m["role"] == "user"]
         last_user = user_texts[-1] if user_texts else ""
         server = self.server
@@ -28,6 +31,69 @@ class Provider(BaseHTTPRequestHandler):
             chunks = [
                 {"choices": [{"index": 0, "delta": {"content": "tools checked"}, "finish_reason": "stop"}], "usage": usage},
             ]
+        elif isinstance(last_user, str) and "read-only check" in last_user:
+            for absent in ("write", "edit", "bash", "todo", "ask_user", "exit_plan", "subagent", "code_exec"):
+                assert absent not in tool_names, f"{absent} must be absent in read-only mode: {tool_names}"
+            if not turn_results:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-ro-write-1", "type": "function",
+                        "function": {"name": "write", "arguments": json.dumps({"path": "ro_out.txt", "content": "nope\n"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "read-only blocked: " + turn_results[-1]["content"]}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif isinstance(last_user, str) and "plan batch hidden write" in last_user:
+            if not turn_results:
+                assert "exit_plan" in tool_names and "write" not in tool_names, tool_names
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {
+                            "index": 0, "id": "acp-batch-plan-1", "type": "function",
+                            "function": {"name": "exit_plan", "arguments": json.dumps({"plan": "approve hidden batch"})},
+                        },
+                        {
+                            "index": 1, "id": "acp-batch-write-2", "type": "function",
+                            "function": {"name": "write", "arguments": json.dumps({"path": "hidden_batch.txt", "content": "must-not-write\n"})},
+                        },
+                    ]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            else:
+                assert len(turn_results) == 2, turn_results
+                assert "Plan approved" in turn_results[0]["content"], turn_results
+                assert "Unknown tool" in turn_results[1]["content"] or "unknown" in turn_results[1]["content"].lower(), turn_results
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "batch verified"}, "finish_reason": "stop"}], "usage": usage},
+                ]
+        elif isinstance(last_user, str) and "plan and write" in last_user:
+            if not turn_results:
+                assert "exit_plan" in tool_names and "write" not in tool_names, tool_names
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                        "index": 0, "id": "acp-plan-1", "type": "function",
+                        "function": {"name": "exit_plan", "arguments": json.dumps({"plan": "1. Write plan_out.txt"})},
+                    }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                ]
+            elif len(turn_results) == 1:
+                if "Plan approved" in turn_results[0]["content"]:
+                    assert "write" in tool_names and "exit_plan" not in tool_names, tool_names
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                            "index": 0, "id": "acp-plan-write-2", "type": "function",
+                            "function": {"name": "write", "arguments": json.dumps({"path": "plan_out.txt", "content": "approved-plan\n"})},
+                        }]}, "finish_reason": "tool_calls"}], "usage": usage},
+                    ]
+                else:
+                    assert "exit_plan" in tool_names and "write" not in tool_names, tool_names
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"content": "plan stayed rejected"}, "finish_reason": "stop"}], "usage": usage},
+                    ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "implemented plan_out.txt"}, "finish_reason": "stop"}], "usage": usage},
+                ]
         elif isinstance(last_user, str) and "run unsandboxed bash" in last_user:
             if not tool_results:
                 chunks = [
@@ -694,6 +760,157 @@ def main():
             assert bad.returncode != 0, bad
             assert "InvalidModelsEnvJson" in bad.stderr and "ZPI_MODELS_JSON" in bad.stderr, bad.stderr
             assert "marker" not in bad.stderr, bad.stderr
+
+            # --- Native read-only mode & ExitPlanMode plan approval ---
+            acp = Acp(command, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            mode_new = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+            mode_sid = mode_new["result"]["sessionId"]
+            assert [o["value"] for o in mode_new["result"]["configOptions"][2]["options"]] == ["default", "plan", "read-only"], mode_new
+
+            # Switch to read-only via session/set_config_option.
+            ro_set = acp.call("session/set_config_option", {
+                "sessionId": mode_sid, "configId": "mode", "value": "read-only",
+            })
+            assert ro_set["result"]["configOptions"][2]["currentValue"] == "read-only", ro_set
+
+            # /plan is blocked while read-only mode is active.
+            pid_plan_cmd = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_plan_cmd, "method": "session/prompt", "params": {
+                "sessionId": mode_sid, "prompt": [{"type": "text", "text": "/plan on"}],
+            }})
+            plan_cmd_texts = []
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_plan_cmd and "result" in msg:
+                    break
+                if msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        plan_cmd_texts.append(upd["content"]["text"])
+            assert "Read-only mode is active" in "".join(plan_cmd_texts), plan_cmd_texts
+
+            # Model attempts write in read-only mode -> blocked without permission prompt.
+            pid_ro = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_ro, "method": "session/prompt", "params": {
+                "sessionId": mode_sid, "prompt": [{"type": "text", "text": "read-only check"}],
+            }})
+            ro_texts, ro_perms = [], []
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_ro and "result" in msg:
+                    break
+                if msg.get("method") == "session/request_permission":
+                    ro_perms.append(msg)
+                elif msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        ro_texts.append(upd["content"]["text"])
+            assert not ro_perms, f"read-only mode must not ask for approval: {ro_perms}"
+            assert "read-only blocked:" in "".join(ro_texts), ro_texts
+            assert not (root / "ro_out.txt").exists(), "read-only mode wrote a file"
+
+            # session/new resets mode back to default instead of inheriting read-only.
+            reset_new = acp.call("session/new", {"cwd": str(root), "mcpServers": []})
+            assert reset_new["result"]["modes"]["currentModeId"] == "default", reset_new
+            plan_sid = reset_new["result"]["sessionId"]
+
+            # Enter Plan Mode and test ExitPlanMode rejection (stays in plan mode).
+            assert "result" in acp.call("session/set_mode", {"sessionId": plan_sid, "modeId": "plan"})
+            pid_rej = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_rej, "method": "session/prompt", "params": {
+                "sessionId": plan_sid, "prompt": [{"type": "text", "text": "plan and write"}],
+            }})
+            rej_texts, rej_mode_updates, rej_perm = [], [], None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_rej and "result" in msg:
+                    break
+                if msg.get("method") == "session/request_permission":
+                    rej_perm = msg
+                    tc = msg["params"]["toolCall"]
+                    assert tc["title"] == "ExitPlanMode", tc
+                    assert tc["kind"] == "switch_mode", tc
+                    assert tc["status"] == "pending", tc
+                    assert tc["rawInput"] == {"plan": "1. Write plan_out.txt"}, tc
+                    assert tc["content"][0]["content"]["text"] == "1. Write plan_out.txt", tc
+                    assert [o["optionId"] for o in msg["params"]["options"]] == ["plan_approve", "plan_reject"], msg
+                    acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                        "outcome": {"outcome": "selected", "optionId": "plan_reject"},
+                    }})
+                elif msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        rej_texts.append(upd["content"]["text"])
+                    elif upd.get("sessionUpdate") == "current_mode_update":
+                        rej_mode_updates.append(upd["currentModeId"])
+            assert rej_perm is not None, "expected ExitPlanMode permission request"
+            assert "plan stayed rejected" in "".join(rej_texts), rej_texts
+            assert "default" not in rej_mode_updates, rej_mode_updates
+            assert not (root / "plan_out.txt").exists(), "rejected plan must not write files"
+
+            # Still in Plan Mode: approve ExitPlanMode -> switches to default mid-turn and writes plan_out.txt.
+            pid_app = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_app, "method": "session/prompt", "params": {
+                "sessionId": plan_sid, "prompt": [{"type": "text", "text": "plan and write"}],
+            }})
+            app_texts, app_mode_updates, app_config_modes, app_perm = [], [], [], None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_app and "result" in msg:
+                    break
+                if msg.get("method") == "session/request_permission":
+                    app_perm = msg
+                    assert msg["params"]["toolCall"]["title"] == "ExitPlanMode", msg
+                    acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                        "outcome": {"outcome": "selected", "optionId": "plan_approve"},
+                    }})
+                elif msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        app_texts.append(upd["content"]["text"])
+                    elif upd.get("sessionUpdate") == "current_mode_update":
+                        app_mode_updates.append(upd["currentModeId"])
+                    elif upd.get("sessionUpdate") == "config_option_update":
+                        app_config_modes.append(upd["configOptions"][2]["currentValue"])
+            assert app_perm is not None, "expected ExitPlanMode permission request"
+            assert "default" in app_mode_updates, app_mode_updates
+            assert "default" in app_config_modes, app_config_modes
+            assert "implemented plan_out.txt" in "".join(app_texts), app_texts
+            assert (root / "plan_out.txt").read_text() == "approved-plan\n"
+
+            # Hidden write batched alongside exit_plan in the same assistant response
+            # must NOT execute on approval (per-batch tool snapshot isolation).
+            assert "result" in acp.call("session/set_mode", {"sessionId": plan_sid, "modeId": "plan"})
+            pid_batch = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_batch, "method": "session/prompt", "params": {
+                "sessionId": plan_sid, "prompt": [{"type": "text", "text": "plan batch hidden write"}],
+            }})
+            batch_texts = []
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_batch and "result" in msg:
+                    break
+                if msg.get("method") == "session/request_permission":
+                    assert msg["params"]["toolCall"]["title"] == "ExitPlanMode", msg
+                    acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                        "outcome": {"outcome": "selected", "optionId": "plan_approve"},
+                    }})
+                elif msg.get("method") == "session/update":
+                    upd = msg["params"]["update"]
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        batch_texts.append(upd["content"]["text"])
+            assert "batch verified" in "".join(batch_texts), batch_texts
+            assert not (root / "hidden_batch.txt").exists(), "hidden write in exit_plan batch must not execute"
+
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
         finally:
             if "acp" in locals() and acp.process.poll() is None:
                 acp.process.kill()

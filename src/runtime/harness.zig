@@ -521,7 +521,9 @@ pub const Harness = struct {
     tool_selection: tool_selection.Selection = .{},
     all_enabled_tools: []agent.Tool = &.{},
     plan_tools_slice: []agent.Tool = &.{},
+    plan_tools_no_exit_slice: []agent.Tool = &.{},
     base_plan_tools_slice: []agent.Tool = &.{},
+    base_plan_tools_no_exit_slice: []agent.Tool = &.{},
     read_only_tools_slice: []agent.Tool = &.{},
     base_read_only_tools_slice: []agent.Tool = &.{},
     session_mode: SessionMode = .default,
@@ -530,6 +532,7 @@ pub const Harness = struct {
     todo_store: plan_tools.TodoStore = .{},
     todo_ctx: plan_tools.TodoToolContext = undefined,
     ask_ctx: plan_tools.AskToolContext = .{},
+    exit_plan_ctx: plan_tools.ExitPlanContext = .{},
     context_store: zpi.context_store.ContextStore = undefined,
     code_bridge: zpi.code_mode.Bridge = undefined,
     /// Set when the subagent definition was registered; it can match `--tools`.
@@ -854,6 +857,7 @@ pub const Harness = struct {
         };
         self.todo_ctx = .{ .gpa = gpa, .store = &self.todo_store };
         self.ask_ctx = .{};
+        self.exit_plan_ctx = .{};
         self.context_store = zpi.context_store.ContextStore.init(gpa, io, self.settings.context_mode);
         errdefer self.context_store.deinit();
         self.code_bridge = .{
@@ -863,7 +867,7 @@ pub const Harness = struct {
             .call_tool = codeModeCallToolErased,
             .temp_dir = self.tool_set.temp_dir,
         };
-        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 6);
+        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 7);
         @memcpy(builtins[0..self.tool_set.tools.len], self.tool_set.tools);
         builtins[self.tool_set.tools.len] = try plan_tools.makeTodoTool(a, &self.todo_ctx);
         builtins[self.tool_set.tools.len + 1] = try plan_tools.makeAskUserTool(a, &self.ask_ctx);
@@ -871,6 +875,7 @@ pub const Harness = struct {
         builtins[self.tool_set.tools.len + 3] = try zpi.context_store.makeSearchTool(a, &self.context_store);
         builtins[self.tool_set.tools.len + 4] = try zpi.context_store.makeReadTool(a, &self.context_store);
         builtins[self.tool_set.tools.len + 5] = try zpi.code_mode.makeCodeExecTool(a, &self.code_bridge);
+        builtins[self.tool_set.tools.len + 6] = try plan_tools.makeExitPlanTool(a, &self.exit_plan_ctx);
         self.subagent_tool = builtins[self.tool_set.tools.len + 2];
         var registered_tools: []const agent.Tool = builtins;
         self.native_modules = try a.alloc(zpi.native_runtime.Module, options.native_plugins.len);
@@ -948,22 +953,33 @@ pub const Harness = struct {
         };
         self.tool_selection = saved_selection;
         const selected = try tool_selection.select(a, candidates, saved_selection);
-        self.enabled_tools = try a.alloc(agent.Tool, selected.len);
-        for (selected, self.enabled_tools) |index, *tool| tool.* = registered_tools[index];
-        self.base_enabled_tools = self.enabled_tools;
-        self.all_enabled_tools = self.enabled_tools;
+        // exit_plan is only advertised in Plan Mode while a plan approval callback is
+        // registered; keep it out of the default tool list.
+        var default_list: std.ArrayList(agent.Tool) = .empty;
         var plan_list: std.ArrayList(agent.Tool) = .empty;
+        var plan_no_exit_list: std.ArrayList(agent.Tool) = .empty;
         var read_only_list: std.ArrayList(agent.Tool) = .empty;
-        for (self.enabled_tools) |t| {
+        for (selected) |index| {
+            const t = registered_tools[index];
             // Restricted modes bypass extension gate/result hooks entirely: the
             // extension host runs as a child with its own privileges and must not
             // observe or rewrite plan/read-only tool calls.
             const native = zpi.extension_tools.unwrapBuiltin(t);
-            if (isPlanModeSafeTool(native)) try plan_list.append(a, native);
+            const is_exit_plan = native.builtin and std.mem.eql(u8, native.definition.name, "exit_plan");
+            if (!is_exit_plan) try default_list.append(a, t);
+            if (isPlanModeSafeTool(native)) {
+                try plan_list.append(a, native);
+                if (!is_exit_plan) try plan_no_exit_list.append(a, native);
+            }
             if (isReadOnlyModeSafeTool(native)) try read_only_list.append(a, native);
         }
+        self.enabled_tools = try default_list.toOwnedSlice(a);
+        self.base_enabled_tools = self.enabled_tools;
+        self.all_enabled_tools = self.enabled_tools;
         self.plan_tools_slice = try plan_list.toOwnedSlice(a);
         self.base_plan_tools_slice = self.plan_tools_slice;
+        self.plan_tools_no_exit_slice = try plan_no_exit_list.toOwnedSlice(a);
+        self.base_plan_tools_no_exit_slice = self.plan_tools_no_exit_slice;
         self.read_only_tools_slice = try read_only_list.toOwnedSlice(a);
         self.base_read_only_tools_slice = self.read_only_tools_slice;
 
@@ -1936,6 +1952,7 @@ pub const Harness = struct {
         for (self.tool_set.tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
         try candidates.append(allocator, .{ .name = "todo", .builtin = true });
         try candidates.append(allocator, .{ .name = "ask_user", .builtin = true });
+        try candidates.append(allocator, .{ .name = "exit_plan", .builtin = true });
         if (self.subagent_tool) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
         for (self.plugin_tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = false });
         for (self.native_modules[0..self.native_loaded]) |*module| {
@@ -3642,6 +3659,12 @@ pub const Harness = struct {
         self.ask_ctx.ask_fn = cb;
     }
 
+    pub fn setPlanApprovalCallback(self: *Harness, context: ?*anyopaque, cb: ?plan_tools.PlanApprovalFn) void {
+        self.exit_plan_ctx.approve_context = context;
+        self.exit_plan_ctx.approve_fn = cb;
+        if (self.session_mode == .plan) self.activateToolsForMode();
+    }
+
     pub fn setPathAccessCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.PathAccessCallback) void {
         self.tool_set.setPathAccessCallback(ctx, cb);
     }
@@ -3895,7 +3918,7 @@ pub const Harness = struct {
         if (!tool.builtin or zpi.extension_tools.isWrapped(tool)) return false;
         if (tool.read_only_concurrent) return true;
         const name = tool.definition.name;
-        return std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user");
+        return std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user") or std.mem.eql(u8, name, "exit_plan");
     }
 
     /// Read-only session mode: inspection and web lookup tools only. todo,
@@ -3916,7 +3939,7 @@ pub const Harness = struct {
     fn toolsForMode(self: *const Harness, mode: SessionMode) []agent.Tool {
         return switch (mode) {
             .default => self.all_enabled_tools,
-            .plan => self.plan_tools_slice,
+            .plan => if (self.exit_plan_ctx.approve_fn != null) self.plan_tools_slice else self.plan_tools_no_exit_slice,
             .read_only => self.read_only_tools_slice,
         };
     }
@@ -3999,6 +4022,7 @@ pub const Harness = struct {
         }
         self.all_enabled_tools = self.base_enabled_tools;
         self.plan_tools_slice = self.base_plan_tools_slice;
+        self.plan_tools_no_exit_slice = self.base_plan_tools_no_exit_slice;
         self.read_only_tools_slice = self.base_read_only_tools_slice;
         self.discovered_mcp_prompts = self.base_discovered_mcp_prompts;
         self.activateToolsForMode();
@@ -4171,13 +4195,23 @@ pub const Harness = struct {
         for (selected_new, 0..) |idx, i| all_tools_mut[base_len + i] = new_mcp_tools[idx];
 
         var plan_list: std.ArrayList(agent.Tool) = .empty;
+        var plan_no_exit_list: std.ArrayList(agent.Tool) = .empty;
         var read_only_list: std.ArrayList(agent.Tool) = .empty;
         for (all_tools_mut) |t| {
             const native = zpi.extension_tools.unwrapBuiltin(t);
-            if (isPlanModeSafeTool(native)) try plan_list.append(a, native);
+            const is_exit_plan = native.builtin and std.mem.eql(u8, native.definition.name, "exit_plan");
+            if (isPlanModeSafeTool(native)) {
+                try plan_list.append(a, native);
+                if (!is_exit_plan) try plan_no_exit_list.append(a, native);
+            }
             if (isReadOnlyModeSafeTool(native)) try read_only_list.append(a, native);
         }
+        // all_tools_mut starts from base_enabled_tools, which omits exit_plan.
+        for (self.base_plan_tools_slice) |t| {
+            if (t.builtin and std.mem.eql(u8, t.definition.name, "exit_plan")) try plan_list.append(a, t);
+        }
         const plan_tools_mut = try plan_list.toOwnedSlice(a);
+        const plan_tools_no_exit_mut = try plan_no_exit_list.toOwnedSlice(a);
         const read_only_tools_mut = try read_only_list.toOwnedSlice(a);
 
         self.session_mcp_arena = arena;
@@ -4185,6 +4219,7 @@ pub const Harness = struct {
         self.session_mcp_started = started;
         self.all_enabled_tools = all_tools_mut;
         self.plan_tools_slice = plan_tools_mut;
+        self.plan_tools_no_exit_slice = plan_tools_no_exit_mut;
         self.read_only_tools_slice = read_only_tools_mut;
         self.discovered_mcp_prompts = try prompts_list.toOwnedSlice(a);
         self.activateToolsForMode();

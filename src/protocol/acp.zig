@@ -41,6 +41,7 @@ const PermissionToolCall = struct {
     status: []const u8 = "in_progress",
     raw_input_command: ?[]const u8 = null,
     raw_input_truncated: bool = false,
+    plan_text: ?[]const u8 = null,
 };
 
 const capability_options = [_]permissions.Option{
@@ -49,6 +50,10 @@ const capability_options = [_]permissions.Option{
     .{ .optionId = "reject_once", .name = "Reject", .kind = .reject_once },
 };
 const once_options = [_]permissions.Option{ capability_options[0], capability_options[2] };
+const plan_options = [_]permissions.Option{
+    .{ .optionId = "plan_approve", .name = "Approve plan", .kind = .allow_once },
+    .{ .optionId = "plan_reject", .name = "Reject plan", .kind = .reject_once },
+};
 
 const JobId = union(enum) { text: []u8, number: []u8, null };
 
@@ -141,7 +146,7 @@ const Server = struct {
 
     const available_modes = [_]SessionMode{
         .{ .id = "default", .name = "Default", .description = "Full workspace tool set (subject to active security policy)" },
-        .{ .id = "plan", .name = "Plan", .description = "Read-only planning mode (file inspection, search, todo, and questions only)" },
+        .{ .id = "plan", .name = "Plan", .description = "Read-only planning mode (file inspection, search, todo, questions, and exit_plan approval)" },
         .{ .id = "read-only", .name = "Read-only", .description = "Read-only workspace mode for answering and inspection (no file writes, shell, todo, questions, or plan approval)" },
     };
 
@@ -993,12 +998,16 @@ const Server = struct {
         self.mutex.unlock(self.h.io);
         self.h.approval = approveErased;
         self.h.approval_context = self;
+        if (self.options.permissions != .deny and self.options.permission_timeout_ms > 0 and !self.h.unattended) {
+            self.h.setPlanApprovalCallback(self, planApprovalErased);
+        }
         if (self.h.canEscalateUnsandboxedBash()) {
             self.h.setUnsandboxedBashCallback(self, requestUnsandboxedBashErased);
         }
         defer {
             self.h.approval = null;
             self.h.approval_context = null;
+            self.h.setPlanApprovalCallback(null, null);
             self.h.setUnsandboxedBashCallback(null, null);
         }
         // Secure mode: attach client mcpServers once approval is active. For
@@ -1154,22 +1163,37 @@ const Server = struct {
             self.mutex.unlock(self.h.io);
         }
 
-        self.conn.request(request_id, "session/request_permission", .{
-            .sessionId = self.session_id orelse "",
-            .toolCall = .{
-                .toolCallId = request_id,
-                .title = tool_call.title,
-                .kind = tool_call.kind,
-                .status = tool_call.status,
-                .rawInput = if (tool_call.raw_input_command) |cmd| .{
-                    .command = cmd,
-                    .truncated = tool_call.raw_input_truncated,
-                    .unsandboxed = true,
-                    .scope = "one_shot",
-                } else null,
-            },
-            .options = options,
-        }) catch return .reject_once;
+        const send_res = if (tool_call.plan_text) |plan_text|
+            self.conn.request(request_id, "session/request_permission", .{
+                .sessionId = self.session_id orelse "",
+                .toolCall = .{
+                    .toolCallId = request_id,
+                    .title = tool_call.title,
+                    .kind = tool_call.kind,
+                    .status = tool_call.status,
+                    .content = &[_]schema.ToolUpdate.Content{.{ .content = .{ .text = plan_text } }},
+                    .rawInput = .{ .plan = plan_text },
+                },
+                .options = options,
+            })
+        else
+            self.conn.request(request_id, "session/request_permission", .{
+                .sessionId = self.session_id orelse "",
+                .toolCall = .{
+                    .toolCallId = request_id,
+                    .title = tool_call.title,
+                    .kind = tool_call.kind,
+                    .status = tool_call.status,
+                    .rawInput = if (tool_call.raw_input_command) |cmd| .{
+                        .command = cmd,
+                        .truncated = tool_call.raw_input_truncated,
+                        .unsandboxed = true,
+                        .scope = "one_shot",
+                    } else null,
+                },
+                .options = options,
+            });
+        send_res catch return .reject_once;
 
         const started_ms = std.Io.Timestamp.now(self.h.io, .awake).toMilliseconds();
         while (pending.decision == null and !self.eof and !self.interrupt.isCanceled() and self.session_seq == pending.session_seq) {
@@ -1199,6 +1223,33 @@ const Server = struct {
                 break :blk .approved;
             },
             else => .denied,
+        };
+    }
+
+    fn planApprovalErased(context: ?*anyopaque, plan: []const u8, a: std.mem.Allocator, cancel_token: ?zpi.model.Cancel) anyerror!harness.plan_tools.PlanApprovalOutcome {
+        _ = a;
+        const self: *Server = @ptrCast(@alignCast(context.?));
+        return self.requestPlanApproval(plan, cancel_token);
+    }
+
+    fn requestPlanApproval(self: *Server, plan: []const u8, cancel_token: ?zpi.model.Cancel) !harness.plan_tools.PlanApprovalOutcome {
+        if (self.h.unattended or self.options.permissions == .deny or self.options.permission_timeout_ms == 0) return .unavailable;
+        const outcome = self.waitPermission(
+            cancel_token,
+            .{ .title = "ExitPlanMode", .kind = "switch_mode", .status = "pending", .plan_text = plan },
+            &plan_options,
+        );
+        return switch (outcome) {
+            .allow_once => blk: {
+                self.h.setSessionMode(.default) catch |err| return err;
+                self.publishMode() catch {};
+                var arena = std.heap.ArenaAllocator.init(self.h.gpa);
+                defer arena.deinit();
+                self.publishConfig(arena.allocator()) catch {};
+                break :blk .approved;
+            },
+            .cancelled => .cancelled,
+            else => .rejected,
         };
     }
 
@@ -1467,6 +1518,50 @@ test "embedded ACP identity and permission limits" {
     try std.testing.expectEqual(2, options.capabilityOptions().len);
     for (options.capabilityOptions()) |option| try std.testing.expect(option.kind == .allow_once or option.kind == .reject_once);
     try std.testing.expectEqual(0, (Options{ .permissions = .deny }).capabilityOptions().len);
+}
+
+test "ACP plan approval options resolve strictly by optionId and fail closed on capability IDs" {
+    var reg: permissions.Registry = .{};
+    var entry_cap_id: permissions.Pending = .{
+        .expected_id = "perm-plan-cap",
+        .session_seq = 1,
+        .options = &plan_options,
+    };
+    try reg.registerLocked(&entry_cap_id);
+    defer reg.unregisterLocked(&entry_cap_id);
+    // Capability option IDs are not offered on plan approval and must fail closed.
+    try std.testing.expect(reg.resolveLocked("perm-plan-cap", "allow_once"));
+    try std.testing.expectEqual(permissions.Decision.reject_once, entry_cap_id.decision.?);
+
+    var entry_always_id: permissions.Pending = .{
+        .expected_id = "perm-plan-always",
+        .session_seq = 1,
+        .options = &plan_options,
+    };
+    try reg.registerLocked(&entry_always_id);
+    defer reg.unregisterLocked(&entry_always_id);
+    try std.testing.expect(reg.resolveLocked("perm-plan-always", "allow_always"));
+    try std.testing.expectEqual(permissions.Decision.reject_once, entry_always_id.decision.?);
+
+    var entry_approve: permissions.Pending = .{
+        .expected_id = "perm-plan-ok",
+        .session_seq = 1,
+        .options = &plan_options,
+    };
+    try reg.registerLocked(&entry_approve);
+    defer reg.unregisterLocked(&entry_approve);
+    try std.testing.expect(reg.resolveLocked("perm-plan-ok", "plan_approve"));
+    try std.testing.expectEqual(permissions.Decision.allow_once, entry_approve.decision.?);
+
+    var entry_reject: permissions.Pending = .{
+        .expected_id = "perm-plan-no",
+        .session_seq = 1,
+        .options = &plan_options,
+    };
+    try reg.registerLocked(&entry_reject);
+    defer reg.unregisterLocked(&entry_reject);
+    try std.testing.expect(reg.resolveLocked("perm-plan-no", "plan_reject"));
+    try std.testing.expectEqual(permissions.Decision.reject_once, entry_reject.decision.?);
 }
 
 test "embedded ACP server reserves plugin commands without a worker" {

@@ -1304,3 +1304,65 @@ test "rewind requires filesystem.write authorization per target path in secure m
     defer a.free(restored);
     try std.testing.expectEqualStrings("before\n", restored);
 }
+
+test "exit_plan is only advertised in plan mode when a plan approval callback is installed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = ".",
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "http://127.0.0.1:1/v1",
+        .api_key = "test-key",
+        .no_proxy = true,
+        .no_session = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    const has = struct {
+        fn tool(tools: []const agent.Tool, name: []const u8) bool {
+            for (tools) |t| if (std.mem.eql(u8, t.definition.name, name)) return true;
+            return false;
+        }
+    }.tool;
+
+    // Default mode never exposes exit_plan.
+    try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
+
+    // Plan mode without a callback omits exit_plan.
+    try h.setSessionMode(.plan);
+    try std.testing.expect(has(h.runtime.tools, "todo"));
+    try std.testing.expect(has(h.runtime.tools, "ask_user"));
+    try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
+    try std.testing.expect(!has(h.runtime.tools, "write"));
+
+    // Installing a callback activates exit_plan in plan mode; clearing hides it.
+    const Stub = struct {
+        fn approve(_: ?*anyopaque, _: []const u8, _: std.mem.Allocator, _: ?zpi.model.Cancel) anyerror!plan_tools.PlanApprovalOutcome {
+            return .rejected;
+        }
+    };
+    h.setPlanApprovalCallback(null, Stub.approve);
+    try std.testing.expect(has(h.runtime.tools, "exit_plan"));
+    try std.testing.expect(!has(h.runtime.tools, "write"));
+
+    // Read-only mode never exposes exit_plan even while a callback is installed.
+    try h.setSessionMode(.read_only);
+    try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
+    try std.testing.expect(!has(h.runtime.tools, "todo"));
+
+    // Default mode also keeps exit_plan hidden even with callback set.
+    try h.setSessionMode(.default);
+    try std.testing.expect(!has(h.runtime.tools, "exit_plan"));
+    try std.testing.expect(has(h.runtime.tools, "write"));
+
+    h.setPlanApprovalCallback(null, null);
+    var unmatched_arena = std.heap.ArenaAllocator.init(a);
+    defer unmatched_arena.deinit();
+    const unmatched = try h.unmatchedToolPatterns(unmatched_arena.allocator(), "exit_plan");
+    try std.testing.expectEqual(@as(usize, 0), unmatched.len);
+}
