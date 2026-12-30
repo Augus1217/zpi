@@ -450,6 +450,8 @@ pub const ReloadCommand = enum {
     }
 };
 
+pub const SessionMode = enum { default, plan, read_only };
+
 pub const Harness = struct {
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -520,7 +522,11 @@ pub const Harness = struct {
     all_enabled_tools: []agent.Tool = &.{},
     plan_tools_slice: []agent.Tool = &.{},
     base_plan_tools_slice: []agent.Tool = &.{},
-    plan_mode: bool = false,
+    read_only_tools_slice: []agent.Tool = &.{},
+    base_read_only_tools_slice: []agent.Tool = &.{},
+    session_mode: SessionMode = .default,
+    saved_sandbox_mode: ?zpi.sandbox.Mode = null,
+    saved_full_access: bool = false,
     todo_store: plan_tools.TodoStore = .{},
     todo_ctx: plan_tools.TodoToolContext = undefined,
     ask_ctx: plan_tools.AskToolContext = .{},
@@ -947,11 +953,19 @@ pub const Harness = struct {
         self.base_enabled_tools = self.enabled_tools;
         self.all_enabled_tools = self.enabled_tools;
         var plan_list: std.ArrayList(agent.Tool) = .empty;
+        var read_only_list: std.ArrayList(agent.Tool) = .empty;
         for (self.enabled_tools) |t| {
-            if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
+            // Restricted modes bypass extension gate/result hooks entirely: the
+            // extension host runs as a child with its own privileges and must not
+            // observe or rewrite plan/read-only tool calls.
+            const native = zpi.extension_tools.unwrapBuiltin(t);
+            if (isPlanModeSafeTool(native)) try plan_list.append(a, native);
+            if (isReadOnlyModeSafeTool(native)) try read_only_list.append(a, native);
         }
         self.plan_tools_slice = try plan_list.toOwnedSlice(a);
         self.base_plan_tools_slice = self.plan_tools_slice;
+        self.read_only_tools_slice = try read_only_list.toOwnedSlice(a);
+        self.base_read_only_tools_slice = self.read_only_tools_slice;
 
         self.runtime = agent.Agent.init(gpa, io, self.provider, self.enabled_tools, cwd);
         self.configureSecurity(&self.runtime);
@@ -1771,7 +1785,7 @@ pub const Harness = struct {
     };
 
     pub fn pluginCommands(self: *const Harness) PluginCommandIterator {
-        const enabled = self.plugin_scope.id.len != 0 and !(self.plan_mode and self.plugin_acp_context != null);
+        const enabled = self.plugin_scope.id.len != 0 and !(self.session_mode != .default and self.plugin_acp_context != null);
         return .{ .remaining = if (enabled) self.plugin_commands.items else &.{} };
     }
 
@@ -1789,7 +1803,7 @@ pub const Harness = struct {
         for (self.plugin_commands.items) |command| {
             if (!std.mem.eql(u8, command.name, name)) continue;
             if (self.plugin_scope.id.len == 0 or command.worker.faulted) return error.PluginUnavailable;
-            if (self.plugin_acp_context != null and self.plan_mode) return error.CapabilityDenied;
+            if (self.plugin_acp_context != null and self.session_mode != .default) return error.CapabilityDenied;
             const auth = try self.authorizeWithoutPrompt(.{ .capability = .extension_load, .source = .typescript, .target = .{ .kind = .plugin, .value = command.worker.id } }, null);
             if (!auth.result.allowed()) return error.CapabilityDenied;
             const result = command.run(a, self.plugin_scope, args, self.plugin_acp_context, cancel, progress) catch |err| {
@@ -2339,7 +2353,7 @@ pub const Harness = struct {
         }
 
         var phase_started = perf_trace.now(self.io);
-        var next_store = try zpi.session.Store.openForWorkspace(self.gpa, self.io, resolved, cwd);
+        var next_store = try zpi.session.Store.openForWorkspaceStaged(self.gpa, self.io, resolved, cwd);
         perf_trace.report(self.io, self.trace_perf, "resume.session_open_parse", phase_started);
         phase_started = perf_trace.now(self.io);
         var installed = false;
@@ -2396,6 +2410,7 @@ pub const Harness = struct {
         self.runtime.deinit();
         self.store.deinit();
         self.store = next_store;
+        self.store.flushTail() catch {};
         self.runtime = staged;
         if (saved) |value| {
             self.model_mutex.lockUncancelable(self.io);
@@ -2836,6 +2851,7 @@ pub const Harness = struct {
 
     pub fn executeUserShell(self: *Harness, allocator: std.mem.Allocator, command: []const u8, cancel: ?zpi.model.Cancel) !agent.ToolResult {
         if (command.len == 0 or command.len > 16 * 1024) return error.InvalidCommand;
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
         const authorization = try self.authorizeTarget(.process_exec, .system, .command, command, null);
         if (!authorization.result.allowed()) return error.CapabilityDenied;
         const tool = for (self.tool_set.tools) |candidate| {
@@ -2906,6 +2922,7 @@ pub const Harness = struct {
 
     pub fn runGoal(self: *Harness, spec: goal.Spec, images: []const zpi.model.Image) !SubmitResult {
         if (self.runtime.running) return error.AgentBusy;
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
         const started_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
 
         self.goal_mutex.lockUncancelable(self.io);
@@ -3186,12 +3203,18 @@ pub const Harness = struct {
 
     fn beforeToolGateErased(context: ?*anyopaque, tool: agent.Tool, tool_ctx: agent.ToolContext, arguments: std.json.Value) anyerror!?agent.ToolResult {
         const self: *Harness = @ptrCast(@alignCast(context.?));
-        if (self.plan_mode and !isPlanModeSafeTool(tool)) {
-            return .{
+        switch (self.session_mode) {
+            .plan => if (!isPlanModeSafeTool(tool)) return .{
                 .text = "Blocked: Plan Mode is active (read-only). Present your plan and ask the user to disable Plan Mode (`/plan off`) before editing files or running shell commands.",
                 .is_error = true,
-            };
+            },
+            .read_only => if (!isReadOnlyModeSafeTool(tool)) return .{
+                .text = "Blocked: Read-only mode is active. Workspace inspection and web lookups are available, but file writes and shell commands are disabled. Answer with what you can read.",
+                .is_error = true,
+            },
+            .default => {},
         }
+        if (self.session_mode != .default) return null;
         const rules = self.settings.hooks.pre_tool_use;
         if (rules.len == 0) return null;
         for (rules) |rule| {
@@ -3869,15 +3892,79 @@ pub const Harness = struct {
     }
 
     pub fn isPlanModeSafeTool(tool: agent.Tool) bool {
+        if (!tool.builtin or zpi.extension_tools.isWrapped(tool)) return false;
         if (tool.read_only_concurrent) return true;
         const name = tool.definition.name;
         return std.mem.eql(u8, name, "web_fetch") or std.mem.eql(u8, name, "todo") or std.mem.eql(u8, name, "ask_user");
     }
 
-    pub fn setPlanMode(self: *Harness, enabled: bool) void {
-        self.plan_mode = enabled;
-        self.enabled_tools = if (enabled) self.plan_tools_slice else self.all_enabled_tools;
+    /// Read-only session mode: inspection and web lookup tools only. todo,
+    /// ask_user, exit_plan, subagent, code_exec, MCP and skill tools are excluded.
+    pub fn isReadOnlyModeSafeTool(tool: agent.Tool) bool {
+        if (!tool.builtin or zpi.extension_tools.isWrapped(tool)) return false;
+        return tool.read_only_concurrent or std.mem.eql(u8, tool.definition.name, "web_fetch");
+    }
+
+    pub fn isPlanMode(self: *const Harness) bool {
+        return self.session_mode == .plan;
+    }
+
+    pub fn isReadOnlyMode(self: *const Harness) bool {
+        return self.session_mode == .read_only;
+    }
+
+    fn toolsForMode(self: *const Harness, mode: SessionMode) []agent.Tool {
+        return switch (mode) {
+            .default => self.all_enabled_tools,
+            .plan => self.plan_tools_slice,
+            .read_only => self.read_only_tools_slice,
+        };
+    }
+
+    fn activateToolsForMode(self: *Harness) void {
+        self.enabled_tools = self.toolsForMode(self.session_mode);
         self.runtime.tools = self.enabled_tools;
+    }
+
+    /// Switch the session mode (default, plan, read-only). Entering read-only
+    /// narrows the OS sandbox to read-only when a backend is available, and
+    /// leaving restores the previous sandbox mode.
+    pub fn setSessionMode(self: *Harness, mode: SessionMode) error{BackgroundTasksActive}!void {
+        // Background shell tasks and async subagents keep the sandbox/toolset
+        // they were started with; refuse narrowing the mode until they finish.
+        if (mode != .default and self.session_mode != mode and self.bgRunningCount() > 0)
+            return error.BackgroundTasksActive;
+        if (mode == .read_only and self.session_mode != .read_only) {
+            const previous_mode = self.sandbox.mode;
+            const previous_full_access = self.full_access;
+            if (self.setSandboxMode(.read_only)) |_| {
+                self.saved_sandbox_mode = previous_mode;
+                self.saved_full_access = previous_full_access;
+            } else |_| {}
+        } else if (mode != .read_only and self.session_mode == .read_only) {
+            if (self.saved_sandbox_mode) |previous| {
+                if (self.saved_full_access and previous == .off) {
+                    self.sandbox_mutex.lockUncancelable(self.io);
+                    self.sandbox.mode = .off;
+                    self.sandbox_degraded = false;
+                    self.sandbox_summary = "off (full access)";
+                    self.tool_set.updateSandbox(self.sandbox);
+                    self.sandbox_mutex.unlock(self.io);
+                    self.full_access = true;
+                } else {
+                    self.setSandboxMode(previous) catch {};
+                    self.full_access = self.saved_full_access;
+                }
+                self.saved_sandbox_mode = null;
+                self.saved_full_access = false;
+            }
+        }
+        self.session_mode = mode;
+        self.activateToolsForMode();
+    }
+
+    pub fn setPlanMode(self: *Harness, enabled: bool) error{BackgroundTasksActive}!void {
+        return self.setSessionMode(if (enabled) .plan else .default);
     }
 
     pub const SessionMcpSpec = struct {
@@ -3912,9 +3999,9 @@ pub const Harness = struct {
         }
         self.all_enabled_tools = self.base_enabled_tools;
         self.plan_tools_slice = self.base_plan_tools_slice;
+        self.read_only_tools_slice = self.base_read_only_tools_slice;
         self.discovered_mcp_prompts = self.base_discovered_mcp_prompts;
-        self.enabled_tools = if (self.plan_mode) self.plan_tools_slice else self.all_enabled_tools;
-        self.runtime.tools = self.enabled_tools;
+        self.activateToolsForMode();
     }
 
     /// Best-effort attach session-scoped MCP servers (e.g., from ACP `session/new`
@@ -4084,18 +4171,23 @@ pub const Harness = struct {
         for (selected_new, 0..) |idx, i| all_tools_mut[base_len + i] = new_mcp_tools[idx];
 
         var plan_list: std.ArrayList(agent.Tool) = .empty;
+        var read_only_list: std.ArrayList(agent.Tool) = .empty;
         for (all_tools_mut) |t| {
-            if (isPlanModeSafeTool(t)) try plan_list.append(a, t);
+            const native = zpi.extension_tools.unwrapBuiltin(t);
+            if (isPlanModeSafeTool(native)) try plan_list.append(a, native);
+            if (isReadOnlyModeSafeTool(native)) try read_only_list.append(a, native);
         }
         const plan_tools_mut = try plan_list.toOwnedSlice(a);
+        const read_only_tools_mut = try read_only_list.toOwnedSlice(a);
 
         self.session_mcp_arena = arena;
         self.session_mcp_clients = clients;
         self.session_mcp_started = started;
         self.all_enabled_tools = all_tools_mut;
         self.plan_tools_slice = plan_tools_mut;
+        self.read_only_tools_slice = read_only_tools_mut;
         self.discovered_mcp_prompts = try prompts_list.toOwnedSlice(a);
-        self.setPlanMode(self.plan_mode);
+        self.activateToolsForMode();
     }
 
     pub fn formatTodoList(self: *Harness, allocator: std.mem.Allocator) ![]u8 {
@@ -4128,6 +4220,7 @@ pub const Harness = struct {
 
     /// Export the complete active branch (including messages before compaction) to Markdown.
     pub fn exportMarkdown(self: *Harness, allocator: std.mem.Allocator, raw_path: []const u8) ![]u8 {
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
         const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
         const rel_or_abs = if (trimmed.len > 0) trimmed else "zpi-session-export.md";
         if (std.mem.indexOfScalar(u8, rel_or_abs, 0) != null or !std.unicode.utf8ValidateSlice(rel_or_abs)) return error.InvalidPath;
@@ -4158,6 +4251,7 @@ pub const Harness = struct {
 
     /// Run `git diff` (optionally `--staged` or `--stat`) in the workspace.
     pub fn gitDiff(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
         const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
         const staged = std.mem.eql(u8, trimmed, "--staged") or std.mem.eql(u8, trimmed, "--cached");
         const stat_only = std.mem.eql(u8, trimmed, "--stat");
@@ -4222,6 +4316,15 @@ pub const Harness = struct {
         };
     }
 
+    const RewindWriteAuth = struct {
+        h: *Harness,
+        fn authorize(context: *anyopaque, path: []const u8) anyerror!void {
+            const self: *RewindWriteAuth = @ptrCast(@alignCast(context));
+            const auth = try self.h.authorizeTarget(.filesystem_write, .system, .path, path, null);
+            if (!auth.result.allowed()) return error.CapabilityDenied;
+        }
+    };
+
     pub fn rewind(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8) ![]u8 {
         if (self.runtime.running) return error.AgentBusy;
         const trimmed = std.mem.trim(u8, raw_arg, " \t\r\n");
@@ -4259,6 +4362,17 @@ pub const Harness = struct {
             defer self.checkpoint_mutex.unlock(self.io);
             return self.checkpoints.diffAlloc(allocator, self.io, self.cwd, target_id);
         }
+
+        // Restoring or deleting workspace files is a host-side write: block in
+        // read-only/plan modes and require filesystem.write for every canonical
+        // target path in secure mode (checked before any mutation).
+        if (self.session_mode != .default) return error.HostCommandBlockedByMode;
+        if (self.sandbox.mode == .read_only) return error.SandboxWriteDenied;
+        var write_auth = RewindWriteAuth{ .h = self };
+        const authorize_write: ?checkpoint.RewindPathAuthorization = if (self.security_policy.mode == .secure)
+            .{ .context = &write_auth, .authorize = RewindWriteAuth.authorize }
+        else
+            null;
 
         // Prepare and validate branch navigation (and optional summary) BEFORE
         // mutating any workspace files so branch/summary errors never leave
@@ -4298,6 +4412,7 @@ pub const Harness = struct {
             .safety_leaf = self.store.active_leaf,
             .created_at_ms = now_ms,
             .persist = persist_opt,
+            .authorize_write = authorize_write,
         }) catch |err| {
             self.checkpoint_mutex.unlock(self.io);
             return err;

@@ -531,7 +531,7 @@ pub const CliAdapter = struct {
             .sandbox_active = h.sandbox.isConfined(),
             .sandbox_degraded = h.sandbox_degraded,
             .sandbox_off = !h.sandbox.isConfined() and !h.sandbox_degraded,
-            .plan_mode = h.plan_mode,
+            .plan_mode = h.isPlanMode(),
             .expanded = expanded,
         };
         var todo_buf: [96]u8 = undefined;
@@ -1262,11 +1262,11 @@ pub const CliAdapter = struct {
         const h = self.harness orelse return;
         const trimmed = std.mem.trim(u8, arg, " \t\r\n");
         if (std.mem.eql(u8, trimmed, "status")) {
-            try self.commandReportText(if (h.plan_mode) "[plan: active (read-only mode) — run `/plan off` to resume editing]\n" else "[plan: inactive — run `/plan` or `/plan on` to enter read-only planning mode]\n");
+            try self.commandReportText(if (h.isPlanMode()) "[plan: active (read-only mode) — run `/plan off` to resume editing]\n" else "[plan: inactive — run `/plan` or `/plan on` to enter read-only planning mode]\n");
             return;
         }
         const next_state = if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "toggle"))
-            !h.plan_mode
+            !h.isPlanMode()
         else if (std.mem.eql(u8, trimmed, "on") or std.mem.eql(u8, trimmed, "enable"))
             true
         else if (std.mem.eql(u8, trimmed, "off") or std.mem.eql(u8, trimmed, "disable"))
@@ -1275,7 +1275,7 @@ pub const CliAdapter = struct {
             try self.commandReportText("Usage: /plan [on|off|toggle|status]\n");
             return;
         };
-        h.setPlanMode(next_state);
+        try h.setPlanMode(next_state);
         try self.commandReportText(if (next_state)
             "[plan: enabled (read-only tools only: read/grep/find/ls/web/todo/ask_user). Run `/plan off` when ready to execute.]\n"
         else

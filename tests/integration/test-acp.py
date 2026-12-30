@@ -183,7 +183,7 @@ def main():
             assert Path(session_id).is_absolute() and session_id.endswith(".jsonl"), new
             modes = new["result"]["modes"]
             assert modes["currentModeId"] == "default", modes
-            assert [m["id"] for m in modes["availableModes"]] == ["default", "plan"], modes
+            assert [m["id"] for m in modes["availableModes"]] == ["default", "plan", "read-only"], modes
             config = new["result"]["configOptions"]
             ids = [option["id"] for option in config]
             assert ids == ["model", "thought_level", "mode"], config

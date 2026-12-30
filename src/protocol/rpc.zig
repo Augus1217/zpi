@@ -397,7 +397,7 @@ const Server = struct {
                 .cwd = self.status.cwd,
                 .pendingMessageCount = pending_steering,
                 .pendingApprovalCount = self.approvals.count(),
-                .planMode = self.h.plan_mode,
+                .planMode = self.h.isPlanMode(),
                 .todoCount = self.h.todoCount(),
                 .securityMode = @tagName(self.h.security_policy.mode),
                 .sandboxMode = @tagName(self.h.sandbox.mode),
@@ -1083,12 +1083,14 @@ const Server = struct {
         try self.waitForWorker();
         const enabled_val = obj.get("enabled") orelse return self.failure(req, "InvalidParams", "Missing enabled boolean");
         if (enabled_val != .bool) return self.failure(req, "InvalidParams", "Expected boolean enabled");
-        self.h.setPlanMode(enabled_val.bool);
+        self.h.setPlanMode(enabled_val.bool) catch |err| {
+            return self.failure(req, @errorName(err), @errorName(err));
+        };
         const tool_names = try self.h.gpa.alloc([]const u8, self.h.enabled_tools.len);
         defer self.h.gpa.free(tool_names);
         for (self.h.enabled_tools, tool_names) |tool, *dst| dst.* = tool.definition.name;
         return self.response(req, .{
-            .planMode = self.h.plan_mode,
+            .planMode = self.h.isPlanMode(),
             .tools = tool_names,
         });
     }

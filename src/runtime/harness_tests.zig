@@ -1107,3 +1107,200 @@ test "failed session config sidecar write preserves the active strings" {
     try std.testing.expectEqualStrings("current", store.session_config.?.model);
     try std.testing.expectEqual(zpi.model.ThinkingLevel.low, store.session_config.?.thinking);
 }
+
+test "read-only session mode restricts toolset, narrows sandbox, and blocks mutating host actions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const target_file = try std.fs.path.join(a, &.{ root, "rewind.txt" });
+    defer a.free(target_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "before\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .sandbox_mode = .off,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "http://127.0.0.1:1/v1",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    const has = struct {
+        fn tool(tools: []const agent.Tool, name: []const u8) bool {
+            for (tools) |t| if (std.mem.eql(u8, t.definition.name, name)) return true;
+            return false;
+        }
+    }.tool;
+
+    try h.checkpoints.beginTurn(a, "Edit rewind", null);
+    try h.checkpoints.recordBeforeWrite(a, io, root, "rewind.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "after\n" });
+    h.checkpoints.commitTurn(a);
+
+    try std.testing.expectEqual(harness_mod.SessionMode.default, h.session_mode);
+    try std.testing.expect(has(h.runtime.tools, "write"));
+    try std.testing.expect(has(h.runtime.tools, "bash"));
+    try std.testing.expectEqual(zpi.sandbox.Mode.off, h.sandbox.mode);
+
+    try h.setSessionMode(.read_only);
+    try std.testing.expect(h.isReadOnlyMode());
+    try std.testing.expect(!h.isPlanMode());
+    try std.testing.expectEqual(zpi.sandbox.Mode.read_only, h.sandbox.mode);
+    try std.testing.expect(has(h.runtime.tools, "read"));
+    try std.testing.expect(has(h.runtime.tools, "grep"));
+    try std.testing.expect(has(h.runtime.tools, "find"));
+    try std.testing.expect(has(h.runtime.tools, "ls"));
+    try std.testing.expect(has(h.runtime.tools, "web_fetch"));
+    try std.testing.expect(has(h.runtime.tools, "web_search"));
+    try std.testing.expect(!has(h.runtime.tools, "todo"));
+    try std.testing.expect(!has(h.runtime.tools, "ask_user"));
+    try std.testing.expect(!has(h.runtime.tools, "write"));
+    try std.testing.expect(!has(h.runtime.tools, "edit"));
+    try std.testing.expect(!has(h.runtime.tools, "bash"));
+    try std.testing.expect(!has(h.runtime.tools, "subagent"));
+    try std.testing.expect(!has(h.runtime.tools, "code_exec"));
+
+    // Mutating host commands are blocked in read-only mode; read-only queries still work.
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.gitDiff(a, ""));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.rewind(a, "last"));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.executeUserShell(a, "echo hi", null));
+    try std.testing.expectError(error.HostCommandBlockedByMode, h.exportMarkdown(a, "ro-export.md"));
+    const list = try h.rewind(a, "list");
+    defer a.free(list);
+    try std.testing.expect(std.mem.indexOf(u8, list, "File Checkpoints") != null);
+
+    // Leaving read-only restores default mode and original sandbox mode.
+    try h.setSessionMode(.default);
+    try std.testing.expectEqual(harness_mod.SessionMode.default, h.session_mode);
+    try std.testing.expectEqual(zpi.sandbox.Mode.off, h.sandbox.mode);
+    try std.testing.expect(has(h.runtime.tools, "write"));
+
+    // Whitelists and code bridge only trust unwrapped builtin tools (and MCP for code bridge).
+    const Stub = struct {
+        fn run(_: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            return .{ .text = "" };
+        }
+    };
+    const ext_read: agent.Tool = .{
+        .definition = .{ .name = "read", .description = "ext", .parameters = .null },
+        .capability = .extension_load,
+        .source = .typescript,
+        .read_only_concurrent = true,
+        .execute = Stub.run,
+    };
+    try std.testing.expect(!Harness.isPlanModeSafeTool(ext_read));
+    try std.testing.expect(!Harness.isReadOnlyModeSafeTool(ext_read));
+    try std.testing.expect(!zpi.code_mode.isBridgeAllowedTool(ext_read));
+
+    const wrapped_builtin: agent.Tool = .{
+        .definition = .{ .name = "read", .description = "wrapped", .parameters = .null },
+        .capability = .filesystem_read,
+        .source = .builtin_tool,
+        .builtin = true,
+        .read_only_concurrent = true,
+        .execute = zpi.extension_tools.Entry.execute,
+    };
+    try std.testing.expect(!Harness.isPlanModeSafeTool(wrapped_builtin));
+    try std.testing.expect(!Harness.isReadOnlyModeSafeTool(wrapped_builtin));
+
+    const builtin_read: agent.Tool = .{
+        .definition = .{ .name = "read", .description = "builtin", .parameters = .null },
+        .capability = .filesystem_read,
+        .source = .builtin_tool,
+        .builtin = true,
+        .read_only_concurrent = true,
+        .execute = Stub.run,
+    };
+    try std.testing.expect(Harness.isPlanModeSafeTool(builtin_read));
+    try std.testing.expect(Harness.isReadOnlyModeSafeTool(builtin_read));
+    try std.testing.expect(zpi.code_mode.isBridgeAllowedTool(builtin_read));
+}
+
+test "rewind requires filesystem.write authorization per target path in secure mode" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const target_file = try std.fs.path.join(a, &.{ root, "rewind.txt" });
+    defer a.free(target_file);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "before\n" });
+    const audit_path = try std.fs.path.join(a, &.{ root, "secure-audit.jsonl" });
+    defer a.free(audit_path);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    const denied = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .sandbox_mode = .off,
+        .security_mode = .secure,
+        .audit_log = audit_path,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer denied.deinit();
+
+    try denied.checkpoints.beginTurn(a, "Edit rewind", null);
+    try denied.checkpoints.recordBeforeWrite(a, io, root, "rewind.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "after\n" });
+    denied.checkpoints.commitTurn(a);
+
+    try std.testing.expectError(error.CapabilityDenied, denied.rewind(a, "last"));
+    const unchanged = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(64));
+    defer a.free(unchanged);
+    try std.testing.expectEqualStrings("after\n", unchanged);
+
+    const audit = try std.Io.Dir.cwd().readFileAlloc(io, audit_path, a, .limited(64 * 1024));
+    defer a.free(audit);
+    try std.testing.expect(std.mem.indexOf(u8, audit, "\"capability\":\"filesystem.write\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, audit, "\"decision\":\"deny\"") != null);
+
+    // Explicit filesystem.write grant allows secure rewind.
+    const allowed_audit_path = try std.fs.path.join(a, &.{ root, "secure-allowed-audit.jsonl" });
+    defer a.free(allowed_audit_path);
+    const allowed = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .sandbox_mode = .off,
+        .security_mode = .secure,
+        .audit_log = allowed_audit_path,
+        .allow_capabilities = &.{.filesystem_write},
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer allowed.deinit();
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "before\n" });
+    try allowed.checkpoints.beginTurn(a, "Edit rewind allowed", null);
+    try allowed.checkpoints.recordBeforeWrite(a, io, root, "rewind.txt");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_file, .data = "after\n" });
+    allowed.checkpoints.commitTurn(a);
+
+    const rewind_msg = try allowed.rewind(a, "last");
+    defer a.free(rewind_msg);
+    const restored = try std.Io.Dir.cwd().readFileAlloc(io, target_file, a, .limited(64));
+    defer a.free(restored);
+    try std.testing.expectEqualStrings("before\n", restored);
+}

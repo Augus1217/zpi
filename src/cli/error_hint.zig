@@ -112,6 +112,8 @@ const rules = [_]Rule{
     .{ .name = "SandboxBackendUnsupported", .text = "the requested sandbox backend is not supported on this OS", .exit_code = 2 },
     .{ .name = "PathOutsideWorkspace", .text = "canonical path escapes the confined workspace", .exit_code = 1 },
     .{ .name = "SandboxWriteDenied", .text = "writes are denied in read-only sandbox mode", .exit_code = 1 },
+    .{ .name = "HostCommandBlockedByMode", .text = "mutating or shell host commands are blocked in plan and read-only modes", .exit_code = 1 },
+    .{ .name = "BackgroundTasksActive", .text = "cannot narrow session mode while background shell jobs or async subagents are running", .exit_code = 1 },
     .{ .name = "UnattendedRequiresHeadlessMode", .text = "--unattended requires headless print, JSON, or RPC mode", .exit_code = 2 },
     .{ .name = "UnattendedRequiresSecureMode", .text = "--unattended requires --security secure", .exit_code = 2 },
     .{ .name = "UnattendedRequiresSecurityPolicy", .text = "--unattended requires an explicit private --security-policy PATH", .exit_code = 2 },
@@ -229,7 +231,7 @@ test "diagnostics keep the error-name line and add static detail only when verbo
         "PersistentPolicyRequiresSecureMode", "InsecureSecurityPolicyPermissions", "SecurityPolicyTooLarge",     "SecurityPolicyChanged",
         "CapabilityDenied",                   "UnsupportedTargetScopedGrant",      "AuditLogBusy",               "InvalidAuditFile",
         "IncompleteAuditLog",                 "AuditLogFailed",                    "InvalidBaseUrl",             "InvalidModelsEnvJson",
-        "ModelsEnvJsonTooLarge",
+        "ModelsEnvJsonTooLarge",              "HostCommandBlockedByMode",          "BackgroundTasksActive",
     }) |name| try std.testing.expect(hintFor(name) != null);
     try std.testing.expect(hintFor("SomeUnlistedError") == null);
     try std.testing.expect(std.mem.indexOf(u8, hintFor("HttpConnectionClosing").?.text, "before sending response headers") != null);

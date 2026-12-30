@@ -142,11 +142,27 @@ const Server = struct {
     const available_modes = [_]SessionMode{
         .{ .id = "default", .name = "Default", .description = "Full workspace tool set (subject to active security policy)" },
         .{ .id = "plan", .name = "Plan", .description = "Read-only planning mode (file inspection, search, todo, and questions only)" },
+        .{ .id = "read-only", .name = "Read-only", .description = "Read-only workspace mode for answering and inspection (no file writes, shell, todo, questions, or plan approval)" },
     };
+
+    fn modeId(self: *const Server) []const u8 {
+        return switch (self.h.session_mode) {
+            .default => "default",
+            .plan => "plan",
+            .read_only => "read-only",
+        };
+    }
+
+    fn modeFromId(raw: []const u8) ?harness.SessionMode {
+        if (std.mem.eql(u8, raw, "default")) return .default;
+        if (std.mem.eql(u8, raw, "plan")) return .plan;
+        if (std.mem.eql(u8, raw, "read-only")) return .read_only;
+        return null;
+    }
 
     fn modeState(self: *const Server) SessionModeState {
         return .{
-            .currentModeId = if (self.h.plan_mode) "plan" else "default",
+            .currentModeId = self.modeId(),
             .availableModes = &available_modes,
         };
     }
@@ -155,9 +171,14 @@ const Server = struct {
     const mode_options = [_]ConfigSelectOption{
         .{ .value = "default", .name = "Default" },
         .{ .value = "plan", .name = "Plan (read-only)" },
+        .{ .value = "read-only", .name = "Read-only" },
     };
 
     fn configOptions(self: *Server, allocator: std.mem.Allocator) ![]ConfigOption {
+        return self.configOptionsFor(allocator, self.modeId());
+    }
+
+    fn configOptionsFor(self: *Server, allocator: std.mem.Allocator, mode_id: []const u8) ![]ConfigOption {
         const result = try self.h.switchModel("");
         var model_list = switch (result) {
             .listed => |list| list,
@@ -204,7 +225,7 @@ const Server = struct {
             .name = "Mode",
             .category = "mode",
             .type = "select",
-            .currentValue = if (self.h.plan_mode) "plan" else "default",
+            .currentValue = mode_id,
             .options = &mode_options,
         };
         return config_options;
@@ -217,9 +238,17 @@ const Server = struct {
     fn publishMode(self: *Server) !void {
         try self.conn.update(self.session_id.?, .{
             .sessionUpdate = "current_mode_update",
-            .currentModeId = self.modeState().currentModeId,
+            .currentModeId = self.modeId(),
         });
-        try self.refreshPluginCommands();
+        try self.sendAvailableCommands(self.session_id.?);
+    }
+
+    fn modeSwitchError(self: *Server, id: std.json.Value, err: anyerror) !void {
+        const message: []const u8 = switch (err) {
+            error.BackgroundTasksActive => "Cannot change mode while background jobs are running; finish or stop them first",
+            else => @errorName(err),
+        };
+        return self.conn.rpcError(id, -32603, message);
     }
 
     fn setConfigOption(self: *Server, id: std.json.Value, params: std.json.ObjectMap) !void {
@@ -253,7 +282,8 @@ const Server = struct {
         } else if (is_thought) {
             _ = self.h.setThinking(value.string) catch |err| return self.conn.rpcError(id, -32602, @errorName(err));
         } else {
-            self.h.setPlanMode(std.mem.eql(u8, value.string, "plan"));
+            const mode = modeFromId(value.string) orelse return self.conn.rpcError(id, -32602, "Unknown modeId");
+            self.h.setSessionMode(mode) catch |err| return self.modeSwitchError(id, err);
             try self.publishMode();
         }
         const options = self.configOptions(allocator) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
@@ -267,10 +297,8 @@ const Server = struct {
         if (self.isBusy()) return self.conn.rpcError(id, -32603, "Cannot change settings while a prompt is in progress");
         const mode_val = params.get("modeId") orelse return self.conn.rpcError(id, -32602, "Missing modeId");
         if (mode_val != .string) return self.conn.rpcError(id, -32602, "modeId must be a string");
-        const is_default = std.mem.eql(u8, mode_val.string, "default");
-        const is_plan = std.mem.eql(u8, mode_val.string, "plan");
-        if (!is_default and !is_plan) return self.conn.rpcError(id, -32602, "Unknown modeId");
-        self.h.setPlanMode(is_plan);
+        const mode = modeFromId(mode_val.string) orelse return self.conn.rpcError(id, -32602, "Unknown modeId");
+        self.h.setSessionMode(mode) catch |err| return self.modeSwitchError(id, err);
         try self.conn.respond(id, struct {}{});
         try self.publishMode();
         var arena = std.heap.ArenaAllocator.init(self.h.gpa);
@@ -458,24 +486,34 @@ const Server = struct {
         const staged_mcp = self.stageSessionMcpServers(params.get("mcpServers")) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
         var staged_owned = true;
         errdefer if (staged_owned) if (staged_mcp) |s| self.h.gpa.free(s);
+        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
+        defer arena.deinit();
+        // Prepare config options before mutating the active session so a broken
+        // catalog leaves the prior session and its mode untouched.
+        const options = self.configOptionsFor(arena.allocator(), "default") catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
         _ = self.h.newSession() catch |err| {
             if (staged_mcp) |s| self.h.gpa.free(s);
             staged_owned = false;
             return self.conn.rpcError(id, -32603, @errorName(err));
         };
+        if (self.h.store.file_path != null) {
+            self.h.store.ensureMaterialized() catch |err| {
+                if (staged_mcp) |s| self.h.gpa.free(s);
+                staged_owned = false;
+                return self.conn.rpcError(id, -32603, @errorName(err));
+            };
+        }
         staged_owned = false;
         self.resetSessionBoundary(.new);
+        // Restore default mode (and pre-read-only sandbox) BEFORE starting
+        // compatibility-mode session MCP servers so they do not inherit read-only.
+        self.h.setSessionMode(.default) catch {};
         self.applySessionMcpServers(params.get("mcpServers"), staged_mcp) catch |err|
             return self.conn.rpcError(id, -32603, @errorName(err));
-        var arena = std.heap.ArenaAllocator.init(self.h.gpa);
-        defer arena.deinit();
-        const options = self.configOptions(arena.allocator()) catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
-        self.session_id = if (self.h.store.file_path) |path| blk: {
-            self.h.store.ensureMaterialized() catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
-            break :blk try self.h.gpa.dupe(u8, path);
-        } else blk: {
-            break :blk try self.h.gpa.print("zpi-{d}", .{self.session_seq});
-        };
+        self.session_id = if (self.h.store.file_path) |path|
+            try self.h.gpa.dupe(u8, path)
+        else
+            try self.h.gpa.print("zpi-{d}", .{self.session_seq});
         self.openPluginSession(.new);
         try self.conn.respond(id, .{
             .sessionId = self.session_id.?,
@@ -528,6 +566,9 @@ const Server = struct {
         };
         staged_owned = false;
         self.resetSessionBoundary(.@"resume");
+        // Restore default mode (and pre-read-only sandbox) BEFORE starting
+        // compatibility-mode session MCP servers so they do not inherit read-only.
+        self.h.setSessionMode(.default) catch {};
         self.applySessionMcpServers(params.get("mcpServers"), staged_mcp) catch |err|
             return self.conn.rpcError(id, -32603, @errorName(err));
         // Replay the active branch so the editor can render prior turns.
@@ -584,33 +625,43 @@ const Server = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var commands: std.ArrayList(sdk.AvailableCommand) = .empty;
+        const mode = self.h.session_mode;
         try commands.append(a, .{
             .name = "reload",
             .description = "Reload active model and credentials (/reload [models|status])",
         });
-        try commands.append(a, .{
-            .name = "goal",
-            .description = "Run autonomous goal loop until verified (/goal [--max-iterations N] [--verify CMD] <objective> | status)",
-        });
-        try commands.append(a, .{
-            .name = "plan",
-            .description = "Toggle read-only Plan Mode (/plan [on|off|toggle|status])",
-        });
-        try commands.append(a, .{
-            .name = "todo",
-            .description = "Show current session task list",
-        });
-        try commands.append(a, .{
-            .name = "diff",
-            .description = "Show workspace git diff (/diff [--staged|--stat])",
-        });
+        if (mode == .default) {
+            try commands.append(a, .{
+                .name = "goal",
+                .description = "Run autonomous goal loop until verified (/goal [--max-iterations N] [--verify CMD] <objective> | status)",
+            });
+        }
+        if (mode != .read_only) {
+            try commands.append(a, .{
+                .name = "plan",
+                .description = "Toggle read-only Plan Mode (/plan [on|off|toggle|status])",
+            });
+            try commands.append(a, .{
+                .name = "todo",
+                .description = "Show current session task list",
+            });
+        }
+        if (mode == .default) {
+            try commands.append(a, .{
+                .name = "diff",
+                .description = "Show workspace git diff (/diff [--staged|--stat])",
+            });
+        }
         try commands.append(a, .{
             .name = "history",
             .description = "Inspect full active branch history including pre-compaction turns",
         });
         try commands.append(a, .{
             .name = "rewind",
-            .description = "List, diff, or undo persisted file edit checkpoints (/rewind [list|diff|last|#id] [--branch [--summary]])",
+            .description = if (mode == .default)
+                "List, diff, or undo persisted file edit checkpoints (/rewind [list|diff|last|#id] [--branch [--summary]])"
+            else
+                "Inspect persisted file edit checkpoints (/rewind [list|diff])",
         });
         var plugin_count: usize = 0;
         var plugins = self.h.pluginCommands();
@@ -629,11 +680,13 @@ const Server = struct {
             if (std.mem.startsWith(u8, template.name, "plugin:")) continue;
             try commands.append(a, .{ .name = try a.dupe(u8, template.name), .description = "Prompt template" });
         }
-        for (self.h.discovered_mcp_prompts) |mcp_prompt| {
-            try commands.append(a, .{
-                .name = try a.dupe(u8, mcp_prompt.command_name),
-                .description = if (mcp_prompt.description.len > 0) mcp_prompt.description else "MCP prompt",
-            });
+        if (mode == .default) {
+            for (self.h.discovered_mcp_prompts) |mcp_prompt| {
+                try commands.append(a, .{
+                    .name = try a.dupe(u8, mcp_prompt.command_name),
+                    .description = if (mcp_prompt.description.len > 0) mcp_prompt.description else "MCP prompt",
+                });
+            }
         }
         try self.conn.update(session_id, .{
             .sessionUpdate = "available_commands_update",
@@ -716,7 +769,7 @@ const Server = struct {
         // Reserve the namespace even when no workers are loaded. Mistyped
         // commands and their arguments must never become provider prompts.
         if (std.mem.startsWith(u8, token, "/plugin:")) {
-            if (self.h.plan_mode) return "Plugin commands are disabled in Plan Mode.";
+            if (self.h.session_mode != .default) return "Plugin commands are disabled in read-only modes.";
             const args = std.mem.trimStart(u8, trimmed[token_end..], " \t\r\n");
             self.command_seq += 1;
             var progress: CommandProgress = .{
@@ -784,18 +837,22 @@ const Server = struct {
             return null;
         }
         if (std.mem.eql(u8, token, "/plan")) {
+            if (self.h.isReadOnlyMode()) {
+                return try scratch.dupe(u8, "Read-only mode is active. Switch to default mode via session/set_mode before using Plan Mode.");
+            }
             if (std.mem.eql(u8, arg, "status")) {
-                return try scratch.dupe(u8, if (self.h.plan_mode) "Plan Mode is active (read-only)." else "Plan Mode is inactive.");
+                return try scratch.dupe(u8, if (self.h.isPlanMode()) "Plan Mode is active (read-only)." else "Plan Mode is inactive.");
             }
             const next_state = if (arg.len == 0 or std.mem.eql(u8, arg, "toggle"))
-                !self.h.plan_mode
+                !self.h.isPlanMode()
             else if (std.mem.eql(u8, arg, "on") or std.mem.eql(u8, arg, "enable"))
                 true
             else if (std.mem.eql(u8, arg, "off") or std.mem.eql(u8, arg, "disable"))
                 false
             else
                 return try scratch.dupe(u8, "Usage: /plan [on|off|toggle|status]");
-            self.h.setPlanMode(next_state);
+            self.h.setPlanMode(next_state) catch |err|
+                return try scratch.print("Cannot change mode: {s}", .{@errorName(err)});
             try self.publishMode();
             try self.publishConfig(scratch);
             return try scratch.dupe(u8, if (next_state) "Plan Mode enabled (read-only tools only)." else "Plan Mode disabled (full tool set restored).");
