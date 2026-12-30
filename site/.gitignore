@@ -7,3 +7,8 @@ dist/
 public/install.sh
 public/wasm/zpi-core.wasm
 public/promo/
+public/docs/
+public/docs.md
+public/benchmarks.md
+public/changelog.md
+public/llms-full.txt

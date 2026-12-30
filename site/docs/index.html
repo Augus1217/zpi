@@ -6,6 +6,7 @@
   <title>Documentation — Zpi Native Zig Coding Agent</title>
   <meta name="description" content="Complete reference for Zpi: installation, provider &amp; proxy auth, interactive TUI &amp; shortcuts, persistent checkpoints &amp; branch rollback, Context Mode 2.0, Code Mode, tiered model routing, OS sandboxing, universal SKILL.md, MCP/ACP/RPC, and Zig plugins." />
   <link rel="canonical" href="https://zpiagent.com/docs/" />
+  <link rel="alternate" type="text/markdown" href="/docs.md" title="Zpi documentation in Markdown" />
   <meta property="og:site_name" content="Zpi" />
   <meta property="og:title" content="Zpi Documentation — Complete Architecture, Modes &amp; Reference" />
   <meta property="og:description" content="Learn how to install, configure, and run Zpi: persistent /rewind checkpoints, Context Mode 2.0, OS-sandboxed Code Mode, tiered routing, universal SKILL.md, MCP, Zed ACP, and zero-Node Zig plugins." />
@@ -50,12 +51,14 @@
     <div class="doc-hero">
       <div class="section-kicker">Zpi Documentation</div>
       <h1>Architecture, Workflows &amp; Reference</h1>
-      <p>Comprehensive guide to running Zpi as a fast, OS-sandboxed coding agent across terminals, editors, CI runners, and freestanding WebAssembly.</p>
+      <p>Zpi is an MIT-licensed terminal coding agent written in Zig. It can edit files, run tests and search build logs using your choice of model provider. The CLI is free to use. Model providers may charge separately.</p>
       <div class="doc-hero-meta">
         <span class="doc-badge badge-new">Updated for v0.6.5</span>
         <span class="doc-badge">Zig 0.17.0 · Native Single Binary</span>
-        <span class="doc-badge badge-safe">OS Sandbox by Default</span>
+        <span class="doc-badge badge-safe">OS Sandbox on macOS &amp; Linux</span>
         <span class="doc-badge badge-opt">Zero Node.js Core</span>
+        <a class="doc-badge badge-new" href="/docs.md">View Markdown ↗</a>
+        <a class="doc-badge" href="/llms.txt">llms.txt ↗</a>
       </div>
     </div>
 
@@ -111,23 +114,23 @@
         <!-- 1. OVERVIEW -->
         <section id="overview">
           <h2>Overview &amp; Architectural Guarantees</h2>
-          <p>Zpi is a standalone terminal coding agent written in <strong>Zig 0.17.0</strong>. Instead of wrapping an interpreter or Electron shell, Zpi compiles its interactive TUI, multi-provider wire codecs, OS sandbox enforcement, off-context BM25 + structural indexer, parallel git-worktree subagents, MCP/ACP/RPC protocols, and official plugins into compact native executables.</p>
+          <p>Zpi is an independent implementation inspired by <a href="https://github.com/earendil-works/pi">pi</a> and <a href="https://github.com/bigfish1913/pi-rust">pi-rust</a>. The native executable includes the terminal UI, provider clients, a local search index for tool output and support for MCP, ACP and JSONL RPC. See the <a href="https://github.com/syuchua/zpi/blob/main/docs/spec/compatibility-matrix.md">pi compatibility matrix</a> for details on extension support.</p>
 
           <div class="doc-cards">
             <div class="doc-card">
-              <h4>Zero Runtime Tax <span class="doc-badge badge-safe">Native</span></h4>
-              <p>Core CLI, fullscreen TUI, Linux headless builds (<code>1.73–2.15 MB</code>), and official plugins ship as native Zig binaries with zero Node.js or Python dependency.</p>
+              <h4>Runtime requirements</h4>
+              <p>The core CLI, fullscreen TUI, Linux headless builds and official Zig plugins run without Node.js or Python. Optional JavaScript, TypeScript and Python integrations need their respective runtimes.</p>
             </div>
             <div class="doc-card">
-              <h4>Explicit Trust Boundaries <span class="doc-badge">Fail-Closed</span></h4>
+              <h4>Project trust</h4>
               <p>Untrusted workspace files (<code>AGENTS.md</code>, project skills, project prompt templates, project MCP configs) are never trusted or executed implicitly.</p>
             </div>
             <div class="doc-card">
-              <h4>Bounded Resources <span class="doc-badge">Predictable</span></h4>
-              <p>Checkpoints, Context Mode indexes, tool outputs, approval registries, and background tasks enforce strict memory and disk caps (~87 MiB total across 32 sessions).</p>
+              <h4>Memory usage</h4>
+              <p>In the <a href="/benchmarks/">v0.6.4 Apple M4 benchmark</a>, 32 sessions with 512 synthetic messages each used 87.2 MiB in total. This measurement excludes model inference. Memory use varies with workload.</p>
             </div>
             <div class="doc-card">
-              <h4>Freestanding WASM Parity <span class="doc-badge badge-opt">0 Imports</span></h4>
+              <h4>WebAssembly support</h4>
               <p>Core context budgeting, compaction, provider wire codecs, and Context Mode 2.0 compile to a <code>wasm32-freestanding</code> module (<code>zpi-core.wasm</code>) with zero host imports.</p>
             </div>
           </div>
@@ -651,6 +654,7 @@ zpi doctor</code></pre>
           <a href="/">Home</a>
           <a href="/playground/">Playground</a>
           <a href="/docs/">Docs</a>
+          <a href="/llms-full.txt">Full Markdown</a>
           <a href="/benchmarks/">Benchmarks</a>
           <a href="/changelog/">Changelog</a>
           <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub</a>

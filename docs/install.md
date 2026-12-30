@@ -176,7 +176,7 @@ ZPI_TEST_BINARY="$zpi_prefix/bin/zpi" python3 tests/integration/test-cli.py
 
 For an archive install, set `zpi_prefix` to the directory where you extracted it. `python3 tests/unit/test-package-release.py` separately checks deterministic archive creation from fixed inputs.
 
-Add the selected build's `bin` directory to `PATH` in your shell startup file, before other Zpi installation paths. Keep `bin/zpi` and `share/zpi` in the same prefix so Zpi can find the TypeScript host. A working models configuration and credentials are needed for live requests. [Build and run](../README.md#build-and-run)
+Add the selected build's `bin` directory to `PATH` in your shell startup file, before other Zpi installation paths. Keep `bin/zpi` and `share/zpi` in the same prefix so Zpi can find the TypeScript host. A working models configuration and credentials are needed for live requests. [Build from source](../README.md#build-from-source)
 
 ```sh
 export PATH="$HOME/.local/opt/zpi/local-1/bin:$PATH"

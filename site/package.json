@@ -6,16 +6,22 @@
   "scripts": {
     "sync:install": "cp ../install.sh public/install.sh",
     "sync:wasm": "test -f ../zig-out/bin/zpi-core.wasm && cp ../zig-out/bin/zpi-core.wasm public/wasm/zpi-core.wasm || true",
-    "predev": "npm run sync:install && npm run sync:wasm",
+    "sync:docs": "node scripts/markdown.mjs",
+    "sync": "npm run sync:install && npm run sync:wasm && npm run sync:docs",
+    "test": "npm run sync:docs && node --test scripts/markdown.test.mjs",
+    "predev": "npm run sync",
     "dev": "cf dev",
-    "prebuild": "npm run sync:install && npm run sync:wasm",
+    "prebuild": "npm run sync",
     "build": "cf build",
-    "predeploy": "npm run sync:install && npm run sync:wasm",
+    "predeploy": "npm run sync",
     "deploy": "cf deploy"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "2.0.0-rc.9",
+    "@mixmark-io/domino": "^2.3.0",
     "cf": "^1.0.0-rc.7",
+    "turndown": "^7.2.5",
+    "turndown-plugin-gfm": "^1.0.2",
     "vite": "^7.0.0"
   }
 }

@@ -4,12 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Zpi — Native Zig Terminal Coding Agent</title>
-  <meta name="description" content="Zpi is a standalone terminal coding agent written in Zig 0.17.0. 2.8 ms startup, 2.1 MiB RSS, Context Mode BM25 indexing, OS-sandboxed Code Mode, prompt cache analytics, and zero-Node Zig plugins." />
+  <meta name="description" content="Zpi is an open-source terminal coding agent written in Zig. Edit code, run tests, search large build logs and rewind file changes with a model provider of your choice." />
   <meta name="keywords" content="zpi, zig coding agent, terminal coding agent, ai coding cli, claude code alternative, context mode, code mode, os sandbox, mcp client, zed acp" />
   <link rel="canonical" href="https://zpiagent.com/" />
+  <link rel="help" type="text/plain" href="/llms.txt" title="Zpi documentation index for language models" />
   <meta property="og:site_name" content="Zpi" />
   <meta property="og:title" content="Zpi — Native Zig Terminal Coding Agent" />
-  <meta property="og:description" content="Pure Zig 0.17.0 · 2.8 ms startup · 2.1 MiB RSS · Context Mode · Code Mode · OS Sandbox · Zero-Node Plugins." />
+  <meta property="og:description" content="Edit code, run tests and search build logs from a single native executable. Bring your own model provider." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://zpiagent.com/" />
   <meta property="og:image" content="https://zpiagent.com/og-card.png" />
@@ -18,20 +19,26 @@
   <meta property="og:image:alt" content="Zpi — Native Zig Terminal Coding Agent" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Zpi — Native Zig Terminal Coding Agent" />
-  <meta name="twitter:description" content="2.8 ms startup · 2.1 MiB RSS · Context Mode · Code Mode · OS Sandbox · Zero-Node Zig plugins." />
+  <meta name="twitter:description" content="Edit code, run tests and search build logs from a single native executable. Bring your own model provider." />
   <meta name="twitter:image" content="https://zpiagent.com/og-card.png" />
   <script type="application/ld+json">
     {
       "@context": "https://schema.org",
-      "@type": "SoftwareApplication",
+      "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+      "@id": "https://zpiagent.com/#zpi",
       "name": "Zpi",
       "applicationCategory": "DeveloperApplication",
-      "operatingSystem": "macOS, Linux",
+      "operatingSystem": ["macOS", "Linux", "Windows x64 (preview)"],
+      "programmingLanguage": "Zig",
+      "isAccessibleForFree": true,
+      "screenshot": "https://zpiagent.com/zpi-terminal.png",
+      "softwareHelp": { "@type": "WebPage", "url": "https://zpiagent.com/docs/" },
+      "releaseNotes": "https://zpiagent.com/changelog/",
       "url": "https://zpiagent.com/",
       "downloadUrl": "https://github.com/syuchua/zpi/releases/latest",
       "codeRepository": "https://github.com/syuchua/zpi",
       "license": "https://opensource.org/licenses/MIT",
-      "description": "Standalone terminal coding agent written in Zig 0.17.0 with Context Mode, OS-sandboxed Code Mode, prompt cache cost analytics, MCP/ACP, and zero-Node Zig plugins.",
+      "description": "Zpi is an MIT-licensed terminal coding agent written in Zig. It edits code, runs tests, indexes large tool outputs and restores file checkpoints. Model providers may charge separately.",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
     }
   </script>
@@ -485,6 +492,7 @@
         <div data-i18n="footer.copy">Zpi · Native terminal coding agent written in Zig 0.17.0</div>
         <div class="footer-links">
           <a href="/docs/">Docs</a>
+          <a href="/llms.txt">llms.txt</a>
           <a href="/benchmarks/">Benchmarks</a>
           <a href="/changelog/">Changelog</a>
           <a href="https://github.com/syuchua/zpi" target="_blank" rel="noopener">GitHub</a>

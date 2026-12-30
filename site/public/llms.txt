@@ -1,0 +1,33 @@
+# Zpi
+
+> Zpi is an MIT-licensed terminal coding agent written in Zig. It reads and edits files, runs tests, searches large tool outputs and restores file checkpoints. You choose the model provider.
+
+The native CLI runs on macOS and Linux, with a headless build for Linux. The Windows x64 preview runs without OS sandboxing. The core needs neither Node.js nor Python. Optional extensions and scripts can require their own runtimes. Model providers may charge for inference.
+
+Zpi is an independent implementation inspired by pi and pi-rust. Compatibility varies by feature. The changelog distinguishes released features from plans in the documentation.
+
+## Documentation
+
+- [Zpi user guide](https://zpiagent.com/docs.md): Terminal workflows, model providers, commands, checkpoints, subagents, skills, MCP, ACP and RPC.
+- [Installation](https://zpiagent.com/docs/install.md): Prebuilt releases, Homebrew, containers, platform requirements and updates.
+- [Configuration](https://zpiagent.com/docs/settings.md): settings.json, models.json, tool hooks and routing.
+- [Security](https://zpiagent.com/docs/security.md): OS confinement, credentials, project trust and platform limits.
+- [Context Mode and Code Mode](https://zpiagent.com/docs/context-mode.md): Local indexing, BM25 search, retrieving exact lines and running scripts.
+- [Zpi Web](https://zpiagent.com/docs/zpi-web.md): Optional local workspace UI and browser chat.
+
+## Evidence and releases
+
+- [Benchmarks](https://zpiagent.com/benchmarks.md): Versions, host, workloads and measurements for session memory, latency and binary size. These are local measurements, not model quality scores.
+- [Changelog](https://zpiagent.com/changelog.md): Release history and links to versioned notes.
+- [Latest stable release](https://github.com/syuchua/zpi/releases/latest): Downloads and checksums.
+- [Source and license](https://github.com/syuchua/zpi): Official repository, examples, tests and issue tracker.
+
+## Optional
+
+- [Complete Markdown bundle](https://zpiagent.com/llms-full.txt): All the Markdown pages above in one download.
+- [Website](https://zpiagent.com/): Project overview and quick start.
+- [Interactive documentation](https://zpiagent.com/docs/): HTML guide with section links.
+- [Browser playground](https://zpiagent.com/playground/): Try the WebAssembly core.
+- [简体中文](https://github.com/syuchua/zpi/blob/main/README.zh-CN.md): 中文安装说明和使用指南。
+- [Pi compatibility matrix](https://github.com/syuchua/zpi/blob/main/docs/spec/compatibility-matrix.md): Implementation status by API and behavior.
+- [Official plugins](https://github.com/syuchua/zpi-plugins): Optional native plugins and installation instructions.
