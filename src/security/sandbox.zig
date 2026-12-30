@@ -126,6 +126,20 @@ pub const default_env_allowlist = [_][]const u8{
     "DEVELOPER_DIR",
 };
 
+/// Non-credential Windows OS runtime variables required for child processes
+/// (such as Node.js / Win32 DLL loader / Winsock / CryptoAPI) to initialize in
+/// strict environment-isolation mode.
+pub const windows_env_allowlist = [_][]const u8{
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "SystemDrive",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+};
+
 /// Sensitive subdirectories/files under a user's real HOME that are explicitly
 /// denied read access in Seatbelt profiles as defense-in-depth.
 const credential_home_entries = [_][]const u8{
@@ -430,6 +444,15 @@ pub fn buildChildEnviron(
     config: Config,
     workspace_canonical: []const u8,
 ) !std.process.Environ.Map {
+    return buildChildEnvironForOs(builtin.target.os.tag, a, config, workspace_canonical);
+}
+
+fn buildChildEnvironForOs(
+    comptime os_tag: std.Target.Os.Tag,
+    a: std.mem.Allocator,
+    config: Config,
+    workspace_canonical: []const u8,
+) !std.process.Environ.Map {
     var out = std.process.Environ.Map.init(a);
     errdefer out.deinit();
 
@@ -449,19 +472,37 @@ pub fn buildChildEnviron(
         for (default_env_allowlist) |key| {
             if (src.get(key)) |val| try out.put(key, val);
         }
+        if (comptime os_tag == .windows) {
+            for (windows_env_allowlist) |key| {
+                if (src.get(key)) |val| try out.put(key, val);
+            }
+        }
         for (config.env_allow) |key| {
             if (!validateEnvVarName(key)) return error.InvalidEnvAllowlist;
             if (src.get(key)) |val| try out.put(key, val);
         }
     }
-    if (out.get("PATH") == null) {
-        try out.put("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+    if (comptime os_tag != .windows) {
+        if (out.get("PATH") == null) {
+            try out.put("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        }
     }
     // Always isolate HOME and TMPDIR away from real host credential/temp paths.
     const safe_home = config.sandbox_home_dir orelse workspace_canonical;
     const safe_tmp = config.sandbox_tmp_dir orelse workspace_canonical;
-    if (safe_home.len > 0) try out.put("HOME", safe_home);
-    if (safe_tmp.len > 0) try out.put("TMPDIR", safe_tmp);
+    if (safe_home.len > 0) {
+        try out.put("HOME", safe_home);
+        if (comptime os_tag == .windows) {
+            try out.put("USERPROFILE", safe_home);
+        }
+    }
+    if (safe_tmp.len > 0) {
+        try out.put("TMPDIR", safe_tmp);
+        if (comptime os_tag == .windows) {
+            try out.put("TEMP", safe_tmp);
+            try out.put("TMP", safe_tmp);
+        }
+    }
     return out;
 }
 
@@ -1325,6 +1366,51 @@ test "strict child environment allowlist strips secrets and isolates HOME and TM
     try std.testing.expect(env.get("OPENAI_API_KEY") == null);
     try std.testing.expect(env.get("ANTHROPIC_API_KEY") == null);
     try std.testing.expect(env.get("AWS_SECRET_ACCESS_KEY") == null);
+    try std.testing.expect(env.get("GITHUB_TOKEN") == null);
+}
+
+test "buildChildEnvironForOs preserves required Windows runtime vars and isolates profile/temp" {
+    const a = std.testing.allocator;
+    var parent = std.process.Environ.Map.init(a);
+    defer parent.deinit();
+    try parent.put("PATH", "C:\\Program Files\\nodejs;C:\\Windows\\System32");
+    try parent.put("SystemRoot", "C:\\Windows");
+    try parent.put("WINDIR", "C:\\Windows");
+    try parent.put("COMSPEC", "C:\\Windows\\System32\\cmd.exe");
+    try parent.put("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    try parent.put("SystemDrive", "C:");
+    try parent.put("OS", "Windows_NT");
+    try parent.put("PROCESSOR_ARCHITECTURE", "AMD64");
+    try parent.put("NUMBER_OF_PROCESSORS", "8");
+    try parent.put("USERPROFILE", "C:\\Users\\victim");
+    try parent.put("APPDATA", "C:\\Users\\victim\\AppData\\Roaming");
+    try parent.put("LOCALAPPDATA", "C:\\Users\\victim\\AppData\\Local");
+    try parent.put("OPENAI_API_KEY", "sk-secret");
+    try parent.put("GITHUB_TOKEN", "ghp-secret");
+
+    var env = try buildChildEnvironForOs(.windows, a, .{
+        .env_isolation = .strict,
+        .parent_environ = &parent,
+    }, "D:\\work\\proj");
+    defer env.deinit();
+
+    try std.testing.expectEqualStrings("C:\\Program Files\\nodejs;C:\\Windows\\System32", env.get("PATH").?);
+    try std.testing.expectEqualStrings("C:\\Windows", env.get("SystemRoot").?);
+    try std.testing.expectEqualStrings("C:\\Windows", env.get("WINDIR").?);
+    try std.testing.expectEqualStrings("C:\\Windows\\System32\\cmd.exe", env.get("COMSPEC").?);
+    try std.testing.expectEqualStrings(".COM;.EXE;.BAT;.CMD", env.get("PATHEXT").?);
+    try std.testing.expectEqualStrings("C:", env.get("SystemDrive").?);
+    try std.testing.expectEqualStrings("Windows_NT", env.get("OS").?);
+    try std.testing.expectEqualStrings("AMD64", env.get("PROCESSOR_ARCHITECTURE").?);
+    try std.testing.expectEqualStrings("8", env.get("NUMBER_OF_PROCESSORS").?);
+    try std.testing.expectEqualStrings("D:\\work\\proj", env.get("HOME").?);
+    try std.testing.expectEqualStrings("D:\\work\\proj", env.get("USERPROFILE").?);
+    try std.testing.expectEqualStrings("D:\\work\\proj", env.get("TMPDIR").?);
+    try std.testing.expectEqualStrings("D:\\work\\proj", env.get("TEMP").?);
+    try std.testing.expectEqualStrings("D:\\work\\proj", env.get("TMP").?);
+    try std.testing.expect(env.get("APPDATA") == null);
+    try std.testing.expect(env.get("LOCALAPPDATA") == null);
+    try std.testing.expect(env.get("OPENAI_API_KEY") == null);
     try std.testing.expect(env.get("GITHUB_TOKEN") == null);
 }
 
