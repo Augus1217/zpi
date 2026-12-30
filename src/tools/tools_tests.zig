@@ -402,3 +402,10 @@ test "bash unsandboxed parameter enforces interactive approval callback under co
     try std.testing.expect(saw_expected_cmd);
     try std.testing.expect(std.mem.indexOf(u8, allowed.text, "one-shot-ok") != null);
 }
+
+test "sandboxBlockedHint distinguishes interactive escalation from non-interactive denial" {
+    const interactive = tools_mod.sandboxBlockedHint(true);
+    try std.testing.expect(std.mem.indexOf(u8, interactive, "retry `bash` with `unsandboxed: true`") != null);
+    const non_interactive = tools_mod.sandboxBlockedHint(false);
+    try std.testing.expect(std.mem.indexOf(u8, non_interactive, "do not retry `bash` with `unsandboxed: true`") != null);
+}

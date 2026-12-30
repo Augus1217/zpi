@@ -79,10 +79,10 @@ SDK 要求 JSON-RPC 2.0。`initialize` 初次成功前的普通请求返回 `-32
 
 ## 审批与兼容性
 
-Zpi 延续 `session/new`、`session/load`、`session/set_mode`、`session/set_config_option`、`session/prompt`、`session/cancel`、`session/update` 与 `session/request_permission`。默认会话模式仍为 `default` 和 `plan`，模型、思考等级和模式配置继续由 Harness 执行。
+Zpi 延续 `session/new`、`session/load`、`session/set_mode`、`session/set_config_option`、`session/prompt`、`session/cancel`、`session/update` 与 `session/request_permission`。会话模式支持 `default`、`plan`（提供基于审批的 `exit_plan` 工具）和 `read-only`（只读工具集 + 沙箱收窄 + 拦截写宿主的本地命令），模型、思考等级和模式配置继续由 Harness 执行。CLI 可通过 `zpi --mode acp --permission-mode <interactive|once-only|deny>` 直接映射 `acp.Options.permissions`：`once-only` 禁止会话级 `allow_always` 授权，`deny` 禁用交互式审批、计划审批和一次性沙箱外提权，并在首次拒绝或边界违规时 fail-stop 返回 `stopReason: "refusal"`。
 
 1. 注册表最多保存 32 个并发审批。调用方负责互斥、超时、唤醒和注销。请求 ID 在同一连接内不得复用。每次新建或恢复会话推进序号，包括重新加载相同的持久化文件。请求和选项必须在注销前保持有效。每个请求有 1 至 32 个非空且唯一的选项 ID。
-2. 只有匹配请求 ID 且在该请求中明确提供的选项 ID 才可授权。决定取自已注册选项的 kind。对端不能通过选择一个名为 `allow_always` 的字符串自行扩大授权。重复或迟到响应不改变决定。
+2. 只有匹配请求 ID 且在该请求中明确提供的选项 ID 才可授权。决定取自已注册选项的 kind。对端不能通过选择一个名为 `allow_always` 的字符串自行扩大授权。计划审批（`ExitPlanMode`）仅接受 `plan_approve` / `plan_reject`，不接受能力审批 ID。重复或迟到响应不改变决定。
 3. 标准 JSON-RPC 结果和旧式 `session/request_permission` 回复均要求精确匹配。拒绝、无效结果、超时、取消、会话切换和 EOF 都不能创建授权。
 4. 自定义审批选项仅影响需要询问的操作。已有显式拒绝、沙箱和 [unattended 约束](../security.md) 仍生效。一次性沙箱外执行不接受会话授权。
 
@@ -97,4 +97,4 @@ Zpi 延续 `session/new`、`session/load`、`session/set_mode`、`session/set_co
 
 ## 待设计项
 
-[#8](https://github.com/syuchua/zpi/issues/8) 的 `read-only`、`exit_plan`、内联 Provider 配置和无人交互策略分别评审。只读约束需要覆盖工具和宿主执行路径。计划审批只能同意退出规划阶段，后续操作仍需正常授权。模型注入属于配置层。无人交互的拒绝行为需要保留现有严格无人值守契约。首版不提供网络监听、通用客户端、自动批准、远程代码加载或任意自定义执行模式。
+[#8](https://github.com/syuchua/zpi/issues/8) 的 `read-only` 模式、`exit_plan` 计划审批、`ZPI_MODELS_JSON` 内联 Provider 注入和 `--permission-mode <interactive|once-only|deny>` 已在保留现有 `--unattended` 严格契约的前提下合入。后续批次再评估端点与凭据绑定迁移；首版仍不提供网络监听、通用客户端、自动批准、远程代码加载或任意自定义执行模式。

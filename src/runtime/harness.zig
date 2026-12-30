@@ -129,6 +129,7 @@ pub const Options = struct {
     env_isolation: ?zpi.sandbox.EnvIsolation = null,
     env_allow: []const []const u8 = &.{},
     subagent_isolation: ?SubagentIsolation = null,
+    deny_permissions: bool = false,
     unattended: bool = false,
     /// Upper bound on agent turns per prompt; CLI overrides settings and agent defaults.
     max_turns: ?usize = null,
@@ -560,6 +561,7 @@ pub const Harness = struct {
     sandbox_degraded: bool = false,
     require_sandbox: bool = false,
     subagent_isolation: SubagentIsolation = .auto,
+    deny_permissions: bool = false,
     unattended: bool = false,
     /// Overrides `agent.Agent.max_turns` on every (re)staged runtime; null keeps the default.
     max_turns_override: ?usize = null,
@@ -636,6 +638,7 @@ pub const Harness = struct {
             .audit_sink = undefined,
             .sandbox = .{},
             .subagent_isolation = options.subagent_isolation orelse .auto,
+            .deny_permissions = options.unattended or options.deny_permissions,
             .unattended = options.unattended,
             .max_turns_override = options.max_turns,
             .approval = null,
@@ -838,7 +841,16 @@ pub const Harness = struct {
             .sandbox = self.sandbox,
         });
         errdefer self.tool_set.deinit();
-        self.tool_set.setUnsandboxedEscalationAllowed(self.canEscalateUnsandboxedBash());
+        if (self.deny_permissions) {
+            // Escalation attempts route to the auto-deny callback so they audit
+            // and fail-stop instead of returning a retryable tool error.
+            // Interactive escalation is not offered: sandbox hints must not tell
+            // the model to retry with `unsandboxed: true`.
+            self.tool_set.setUnsandboxedBashCallback(self, denyEscalationErased);
+            self.tool_set.setUnsandboxedEscalationAllowed(false);
+        } else {
+            self.tool_set.setUnsandboxedEscalationAllowed(self.canEscalateUnsandboxedBash());
+        }
         if (self.tool_set.bg_manager) |mgr| {
             mgr.setWakeHook(.{ .context = self, .trigger = bgWakeErased });
         }
@@ -853,7 +865,7 @@ pub const Harness = struct {
             .session_generation_fn = currentSessionGenerationErased,
             .async_manager = &self.subagent_manager,
             .gpa = gpa,
-            .fail_stop = self.unattended,
+            .fail_stop = self.deny_permissions,
         };
         self.todo_ctx = .{ .gpa = gpa, .store = &self.todo_store };
         self.ask_ctx = .{};
@@ -866,6 +878,7 @@ pub const Harness = struct {
             .list_tools = codeModeListToolsErased,
             .call_tool = codeModeCallToolErased,
             .temp_dir = self.tool_set.temp_dir,
+            .fail_stop = self.deny_permissions,
         };
         const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 7);
         @memcpy(builtins[0..self.tool_set.tools.len], self.tool_set.tools);
@@ -2623,12 +2636,12 @@ pub const Harness = struct {
     }
 
     pub fn configureSecurity(self: *Harness, runtime: *agent.Agent) void {
+        runtime.fail_stop_on_denial = self.deny_permissions;
         if (self.security_policy.mode == .compatibility and !self.audit_sink.enabled() and self.security_policy.grants.len == 0) return;
         runtime.security_context = self;
         runtime.authorize_tool = authorizeToolErased;
         runtime.authorize_url = authorizeUrlErased;
         runtime.audit_tool_outcome = auditToolOutcomeErased;
-        runtime.fail_stop_on_denial = self.unattended;
     }
 
     fn authorizeToolErased(context: ?*anyopaque, tool: agent.Tool, tool_context: agent.ToolContext, arguments: std.json.Value, authorization: *?zpi.security.Authorization) anyerror!void {
@@ -2752,7 +2765,7 @@ pub const Harness = struct {
     }
 
     fn saveUserApprovalRuleLocked(self: *Harness, new_grant: zpi.security.Grant) !void {
-        if (self.unattended) return;
+        if (self.deny_permissions) return;
         try harness_security.saveUserApprovalRule(self.gpa, self.io, self.host_cwd, self.environ, new_grant);
     }
 
@@ -3665,16 +3678,51 @@ pub const Harness = struct {
         if (self.session_mode == .plan) self.activateToolsForMode();
     }
 
+    /// Auto-deny policy for unsandboxed bash escalation under `--permission-mode deny`
+    /// or `--unattended`: record the denial in the audit sink (when enabled) and
+    /// fail-stop through `CapabilityDenied`.
+    fn denyEscalation(self: *Harness) !bool {
+        _ = self.audit_sink.append(.{
+            .event = .authorization,
+            .parent_id = null,
+            .source = .builtin_tool,
+            .capability = .process_exec,
+            .target_kind = .command,
+            .mode = self.security_policy.mode,
+            .decision = .deny,
+            .outcome = .denied,
+            .policy_source = .validation,
+            .reason = if (self.unattended) "unattended-escalation-denied" else "permission-mode-deny",
+        }) catch return error.CapabilityDenied;
+        return error.CapabilityDenied;
+    }
+
+    fn denyEscalationErased(context: *anyopaque, a: std.mem.Allocator, io: std.Io, command: []const u8, cancel: ?zpi.model.Cancel) anyerror!bool {
+        _ = a;
+        _ = io;
+        _ = command;
+        _ = cancel;
+        const self: *Harness = @ptrCast(@alignCast(context));
+        return self.denyEscalation();
+    }
+
+    /// Subagents have no interactive escalation channel. When auto-deny is active,
+    /// route `unsandboxed: true` attempts to the same fail-stop callback as the parent.
+    pub fn configureSubagentToolSet(self: *Harness, tools: *zpi.tools.ToolSet) void {
+        tools.setUnsandboxedEscalationAllowed(false);
+        if (self.deny_permissions) tools.setUnsandboxedBashCallback(self, denyEscalationErased);
+    }
+
     pub fn setPathAccessCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.PathAccessCallback) void {
         self.tool_set.setPathAccessCallback(ctx, cb);
     }
 
     /// Returns true if the session security policy permits interactive one-shot
     /// unsandboxed bash confirmation (strictly forbidden in secure mode,
-    /// `--require-sandbox`, or unattended sessions).
+    /// `--require-sandbox`, `--permission-mode deny`, or unattended sessions).
     pub fn canEscalateUnsandboxedBash(self: *const Harness) bool {
         if (self.security_policy.mode == .secure) return false;
-        if (self.require_sandbox or self.unattended) return false;
+        if (self.require_sandbox or self.deny_permissions) return false;
         return true;
     }
 
@@ -4067,7 +4115,10 @@ pub const Harness = struct {
                 continue;
             };
             if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
-            if (!server_auth.result.allowed()) continue;
+            if (!server_auth.result.allowed()) {
+                if (self.deny_permissions) return error.CapabilityDenied;
+                continue;
+            }
 
             var client: zpi.mcp.Client = undefined;
             switch (spec.transport) {
@@ -4082,7 +4133,10 @@ pub const Harness = struct {
                         continue;
                     };
                     if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
-                    if (!process_auth.result.allowed()) continue;
+                    if (!process_auth.result.allowed()) {
+                        if (self.deny_permissions) return error.CapabilityDenied;
+                        continue;
+                    }
                     const command = try a.alloc([]const u8, spec.argv.len);
                     for (spec.argv, command) |arg, *dst| dst.* = try a.dupe(u8, arg);
                     const env_entries = try a.alloc(zpi.sandbox.EnvEntry, spec.env.len);
@@ -4118,7 +4172,10 @@ pub const Harness = struct {
                         continue;
                     };
                     if (self.session_mcp_cancel) |c| if (c.isCanceled()) return error.Canceled;
-                    if (!net_auth.result.allowed()) continue;
+                    if (!net_auth.result.allowed()) {
+                        if (self.deny_permissions) return error.CapabilityDenied;
+                        continue;
+                    }
                     const url_copy = try a.dupe(u8, spec.url);
                     const hdrs = try a.alloc(std.http.Header, spec.headers.len);
                     for (spec.headers, hdrs) |h, *dst| {

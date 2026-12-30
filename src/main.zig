@@ -116,6 +116,7 @@ const help = @import("manage").formatHelp(
     \\  --env-isolation MODE       Child env: inherit (default in compatibility) or strict (default in secure/explicit --sandbox)
     \\  --env-allow NAME           Forward an env var under strict isolation (repeatable)
     \\  --subagent-isolation MODE  Subagent workspace: auto (default), shared, or worktree
+    \\  --permission-mode MODE     Approval policy: interactive (default), once-only, or deny (auto-deny fail-stop)
     \\  --unattended               Headless fail-stop mode requiring secure + policy + sandbox + audit
     \\  --max-turns N              Limit agent turns per prompt (1..10000; default unlimited)
     \\  --output-schema PATH       Require final JSON output matching a JSON Schema file
@@ -563,6 +564,7 @@ fn run(init: std.process.Init) !void {
             .worktree => .worktree,
             .auto => .auto,
         } else null,
+        .deny_permissions = options.unattended or (options.permission_mode == .deny),
         .unattended = options.unattended,
         .max_turns = options.max_turns,
         .cancel_token = cancel_token,
@@ -587,7 +589,13 @@ fn run(init: std.process.Init) !void {
         const timings_enabled = std.mem.eql(u8, init.environ_map.get("ZPI_RPC_TIMINGS") orelse "", "1");
         return rpc.run(h, &interrupt.?, timings_enabled);
     }
-    if (options.mode == .acp) return acp.run(h, &interrupt.?);
+    if (options.mode == .acp) return acp.run(h, &interrupt.?, .{
+        .permissions = if (options.unattended) .deny else switch (options.permission_mode orelse .interactive) {
+            .interactive => .client,
+            .once_only => .once_only,
+            .deny => .deny,
+        },
+    });
     adapter.harness = h;
     h.before_request = CliAdapter.applyPendingModelErased;
     defer if (adapter.pending_model) |model| adapter.allocator.free(model);
@@ -618,12 +626,12 @@ fn run(init: std.process.Init) !void {
                 startup_status_active = false;
             }
             const status = h.statusSummary();
-            if (security_mode == .secure and !options.unattended) {
+            if (security_mode == .secure and !options.unattended and options.permission_mode != .deny) {
                 h.approval = CliAdapter.approveOnceErased;
                 h.approval_context = &adapter;
             }
             h.setAskUserCallback(&adapter, CliAdapter.askUserErased);
-            if (!options.unattended) {
+            if (!options.unattended and options.permission_mode != .deny) {
                 h.setPathAccessCallback(&adapter, CliAdapter.requestPathAccessErased);
                 h.setUnsandboxedBashCallback(&adapter, CliAdapter.requestUnsandboxedBashErased);
             }

@@ -911,6 +911,117 @@ def main():
             acp.process.stdin.close()
             acp.process.wait(timeout=10)
             assert acp.process.returncode == 0, acp.process.returncode
+
+            # --- CLI --permission-mode once-only (no allow_always offered; allow_always fails closed) ---
+            once_audit = root / "once-only-audit.jsonl"
+            once_out = root / "out.txt"
+            if once_out.exists():
+                once_out.unlink()
+            once_cmd = [str(binary), "--mode", "acp", "--permission-mode", "once-only",
+                        "--no-proxy", "--models-file", str(models),
+                        "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                        "--security", "secure", "--audit-log", str(once_audit)]
+            acp = Acp(once_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            once_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            pid_once = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_once, "method": "session/prompt", "params": {
+                "sessionId": once_sid, "prompt": [{"type": "text", "text": "write out.txt"}],
+            }})
+            once_perm = None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_once and "result" in msg:
+                    break
+                if msg.get("method") == "session/request_permission":
+                    once_perm = msg
+                    opt_ids = [o["optionId"] for o in msg["params"]["options"]]
+                    assert opt_ids == ["allow_once", "reject_once"], opt_ids
+                    # Trying to select an unoffered allow_always must fail closed.
+                    acp.send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                        "outcome": {"outcome": "selected", "optionId": "allow_always"},
+                    }})
+            assert once_perm is not None, "expected capability prompt under --permission-mode once-only"
+            assert not once_out.exists(), "allow_always must fail closed under --permission-mode once-only"
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            # --- CLI --permission-mode deny (secure mode: auto-deny + fail-stop refusal + no exit_plan) ---
+            deny_audit = root / "deny-audit.jsonl"
+            deny_cmd = [str(binary), "--mode", "acp", "--permission-mode", "deny",
+                        "--no-proxy", "--models-file", str(models),
+                        "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                        "--security", "secure", "--audit-log", str(deny_audit)]
+            acp = Acp(deny_cmd, env, root)
+            assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+            deny_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+            pid_deny = acp.next_id
+            acp.next_id += 1
+            acp.send({"jsonrpc": "2.0", "id": pid_deny, "method": "session/prompt", "params": {
+                "sessionId": deny_sid, "prompt": [{"type": "text", "text": "write out.txt"}],
+            }})
+            deny_perms, deny_final = [], None
+            while True:
+                msg = acp.read_message()
+                if msg.get("id") == pid_deny and "result" in msg:
+                    deny_final = msg["result"]
+                    break
+                if msg.get("method") == "session/request_permission":
+                    deny_perms.append(msg)
+            assert not deny_perms, f"--permission-mode deny must never prompt: {deny_perms}"
+            assert deny_final["stopReason"] == "refusal", deny_final
+            assert not once_out.exists(), "--permission-mode deny must not write out.txt"
+            deny_audit_text = deny_audit.read_text()
+            assert '"decision":"deny"' in deny_audit_text, deny_audit_text
+            # Process remains alive and responsive after fail-stop; plan mode omits exit_plan.
+            assert "result" in acp.call("session/set_mode", {"sessionId": deny_sid, "modeId": "plan"})
+            before_plan_req = len(server.requests)
+            plan_check = acp.call("session/prompt", {
+                "sessionId": deny_sid,
+                "prompt": [{"type": "text", "text": "check tools"}],
+            })
+            assert plan_check["result"]["stopReason"] == "end_turn", plan_check
+            deny_plan_tools = [t["function"]["name"] for t in server.requests[before_plan_req].get("tools", [])]
+            assert "exit_plan" not in deny_plan_tools, deny_plan_tools
+            acp.process.stdin.close()
+            acp.process.wait(timeout=10)
+            assert acp.process.returncode == 0, acp.process.returncode
+
+            # --- CLI --permission-mode deny in compatibility mode with active OS sandbox ---
+            if u1_perm is not None:
+                deny_compat_cmd = [str(binary), "--mode", "acp", "--permission-mode=deny",
+                                   "--no-proxy", "--models-file", str(models),
+                                   "--provider", "acp", "--model", "acp-model", "--cwd", str(root),
+                                   "--sandbox", "workspace-write"]
+                acp = Acp(deny_compat_cmd, env, root)
+                assert acp.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["result"]["protocolVersion"] == 1
+                dc_sid = acp.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+                pid_dc = acp.next_id
+                acp.next_id += 1
+                acp.send({"jsonrpc": "2.0", "id": pid_dc, "method": "session/prompt", "params": {
+                    "sessionId": dc_sid, "prompt": [{"type": "text", "text": "run unsandboxed bash"}],
+                }})
+                dc_perms, dc_final = [], None
+                while True:
+                    msg = acp.read_message()
+                    if msg.get("id") == pid_dc and "result" in msg:
+                        dc_final = msg["result"]
+                        break
+                    if msg.get("method") == "session/request_permission":
+                        dc_perms.append(msg)
+                assert not dc_perms, f"--permission-mode deny must not prompt for unsandboxed bash: {dc_perms}"
+                assert dc_final["stopReason"] == "refusal", dc_final
+                # Process stays ready for subsequent requests after fail-stop.
+                dc_after = acp.call("session/prompt", {
+                    "sessionId": dc_sid,
+                    "prompt": [{"type": "text", "text": "check tools"}],
+                })
+                assert dc_after["result"]["stopReason"] == "end_turn", dc_after
+                acp.process.stdin.close()
+                acp.process.wait(timeout=10)
+                assert acp.process.returncode == 0, acp.process.returncode
         finally:
             if "acp" in locals() and acp.process.poll() is None:
                 acp.process.kill()

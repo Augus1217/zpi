@@ -1366,3 +1366,82 @@ test "exit_plan is only advertised in plan mode when a plan approval callback is
     const unmatched = try h.unmatchedToolPatterns(unmatched_arena.allocator(), "exit_plan");
     try std.testing.expectEqual(@as(usize, 0), unmatched.len);
 }
+
+test "deny_permissions enables compatibility-mode fail-stop and auto-denies unsandboxed bash escalation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const audit_path = try std.fs.path.join(a, &.{ root, "deny-audit.jsonl" });
+    defer a.free(audit_path);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    // Compatibility mode with deny_permissions=true does NOT require --security secure
+    // or --security-policy, keeping --unattended's strict contract separate.
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .security_mode = .compatibility,
+        .audit_log = audit_path,
+        .deny_permissions = true,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "http://127.0.0.1:1/v1",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    try std.testing.expect(h.deny_permissions);
+    try std.testing.expect(!h.unattended);
+    try std.testing.expect(h.runtime.fail_stop_on_denial);
+    try std.testing.expect(h.code_bridge.fail_stop);
+    try std.testing.expect(!h.canEscalateUnsandboxedBash());
+
+    // Without audit_log in compatibility mode, fail_stop_on_denial is still enabled.
+    const h_no_audit = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .security_mode = .compatibility,
+        .deny_permissions = true,
+        .provider = "openai",
+        .model = "gpt-4o-mini",
+        .endpoint = "http://127.0.0.1:1/v1",
+        .api_key = "fixture",
+        .no_proxy = true,
+        .no_session = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h_no_audit.deinit();
+    try std.testing.expect(h_no_audit.runtime.fail_stop_on_denial);
+
+    // When OS sandbox is confined on this host, bash(unsandboxed: true) fail-stops with CapabilityDenied and audits.
+    if (h.sandbox.isConfined()) {
+        var bash_tool: ?agent.Tool = null;
+        for (h.runtime.tools) |t| {
+            if (std.mem.eql(u8, t.definition.name, "bash")) {
+                bash_tool = t;
+                break;
+            }
+        }
+        const tool = bash_tool orelse return error.MissingBashTool;
+        var tool_arena = std.heap.ArenaAllocator.init(a);
+        defer tool_arena.deinit();
+        const ta = tool_arena.allocator();
+        var args = try std.json.parseFromSlice(std.json.Value, ta, "{\"command\":\"echo nope\",\"unsandboxed\":true}", .{});
+        defer args.deinit();
+        try std.testing.expectError(error.CapabilityDenied, tool.execute(tool.context, .{
+            .allocator = ta,
+            .io = io,
+            .cwd = root,
+        }, args.value));
+        const audit = try std.Io.Dir.cwd().readFileAlloc(io, audit_path, a, .limited(64 * 1024));
+        defer a.free(audit);
+        try std.testing.expect(std.mem.indexOf(u8, audit, "\"reason\":\"permission-mode-deny\"") != null);
+    }
+}

@@ -12,6 +12,18 @@ pub const McpServer = struct {
 };
 
 pub const SubagentIsolation = enum { shared, worktree, auto };
+pub const PermissionMode = enum {
+    interactive,
+    once_only,
+    deny,
+
+    pub fn parse(raw: []const u8) ?PermissionMode {
+        if (std.mem.eql(u8, raw, "interactive")) return .interactive;
+        if (std.mem.eql(u8, raw, "once-only")) return .once_only;
+        if (std.mem.eql(u8, raw, "deny")) return .deny;
+        return null;
+    }
+};
 pub const Subcommand = enum { init, auth, models, mcp, plugin, web, sessions, completion, update };
 
 pub const Options = struct {
@@ -70,6 +82,7 @@ pub const Options = struct {
     env_isolation: ?zpi.sandbox.EnvIsolation = null,
     env_allow: std.ArrayList([]const u8) = .empty,
     subagent_isolation: ?SubagentIsolation = null,
+    permission_mode: ?PermissionMode = null,
     unattended: bool = false,
     full_access: bool = false,
     max_turns: ?usize = null,
@@ -366,6 +379,12 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
             } else return error.InvalidSubagentIsolation;
             continue;
         }
+        if (!positional_only and (std.mem.eql(u8, arg, "--permission-mode") or std.mem.startsWith(u8, arg, "--permission-mode="))) {
+            const prefix = "--permission-mode=";
+            const value = if (std.mem.eql(u8, arg, "--permission-mode")) try takeValue(args, &i) else arg[prefix.len..];
+            result.permission_mode = PermissionMode.parse(value) orelse return error.InvalidPermissionMode;
+            continue;
+        }
         if (!positional_only and std.mem.eql(u8, arg, "--unattended")) {
             result.unattended = true;
             continue;
@@ -552,6 +571,7 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
         try result.prompt.append(allocator, arg);
     }
     if (result.print_help or result.print_version) return result;
+    if (result.unattended and result.permission_mode != null and result.permission_mode.? != .deny) return error.ConflictingPermissionMode;
     if (result.full_access) {
         if (result.unattended) return error.UnattendedRequiresSecureMode;
         if (result.require_sandbox) return error.SandboxRequired;
@@ -863,4 +883,28 @@ test "CLI parses --max-turns and rejects out-of-range or non-numeric values" {
     try std.testing.expectError(error.InvalidMaxTurns, parse(std.testing.allocator, &.{ "--max-turns", "10001", "hi" }, false, false));
     try std.testing.expectError(error.InvalidMaxTurns, parse(std.testing.allocator, &.{ "--max-turns", "abc", "hi" }, false, false));
     try std.testing.expectError(error.MissingValue, parse(std.testing.allocator, &.{"--max-turns"}, false, false));
+}
+
+test "CLI parses --permission-mode and enforces unattended compatibility" {
+    const a = std.testing.allocator;
+    const acp_deny = try parse(a, &.{ "--mode", "acp", "--permission-mode", "deny" }, false, false);
+    try std.testing.expectEqual(OutputMode.acp, acp_deny.mode);
+    try std.testing.expectEqual(@as(?PermissionMode, .deny), acp_deny.permission_mode);
+
+    const acp_once = try parse(a, &.{ "--mode=acp", "--permission-mode=once-only" }, false, false);
+    try std.testing.expectEqual(@as(?PermissionMode, .once_only), acp_once.permission_mode);
+
+    var print_interactive = try parse(a, &.{ "-p", "hi", "--permission-mode", "interactive" }, false, false);
+    defer print_interactive.prompt.deinit(a);
+    try std.testing.expectEqual(@as(?PermissionMode, .interactive), print_interactive.permission_mode);
+
+    var unattended_deny = try parse(a, &.{ "--unattended", "--permission-mode", "deny", "-p", "hi" }, false, false);
+    defer unattended_deny.prompt.deinit(a);
+    try std.testing.expect(unattended_deny.unattended);
+    try std.testing.expectEqual(@as(?PermissionMode, .deny), unattended_deny.permission_mode);
+
+    try std.testing.expectError(error.InvalidPermissionMode, parse(a, &.{ "--mode", "acp", "--permission-mode", "auto" }, false, false));
+    try std.testing.expectError(error.MissingValue, parse(a, &.{ "--mode", "acp", "--permission-mode" }, false, false));
+    try std.testing.expectError(error.ConflictingPermissionMode, parse(a, &.{ "--unattended", "--permission-mode", "interactive", "-p", "hi" }, false, false));
+    try std.testing.expectError(error.ConflictingPermissionMode, parse(a, &.{ "--unattended", "--permission-mode=once-only", "-p", "hi" }, false, false));
 }

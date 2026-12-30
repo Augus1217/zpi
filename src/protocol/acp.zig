@@ -998,7 +998,7 @@ const Server = struct {
         self.mutex.unlock(self.h.io);
         self.h.approval = approveErased;
         self.h.approval_context = self;
-        if (self.options.permissions != .deny and self.options.permission_timeout_ms > 0 and !self.h.unattended) {
+        if (self.options.permissions != .deny and self.options.permission_timeout_ms > 0 and !self.h.deny_permissions) {
             self.h.setPlanApprovalCallback(self, planApprovalErased);
         }
         if (self.h.canEscalateUnsandboxedBash()) {
@@ -1210,7 +1210,7 @@ const Server = struct {
     }
 
     fn approve(self: *Server, request: zpi.security.Request) !zpi.security.ApprovalOutcome {
-        if (self.h.unattended) return .unavailable;
+        if (self.h.deny_permissions or self.options.permissions == .deny) return .unavailable;
         const outcome = self.waitPermission(
             null,
             .{ .title = @tagName(request.capability) },
@@ -1233,7 +1233,7 @@ const Server = struct {
     }
 
     fn requestPlanApproval(self: *Server, plan: []const u8, cancel_token: ?zpi.model.Cancel) !harness.plan_tools.PlanApprovalOutcome {
-        if (self.h.unattended or self.options.permissions == .deny or self.options.permission_timeout_ms == 0) return .unavailable;
+        if (self.h.deny_permissions or self.options.permissions == .deny or self.options.permission_timeout_ms == 0) return .unavailable;
         const outcome = self.waitPermission(
             cancel_token,
             .{ .title = "ExitPlanMode", .kind = "switch_mode", .status = "pending", .plan_text = plan },
@@ -1476,7 +1476,7 @@ const ShutdownReader = struct {
     }
 };
 
-pub fn run(h: *harness.Harness, interrupt: *zpi.model.Interrupt) !void {
+pub fn run(h: *harness.Harness, interrupt: *zpi.model.Interrupt, options: Options) !void {
     var in_buf: [8192]u8 = undefined;
     var out_buf: [4096]u8 = undefined;
     var stdin = std.Io.File.stdin().readerStreaming(h.io, &in_buf);
@@ -1487,9 +1487,9 @@ pub fn run(h: *harness.Harness, interrupt: *zpi.model.Interrupt) !void {
             .io = h.io,
             .cancel = h.runtime.cancel orelse interrupt.cancel(),
         };
-        return serve(h, interrupt, &reader.interface, &stdout.interface, .{});
+        return serve(h, interrupt, &reader.interface, &stdout.interface, options);
     }
-    try serve(h, interrupt, &stdin.interface, &stdout.interface, .{});
+    try serve(h, interrupt, &stdin.interface, &stdout.interface, options);
 }
 
 test "ACP tool kinds" {
