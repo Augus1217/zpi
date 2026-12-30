@@ -544,6 +544,10 @@ pub const Harness = struct {
     project_context: ?[]const u8 = null,
     /// Arena-backed default system prompt (user SYSTEM.md / APPEND_SYSTEM.md or built-in default).
     default_system_prompt: []const u8 = "",
+    /// Arena-backed prompt used to initialize fresh sessions via `/new` or RPC `new_session`.
+    new_session_system_prompt: []const u8 = "",
+    /// Active in-memory `<plugin-context>` overlay (never persisted to session.jsonl).
+    plugin_context_prompt: ?[]u8 = null,
     runtime: agent.Agent,
     sink: ?Sink = null,
     before_request: ?*const fn (*anyopaque) void = null,
@@ -708,12 +712,23 @@ pub const Harness = struct {
         for (options.append_system_prompt, additions) |input, *text| {
             text.* = try system_prompt.resolve(a, io, host_cwd, home, input);
         }
-        const user_prompts = try system_prompt.loadUserPrompts(a, io, host_cwd, home, environ.get("PI_CODING_AGENT_DIR"));
-        const default_base = user_prompts.replacement orelse activeDefaultPrompt();
-        self.default_system_prompt = if (user_prompts.append) |extra|
-            try system_prompt.compose(a, default_base, &.{extra})
-        else
-            default_base;
+        if (replacement) |rep| {
+            // Explicit --system-prompt overrides both SYSTEM.md and APPEND_SYSTEM.md:
+            // never read, validate, or persist profile prompts for this invocation.
+            self.default_system_prompt = activeDefaultPrompt();
+            const cli_base = if (rep.len == 0) activeDefaultPrompt() else rep;
+            self.new_session_system_prompt = if (additions.len > 0)
+                try system_prompt.compose(a, cli_base, additions)
+            else
+                cli_base;
+        } else {
+            const user_prompts = try system_prompt.loadUserPrompts(a, io, host_cwd, home, environ.get("PI_CODING_AGENT_DIR"));
+            self.default_system_prompt = try system_prompt.composeProfilePrompt(a, activeDefaultPrompt(), user_prompts);
+            self.new_session_system_prompt = if (additions.len > 0)
+                try system_prompt.compose(a, self.default_system_prompt, additions)
+            else
+                self.default_system_prompt;
+        }
 
         self.settings = options.settings orelse try settings_mod.load(a, io, host_cwd, environ);
         if (options.max_turns == null) self.max_turns_override = self.settings.max_turns;
@@ -901,7 +916,9 @@ pub const Harness = struct {
             .temp_dir = self.tool_set.temp_dir,
             .fail_stop = self.deny_permissions,
         };
-        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + 8);
+        const register_skill_search = skill_plan.effective_mode == .tiered;
+        const extra_builtins: usize = if (register_skill_search) 8 else 7;
+        const builtins = try a.alloc(agent.Tool, self.tool_set.tools.len + extra_builtins);
         @memcpy(builtins[0..self.tool_set.tools.len], self.tool_set.tools);
         builtins[self.tool_set.tools.len] = try plan_tools.makeTodoTool(a, &self.todo_ctx);
         builtins[self.tool_set.tools.len + 1] = try plan_tools.makeAskUserTool(a, &self.ask_ctx);
@@ -910,7 +927,9 @@ pub const Harness = struct {
         builtins[self.tool_set.tools.len + 4] = try zpi.context_store.makeReadTool(a, &self.context_store);
         builtins[self.tool_set.tools.len + 5] = try zpi.code_mode.makeCodeExecTool(a, &self.code_bridge);
         builtins[self.tool_set.tools.len + 6] = try plan_tools.makeExitPlanTool(a, &self.exit_plan_ctx);
-        builtins[self.tool_set.tools.len + 7] = try makeSkillSearchTool(a, &self.skill_search_ctx);
+        if (register_skill_search) {
+            builtins[self.tool_set.tools.len + 7] = try makeSkillSearchTool(a, &self.skill_search_ctx);
+        }
         self.subagent_tool = builtins[self.tool_set.tools.len + 2];
         var registered_tools: []const agent.Tool = builtins;
         self.native_modules = try a.alloc(zpi.native_runtime.Module, options.native_plugins.len);
@@ -1003,7 +1022,6 @@ pub const Harness = struct {
             const native = zpi.extension_tools.unwrapBuiltin(t);
             const is_exit_plan = native.builtin and std.mem.eql(u8, native.definition.name, "exit_plan");
             const is_skill_search = native.builtin and std.mem.eql(u8, native.definition.name, "skill_search");
-            if (is_skill_search and skill_plan.effective_mode != .tiered) continue;
             if (is_skill_search) has_skill_search_tool = true;
             if (!is_exit_plan) try default_list.append(a, t);
             if (isPlanModeSafeTool(native)) {
@@ -1663,6 +1681,10 @@ pub const Harness = struct {
         self.checkpoints.deinit(self.gpa);
         self.todo_store.deinit(self.gpa);
         self.context_store.deinit();
+        if (self.plugin_context_prompt) |p| {
+            self.gpa.free(p);
+            self.plugin_context_prompt = null;
+        }
         if (self.fallback_state) |fb| {
             fb.destroy(self.gpa);
             self.fallback_state = null;
@@ -1762,7 +1784,10 @@ pub const Harness = struct {
             snippet_count += 1;
         }
         if (snippet_count == 0) return;
-        try self.replaceSystemPromptUnnotified(&self.runtime, &.{combined.items});
+        const owned = try self.gpa.dupe(u8, combined.items);
+        if (self.plugin_context_prompt) |old| self.gpa.free(old);
+        self.plugin_context_prompt = owned;
+        try self.replaceSystemPromptUnnotified(&self.runtime, &.{owned});
     }
 
     pub fn hasBlockRenderer(self: *const Harness) bool {
@@ -2002,7 +2027,9 @@ pub const Harness = struct {
         try candidates.append(allocator, .{ .name = "todo", .builtin = true });
         try candidates.append(allocator, .{ .name = "ask_user", .builtin = true });
         try candidates.append(allocator, .{ .name = "exit_plan", .builtin = true });
-        try candidates.append(allocator, .{ .name = "skill_search", .builtin = true });
+        if (self.skills_prompt_summary.effective_mode == .tiered) {
+            try candidates.append(allocator, .{ .name = "skill_search", .builtin = true });
+        }
         if (self.subagent_tool) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = true });
         for (self.plugin_tools) |tool| try candidates.append(allocator, .{ .name = tool.definition.name, .builtin = false });
         for (self.native_modules[0..self.native_loaded]) |*module| {
@@ -2355,18 +2382,21 @@ pub const Harness = struct {
         staged.tool_result_filter = filterToolResultErased;
         staged.on_turn_stop = onTurnStopErased;
         staged.on_stop_validate = onStopValidateErased;
-        const history = try self.store.projectedActivePath(a);
-        for (history) |entry| {
-            if (entry.message.role != .system) continue;
-            try staged.append(entry.message);
-        }
-        if (staged.messages.items.len == 0) try staged.append(.{ .role = .system, .content = &.{.{ .text = self.default_system_prompt }} });
-        for (staged.messages.items) |message| _ = try next.appendMessage(message);
+        const fresh_base = if (self.project_context) |ctx_text|
+            try system_prompt.compose(a, self.new_session_system_prompt, &.{ctx_text})
+        else
+            self.new_session_system_prompt;
+        try staged.append(.{ .role = .system, .content = &.{.{ .text = fresh_base }} });
+        _ = try next.appendMessage(staged.messages.items[0]);
         try self.attachSkills(&staged);
         self.runtime.deinit();
         self.store.deinit();
         self.store = next;
         self.runtime = staged;
+        if (self.plugin_context_prompt) |old| {
+            self.gpa.free(old);
+            self.plugin_context_prompt = null;
+        }
         self.expireSessionGrants();
         self.usage_anchor = null;
         self.context_store.clear();
@@ -2504,6 +2534,10 @@ pub const Harness = struct {
         self.session_generation +%= 1;
         self.subagent_usage_mutex.unlock(self.io);
         installed = true;
+        if (self.plugin_context_prompt) |old| {
+            self.gpa.free(old);
+            self.plugin_context_prompt = null;
+        }
         if (!self.external_plugin_sessions) self.replacePluginScope("resume");
         try self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased });
         perf_trace.report(self.io, self.trace_perf, "resume.plugin_reconcile", phase_started);
@@ -5013,6 +5047,10 @@ pub const Harness = struct {
 
     fn rebuildRuntimeMessages(self: *Harness) !void {
         self.usage_anchor = null;
+        if (self.plugin_context_prompt) |old| {
+            self.gpa.free(old);
+            self.plugin_context_prompt = null;
+        }
         const reprojected = try self.store.projectedActivePath(self.gpa);
         defer self.gpa.free(reprojected);
         self.runtime.messages.clearRetainingCapacity();
@@ -5031,6 +5069,36 @@ pub const Harness = struct {
     pub fn attachSkills(self: *const Harness, runtime: *agent.Agent) !void {
         if (self.skills_prompt.len == 0) return;
         try self.replaceSystemPromptUnnotified(runtime, &.{self.skills_prompt});
+    }
+
+    pub fn formatSkillsPromptForChild(self: *const Harness, a: std.mem.Allocator, has_search_tool: bool) ![]u8 {
+        const res = try skills.formatPromptWithOptions(a, self.discovered_skills, .{
+            .mode = toSkillsPromptMode(self.settings.skills.prompt_mode),
+            .tiered_threshold = self.settings.skills.tiered_threshold,
+            .max_description_bytes = self.settings.skills.max_description_bytes,
+            .pinned = self.settings.skills.pinned,
+            .disabled = self.settings.skills.disabled,
+            .has_search_tool = has_search_tool,
+        });
+        return res.text;
+    }
+
+    fn persistedSystemPromptAlloc(self: *const Harness, a: std.mem.Allocator) ![]u8 {
+        const stored = try self.store.projectedActivePath(self.gpa);
+        defer self.gpa.free(stored);
+        var prior: std.ArrayList([]const u8) = .empty;
+        defer prior.deinit(a);
+        for (stored) |entry| {
+            const message = entry.message;
+            if (message.role != .system) continue;
+            if (message.system_prompt_replace) prior.clearRetainingCapacity();
+            for (message.content) |part| switch (part) {
+                .text => |text| try prior.append(a, text),
+                else => return error.UnsupportedSystemPrompt,
+            };
+        }
+        if (prior.items.len == 0) return a.dupe(u8, self.default_system_prompt);
+        return std.mem.join(a, "\n", prior.items);
     }
 
     /// Re-emit the active system prompt with extra blocks appended. Project
@@ -5053,11 +5121,22 @@ pub const Harness = struct {
         try runtime.append(.{ .role = .system, .content = &.{.{ .text = composed }}, .system_prompt_replace = true });
     }
 
-    /// Append already loaded project context to the active system prompt.
+    /// Append already loaded project context to the persisted system prompt,
+    /// then re-attach ephemeral per-invocation skill and plugin overlays in memory
+    /// so session files never capture transient skill indices.
     pub fn applyProjectContext(self: *Harness) !void {
         const text = self.project_context orelse return;
-        try self.replaceSystemPromptUnnotified(&self.runtime, &.{text});
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const persisted_base = try self.persistedSystemPromptAlloc(a);
+        const composed = try system_prompt.compose(a, persisted_base, &.{text});
+        try self.runtime.append(.{ .role = .system, .content = &.{.{ .text = composed }}, .system_prompt_replace = true });
         try agentEmitErased(self, .{ .message_appended = self.runtime.messages.items[self.runtime.messages.items.len - 1] });
+        try self.attachSkills(&self.runtime);
+        if (self.plugin_context_prompt) |plugin_ctx| {
+            try self.replaceSystemPromptUnnotified(&self.runtime, &.{plugin_ctx});
+        }
     }
 
     pub fn summarizeBranch(self: *Harness, departing: []const zpi.session.EntryView) !?[]u8 {

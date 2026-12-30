@@ -259,6 +259,23 @@ fn mcpReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: 
     });
 }
 
+fn resolvedHome(options: Options) ?[]const u8 {
+    return options.home orelse @import("platform").env.homeDir(options.environ);
+}
+
+fn doctorDefaultPrompt() []const u8 {
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        if (@import("platform").shell.Shell.native()) |sh| {
+            return switch (sh) {
+                .pwsh7 => system_prompt.default_prompt ++ " Host OS: Windows; the `bash` tool executes commands in PowerShell 7 (pwsh.exe).",
+                .git_bash => system_prompt.default_prompt ++ " Host OS: Windows; the `bash` tool executes commands in Git Bash (bash.exe).",
+                .posix => system_prompt.default_prompt,
+            };
+        } else |_| {}
+    }
+    return system_prompt.default_prompt;
+}
+
 fn skillsReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
     const project_cwd = options.cwd orelse options.host_cwd;
     var settings_arena = std.heap.ArenaAllocator.init(a);
@@ -268,7 +285,7 @@ fn skillsReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, option
     const found = skills.discoverWithOptions(a, io, .{
         .launch_cwd = options.host_cwd,
         .cwd = project_cwd,
-        .home = options.home,
+        .home = resolvedHome(options),
         .agent_dir_env = options.environ.get("PI_CODING_AGENT_DIR"),
         .settings_paths = loaded_settings.skill_paths,
         .explicit_paths = options.skills,
@@ -317,10 +334,11 @@ fn skillsReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, option
 }
 
 fn templatesReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, options: Options) !void {
+    const home = resolvedHome(options);
     const base = prompt_templates.discover(a, io, .{
         .launch_cwd = options.host_cwd,
         .project_cwd = options.cwd orelse options.host_cwd,
-        .home = options.home,
+        .home = home,
         .agent_dir = options.environ.get("PI_CODING_AGENT_DIR"),
         .paths = options.prompt_templates,
         .defaults = true,
@@ -333,7 +351,7 @@ fn templatesReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, opt
     const found = if (trust) try prompt_templates.discover(a, io, .{
         .launch_cwd = options.host_cwd,
         .project_cwd = options.cwd orelse options.host_cwd,
-        .home = options.home,
+        .home = home,
         .agent_dir = options.environ.get("PI_CODING_AGENT_DIR"),
         .paths = options.prompt_templates,
         .defaults = true,
@@ -353,13 +371,20 @@ fn promptReport(io: std.Io, a: std.mem.Allocator, writer: *std.Io.Writer, option
         arena.allocator(),
         io,
         options.host_cwd,
-        options.home,
+        resolvedHome(options),
         options.environ.get("PI_CODING_AGENT_DIR"),
     ) catch |err| {
         try writer.print("  prompt:   invalid ({s})\n", .{@errorName(err)});
         warnings.* += 1;
         return;
     };
+    if (loaded.replacement != null or loaded.append != null) {
+        _ = system_prompt.composeProfilePrompt(arena.allocator(), doctorDefaultPrompt(), loaded) catch |err| {
+            try writer.print("  prompt:   invalid ({s})\n", .{@errorName(err)});
+            warnings.* += 1;
+            return;
+        };
+    }
     if (loaded.replacement) |rep| {
         if (loaded.append) |app| {
             try writer.print("  prompt:   custom SYSTEM.md ({d} B) + APPEND_SYSTEM.md ({d} B)\n", .{ rep.len, app.len });
@@ -563,4 +588,36 @@ test "endpoint shape never includes host or path" {
     try std.testing.expectEqualStrings("https scheme", endpointShape("https://secret.example/v1/chat"));
     try std.testing.expectEqualStrings("http scheme", endpointShape("http://127.0.0.1:1234/v1"));
     try std.testing.expectEqualStrings("custom scheme", endpointShape("unix:/run/socket"));
+}
+
+test "promptReport rejects combined SYSTEM.md and APPEND_SYSTEM.md over 1 MiB" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(io, "agent");
+    const chunk = try a.alloc(u8, 600_000);
+    defer a.free(chunk);
+    @memset(chunk, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/SYSTEM.md", .data = chunk });
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/APPEND_SYSTEM.md", .data = chunk });
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var warnings: usize = 0;
+    try promptReport(io, a, &out.writer, .{
+        .host_cwd = root,
+        .home = null,
+        .environ = &env,
+    }, &warnings);
+    try std.testing.expectEqual(@as(usize, 1), warnings);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "invalid (SystemPromptTooLarge)") != null);
 }

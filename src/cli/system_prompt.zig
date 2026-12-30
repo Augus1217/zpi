@@ -126,6 +126,16 @@ pub fn compose(a: std.mem.Allocator, base: []const u8, additions: []const []cons
     }
     return out.toOwnedSlice(a);
 }
+
+/// Compose the active profile's `SYSTEM.md` and `APPEND_SYSTEM.md` against
+/// `base_default`, enforcing the same `max_bytes` limit across runtime and doctor.
+pub fn composeProfilePrompt(a: std.mem.Allocator, base_default: []const u8, user: UserPrompts) ![]u8 {
+    const base = user.replacement orelse base_default;
+    if (user.append) |extra| {
+        return compose(a, base, &.{extra});
+    }
+    return compose(a, base, &.{});
+}
 fn isStatSafePath(path: []const u8) bool {
     if (path.len == 0 or path.len >= std.fs.max_path_bytes) return false;
     var it = std.mem.splitScalar(u8, path, std.fs.path.sep);
@@ -265,4 +275,20 @@ test "user SYSTEM.md and APPEND_SYSTEM.md load from agent dir with validation" {
     const too_big = try std.fs.path.join(a, &.{ root, "too-big" });
     defer a.free(too_big);
     try std.testing.expectError(error.SystemPromptTooLarge, loadUserPrompts(a, io, root, root, too_big));
+
+    // Combined size overflow: two 600 KB files and default + 1 MiB APPEND_SYSTEM.md.
+    const half_plus = try a.alloc(u8, 600_000);
+    defer a.free(half_plus);
+    @memset(half_plus, 'b');
+    try std.testing.expectError(error.SystemPromptTooLarge, composeProfilePrompt(a, default_prompt, .{
+        .replacement = half_plus,
+        .append = half_plus,
+    }));
+    const full_limit = try a.alloc(u8, max_bytes);
+    defer a.free(full_limit);
+    @memset(full_limit, 'c');
+    try std.testing.expectError(error.SystemPromptTooLarge, composeProfilePrompt(a, default_prompt, .{
+        .replacement = null,
+        .append = full_limit,
+    }));
 }

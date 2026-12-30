@@ -578,6 +578,7 @@ pub fn build(b: *std.Build) void {
     const plugin_manifest_tests = b.addTest(.{ .name = "plugin-manifest-tests", .root_module = plugin_manifest });
     const plugin_tests = b.addTest(.{ .name = "plugin-tests", .root_module = plugins });
     const context_files_tests = b.addTest(.{ .name = "context-files-tests", .root_module = context_files });
+    const system_prompt_tests = b.addTest(.{ .name = "system-prompt-tests", .root_module = system_prompt });
     const error_hint_tests = b.addTest(.{ .name = "error-hint-tests", .root_module = error_hint });
     const audit_tests = b.addTest(.{ .name = "audit-tests", .root_module = audit });
     const tui_tests = b.addTest(.{ .name = "tui-tests", .root_module = tui });
@@ -850,6 +851,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(plugin_manifest_tests).step);
     test_step.dependOn(&b.addRunArtifact(plugin_tests).step);
     test_step.dependOn(&b.addRunArtifact(context_files_tests).step);
+    test_step.dependOn(&b.addRunArtifact(system_prompt_tests).step);
     test_step.dependOn(&b.addRunArtifact(error_hint_tests).step);
     test_step.dependOn(&b.addRunArtifact(worker_tests).step);
     test_step.dependOn(&b.addRunArtifact(acp_sdk_tests).step);
@@ -1080,6 +1082,7 @@ pub fn build(b: *std.Build) void {
     test_binaries.dependOn(&b.addInstallArtifact(plugin_manifest_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(plugin_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(context_files_tests, .{}).step);
+    test_binaries.dependOn(&b.addInstallArtifact(system_prompt_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(error_hint_tests, .{}).step);
     test_binaries.dependOn(&b.addInstallArtifact(audit_tests, .{}).step);
     if (tui_mode == .native) test_binaries.dependOn(&b.addInstallArtifact(tui_tests, .{}).step);

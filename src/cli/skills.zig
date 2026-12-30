@@ -18,6 +18,7 @@ pub const Skill = struct {
     path: []const u8,
     base_dir: []const u8,
     source_label: []const u8 = "user",
+    explicit: bool = false,
     disable_model_invocation: bool = false,
     user_invocable: bool = true,
     argument_hint: ?[]const u8 = null,
@@ -54,6 +55,7 @@ pub const PromptSummary = struct {
     total_visible: usize = 0,
     hot_count: usize = 0,
     cold_count: usize = 0,
+    has_search_tool: bool = false,
 };
 
 pub const PromptResult = struct {
@@ -113,7 +115,7 @@ pub fn discoverWithOptions(a: std.mem.Allocator, io: std.Io, opts: DiscoverOptio
     if (opts.enabled and opts.home != null) {
         const agents_dir = try std.fs.path.join(a, &.{ opts.home.?, ".agents", "skills" });
         defer a.free(agents_dir);
-        try scanDirectory(a, io, agents_dir, "user:.agents", 0, &remaining, &visited, &result);
+        try scanDirectory(a, io, agents_dir, "user:.agents", false, 0, &remaining, &visited, &result);
     }
     if (opts.enabled and ((opts.agent_dir_env != null and opts.agent_dir_env.?.len > 0) or opts.home != null)) {
         if (opts.agent_dir_env) |raw| if (raw.len > 0 and (!std.unicode.utf8ValidateSlice(raw) or std.mem.indexOfScalar(u8, raw, 0) != null)) return error.InvalidSkillPath;
@@ -121,7 +123,7 @@ pub fn discoverWithOptions(a: std.mem.Allocator, io: std.Io, opts: DiscoverOptio
         defer a.free(agent_dir);
         const skills_dir = try std.fs.path.join(a, &.{ agent_dir, "skills" });
         defer a.free(skills_dir);
-        try scanDirectory(a, io, skills_dir, "user:.zpi", 0, &remaining, &visited, &result);
+        try scanDirectory(a, io, skills_dir, "user:.zpi", false, 0, &remaining, &visited, &result);
     }
     if (opts.enabled and opts.discover_external and opts.home != null) {
         const extra_user_roots = [_]struct { rel: []const []const u8, label: []const u8 }{
@@ -132,7 +134,7 @@ pub fn discoverWithOptions(a: std.mem.Allocator, io: std.Io, opts: DiscoverOptio
         for (extra_user_roots) |root_spec| {
             const dir_path = try std.fs.path.join(a, root_spec.rel);
             defer a.free(dir_path);
-            try scanDirectory(a, io, dir_path, root_spec.label, 0, &remaining, &visited, &result);
+            try scanDirectory(a, io, dir_path, root_spec.label, false, 0, &remaining, &visited, &result);
         }
     }
     if (opts.enabled) {
@@ -143,9 +145,9 @@ pub fn discoverWithOptions(a: std.mem.Allocator, io: std.Io, opts: DiscoverOptio
             defer a.free(path);
             const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch continue;
             if (stat.kind == .directory) {
-                try scanDirectory(a, io, path, "settings", 0, &remaining, &visited, &result);
+                try scanDirectory(a, io, path, "settings", false, 0, &remaining, &visited, &result);
             } else if (stat.kind == .file and std.mem.eql(u8, std.fs.path.basename(path), "SKILL.md")) {
-                try addFile(a, io, path, "settings", &result);
+                try addFile(a, io, path, "settings", false, &result);
             }
         }
     }
@@ -156,14 +158,19 @@ pub fn discoverWithOptions(a: std.mem.Allocator, io: std.Io, opts: DiscoverOptio
             for (spec.rel, 0..) |seg, i| parts[i + 1] = seg;
             const dir_path = try std.fs.path.join(a, parts[0 .. spec.rel.len + 1]);
             defer a.free(dir_path);
-            try scanDirectory(a, io, dir_path, spec.label, 0, &remaining, &visited, &result);
+            try scanDirectory(a, io, dir_path, spec.label, false, 0, &remaining, &visited, &result);
         }
     }
 
-    if (opts.enabled) {
+    if (opts.enabled and opts.explicit_paths.len > 0) {
+        var explicit_visited: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var it = explicit_visited.keyIterator();
+            while (it.next()) |k| a.free(k.*);
+            explicit_visited.deinit(a);
+        }
         for (opts.explicit_paths) |raw| {
             if (raw.len == 0 or std.mem.indexOfScalar(u8, raw, 0) != null or !std.unicode.utf8ValidateSlice(raw)) return error.InvalidSkillPath;
-            if (result.items.len >= max_skills) return error.TooManySkills;
             const path = try resolvePath(a, opts.cwd, opts.home, raw);
             defer a.free(path);
             const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
@@ -171,11 +178,10 @@ pub fn discoverWithOptions(a: std.mem.Allocator, io: std.Io, opts: DiscoverOptio
                 else => return err,
             };
             if (stat.kind == .directory) {
-                try scanDirectory(a, io, path, "explicit", 0, &remaining, &visited, &result);
+                try scanDirectory(a, io, path, "explicit", true, 0, &remaining, &explicit_visited, &result);
             } else if (stat.kind == .file) {
                 if (std.mem.eql(u8, std.fs.path.basename(path), "SKILL.md")) {
-                    if (result.items.len >= max_skills) return error.TooManySkills;
-                    try addFile(a, io, path, "explicit", &result);
+                    try addFile(a, io, path, "explicit", true, &result);
                 } else {
                     return error.SkillPathNotSkillFile;
                 }
@@ -546,7 +552,8 @@ pub fn isPinned(skill: Skill, pinned: []const []const u8) bool {
 }
 
 pub fn isHotSkill(skill: Skill, pinned: []const []const u8) bool {
-    return isPinned(skill, pinned) or
+    return skill.explicit or
+        isPinned(skill, pinned) or
         std.mem.startsWith(u8, skill.source_label, "project:") or
         std.mem.eql(u8, skill.source_label, "explicit");
 }
@@ -557,7 +564,7 @@ pub fn classifyPrompt(skill_list: []const Skill, opts: PromptOptions) PromptSumm
         if (!isDisabled(skill, opts.disabled)) visible += 1;
     }
     if (visible == 0 or opts.mode == .off) {
-        return .{ .effective_mode = .off, .total_visible = visible, .hot_count = 0, .cold_count = 0 };
+        return .{ .effective_mode = .off, .total_visible = visible, .hot_count = 0, .cold_count = 0, .has_search_tool = false };
     }
     const effective: EffectivePromptMode = switch (opts.mode) {
         .off => .off,
@@ -571,6 +578,7 @@ pub fn classifyPrompt(skill_list: []const Skill, opts: PromptOptions) PromptSumm
             .total_visible = visible,
             .hot_count = visible,
             .cold_count = 0,
+            .has_search_tool = false,
         };
     }
     var hot: usize = 0;
@@ -582,6 +590,7 @@ pub fn classifyPrompt(skill_list: []const Skill, opts: PromptOptions) PromptSumm
         .total_visible = visible,
         .hot_count = hot,
         .cold_count = visible - hot,
+        .has_search_tool = opts.has_search_tool,
     };
 }
 
@@ -661,16 +670,45 @@ fn appendSkillXml(a: std.mem.Allocator, out: *std.ArrayList(u8), skill: Skill, m
     try out.appendSlice(a, "  </skill>\n");
 }
 
+fn xmlEscapedLen(byte: u8) usize {
+    return switch (byte) {
+        '&' => 5,
+        '<' => 4,
+        '>' => 4,
+        '"' => 6,
+        '\'' => 6,
+        else => 1,
+    };
+}
+
 fn appendTruncatedDescriptionXml(a: std.mem.Allocator, out: *std.ArrayList(u8), desc: []const u8, max_bytes: u16) !void {
-    const limit: usize = if (max_bytes == 0) desc.len else @intCast(max_bytes);
-    if (desc.len <= limit) {
+    if (max_bytes == 0) {
         try escapeXml(a, out, desc);
         return;
     }
-    const body_limit = if (limit > 3) limit - 3 else limit;
-    const clipped = std.mem.trimEnd(u8, clipUtf8(desc, body_limit), " \t\r\n");
+    const limit: usize = @intCast(max_bytes);
+    var total_escaped: usize = 0;
+    for (desc) |byte| total_escaped += xmlEscapedLen(byte);
+    if (total_escaped <= limit) {
+        try escapeXml(a, out, desc);
+        return;
+    }
+    const add_ellipsis = limit > 3;
+    const body_budget = if (add_ellipsis) limit - 3 else limit;
+    var used: usize = 0;
+    var cut: usize = 0;
+    while (cut < desc.len) {
+        const cp_len = std.unicode.utf8ByteSequenceLength(desc[cut]) catch 1;
+        const next = @min(cut + cp_len, desc.len);
+        var cp_escaped: usize = 0;
+        for (desc[cut..next]) |byte| cp_escaped += xmlEscapedLen(byte);
+        if (used + cp_escaped > body_budget) break;
+        used += cp_escaped;
+        cut = next;
+    }
+    const clipped = std.mem.trimEnd(u8, desc[0..cut], " \t\r\n");
     try escapeXml(a, out, clipped);
-    if (limit > 3) try out.appendSlice(a, "...");
+    if (add_ellipsis) try out.appendSlice(a, "...");
 }
 
 pub fn searchSkillsAlloc(
@@ -786,12 +824,13 @@ fn scanDirectory(
     io: std.Io,
     directory: []const u8,
     source_label: []const u8,
+    promote_explicit: bool,
     depth: usize,
     remaining: *usize,
     visited: *std.StringHashMapUnmanaged(void),
     result: *std.ArrayList(Skill),
 ) !void {
-    if (depth > max_depth or result.items.len >= max_skills or remaining.* == 0) return;
+    if (depth > max_depth or (!promote_explicit and result.items.len >= max_skills) or remaining.* == 0) return;
 
     const canon_z = std.Io.Dir.cwd().realPathFileAlloc(io, directory, a) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
@@ -811,7 +850,7 @@ fn scanDirectory(
     while (remaining.* > 0) {
         const entry = (try iterator.next(io)) orelse break;
         remaining.* -= 1;
-        if (result.items.len >= max_skills) break;
+        if (!promote_explicit and result.items.len >= max_skills) break;
         if (entry.name.len > 0 and entry.name[0] == '.') continue;
         if (std.mem.eql(u8, entry.name, "node_modules")) continue;
         const child = try std.fs.path.join(a, &.{ directory, entry.name });
@@ -824,14 +863,14 @@ fn scanDirectory(
         else
             entry.kind;
         if (kind == .file and std.mem.eql(u8, entry.name, "SKILL.md")) {
-            try addFile(a, io, child, source_label, result);
+            try addFile(a, io, child, source_label, promote_explicit, result);
         } else if (kind == .directory) {
-            try scanDirectory(a, io, child, source_label, depth + 1, remaining, visited, result);
+            try scanDirectory(a, io, child, source_label, promote_explicit, depth + 1, remaining, visited, result);
         }
     }
 }
 
-fn addFile(a: std.mem.Allocator, io: std.Io, path: []const u8, source_label: []const u8, result: *std.ArrayList(Skill)) !void {
+fn addFile(a: std.mem.Allocator, io: std.Io, path: []const u8, source_label: []const u8, promote_explicit: bool, result: *std.ArrayList(Skill)) !void {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_skill_bytes + 1)) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => return,
@@ -843,7 +882,12 @@ fn addFile(a: std.mem.Allocator, io: std.Io, path: []const u8, source_label: []c
         else => return,
     }) orelse return;
     defer parsed.deinit(a);
-    for (result.items) |existing| if (std.mem.eql(u8, existing.name, parsed.name)) return;
+    for (result.items) |*existing| {
+        if (std.mem.eql(u8, existing.name, parsed.name)) {
+            if (promote_explicit) existing.explicit = true;
+            return;
+        }
+    }
     if (result.items.len >= max_skills) return error.TooManySkills;
     const owned_path = try a.dupe(u8, path);
     errdefer a.free(owned_path);
@@ -884,6 +928,7 @@ fn addFile(a: std.mem.Allocator, io: std.Io, path: []const u8, source_label: []c
         .path = owned_path,
         .base_dir = base,
         .source_label = owned_source,
+        .explicit = promote_explicit,
         .disable_model_invocation = parsed.disabled,
         .user_invocable = parsed.user_invocable,
         .argument_hint = arg_hint,
@@ -1673,4 +1718,61 @@ test "skills tiered disclosure, discoverExternal gate, UTF-8 description truncat
     try std.testing.expectEqual(@as(usize, 2), list_hits.len);
     try std.testing.expectEqual(@as(usize, 0), list_hits[0].index);
     try std.testing.expectEqual(@as(usize, 1), list_hits[1].index);
+
+    // 6. Explicit promotion of already-discovered installed skills (both dir and SKILL.md path).
+    try tmp.dir.createDirPath(io, "home/.zpi/agent/skills/installed-alpha");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.zpi/agent/skills/installed-alpha/SKILL.md",
+        .data = "---\nname: installed-alpha\ndescription: Already installed user skill.\n---\nBody\n",
+    });
+    const alpha_dir = try std.fs.path.join(a, &.{ home, ".zpi", "agent", "skills", "installed-alpha" });
+    defer a.free(alpha_dir);
+    const alpha_file = try std.fs.path.join(a, &.{ alpha_dir, "SKILL.md" });
+    defer a.free(alpha_file);
+
+    for ([_][]const u8{ alpha_dir, alpha_file }) |explicit_target| {
+        const promoted = try discoverWithOptions(a, io, .{
+            .launch_cwd = root,
+            .cwd = root,
+            .home = home,
+            .agent_dir_env = null,
+            .explicit_paths = &.{explicit_target},
+            .discover_external = false,
+        });
+        defer freeSkills(a, promoted);
+        try std.testing.expectEqual(@as(usize, 2), promoted.len);
+        const prom_res = try formatPromptWithOptions(a, promoted, .{
+            .mode = .tiered,
+            .has_search_tool = true,
+        });
+        defer a.free(prom_res.text);
+        try std.testing.expectEqual(@as(usize, 1), prom_res.summary.hot_count);
+        try std.testing.expectEqual(@as(usize, 1), prom_res.summary.cold_count);
+        try std.testing.expect(prom_res.summary.has_search_tool);
+        try std.testing.expect(std.mem.indexOf(u8, prom_res.text, "<name>installed-alpha</name>") != null);
+    }
+
+    // 7. XML-escaped description byte cap: 32 '&' chars must not exceed 32 bytes inside <description>.
+    const amp_skill = [_]Skill{.{
+        .name = "amp-test",
+        .description = "&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&",
+        .path = "/u/amp-test/SKILL.md",
+        .base_dir = "/u/amp-test",
+        .source_label = "user:.zpi",
+    }};
+    const amp_res = try formatPromptWithOptions(a, &amp_skill, .{
+        .mode = .full,
+        .max_description_bytes = 32,
+        .has_search_tool = true,
+    });
+    defer a.free(amp_res.text);
+    try std.testing.expect(!amp_res.summary.has_search_tool);
+    const open_tag = "<description>";
+    const close_tag = "</description>";
+    const d_start = std.mem.indexOf(u8, amp_res.text, open_tag).? + open_tag.len;
+    const d_end = std.mem.indexOf(u8, amp_res.text, close_tag).?;
+    const emitted_desc = amp_res.text[d_start..d_end];
+    try std.testing.expect(emitted_desc.len <= 32);
+    try std.testing.expect(std.mem.endsWith(u8, emitted_desc, "..."));
+    try std.testing.expectEqualStrings("&amp;&amp;&amp;&amp;&amp;...", emitted_desc);
 }

@@ -52,6 +52,52 @@ pub const ChildCompactor = struct {
     }
 };
 
+pub fn findInheritableSkillSearchTool(parent_tools: []const agent.Tool, tool_filter: ?[]const []const u8) ?agent.Tool {
+    for (parent_tools) |parent_tool| {
+        const native = zpi.extension_tools.unwrapBuiltin(parent_tool);
+        if (!native.builtin or !std.mem.eql(u8, native.definition.name, "skill_search")) continue;
+        if (tool_filter) |allowed| {
+            var listed = false;
+            for (allowed) |name| {
+                if (std.mem.eql(u8, name, "skill_search")) {
+                    listed = true;
+                    break;
+                }
+            }
+            if (!listed) return null;
+        }
+        return native;
+    }
+    return null;
+}
+
+pub fn buildChildSystemPromptForFilteredSearch(
+    a: std.mem.Allocator,
+    parent_messages: []const zpi.model.Message,
+    parent_skills_prompt: []const u8,
+    fallback_skills_prompt: []const u8,
+) ![]u8 {
+    const projected = try zpi.model.projectSystemPrompt(a, parent_messages);
+    defer a.free(projected);
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(a);
+    for (projected) |message| {
+        if (message.role != .system) continue;
+        for (message.content) |part| {
+            if (part == .text) try parts.append(a, part.text);
+        }
+    }
+    const joined = try std.mem.join(a, "\n", parts.items);
+    if (parent_skills_prompt.len == 0) return joined;
+    const pos = std.mem.indexOf(u8, joined, parent_skills_prompt) orelse return joined;
+    defer a.free(joined);
+    return std.mem.concat(a, u8, &.{
+        joined[0..pos],
+        fallback_skills_prompt,
+        joined[pos + parent_skills_prompt.len ..],
+    });
+}
+
 pub fn runChild(
     self: anytype,
     ctx: agent.ToolContext,
@@ -135,6 +181,11 @@ pub fn runChild(
                 break;
             }
         }
+    }
+    var child_has_skill_search = false;
+    if (findInheritableSkillSearchTool(self.all_enabled_tools, tool_filter)) |skill_search_tool| {
+        try enabled.append(ctx.allocator, skill_search_tool);
+        child_has_skill_search = true;
     }
     if (!request.read_only and (request.include_mcp or request.include_skills)) {
         for (self.all_enabled_tools) |parent_tool| {
@@ -259,10 +310,27 @@ pub fn runChild(
     }
 
     if (!resumed_child) {
-        for (self.runtime.messages.items) |message| {
-            if (message.role == .system) {
-                try child.append(message);
-                if (child_store) |*cs| _ = try cs.appendMessage(message);
+        if (self.skills_prompt_summary.effective_mode == .tiered and
+            self.skills_prompt_summary.has_search_tool and
+            !child_has_skill_search and
+            self.skills_prompt.len > 0)
+        {
+            const fallback_skills = try self.formatSkillsPromptForChild(ctx.allocator, false);
+            const rewritten = try buildChildSystemPromptForFilteredSearch(
+                ctx.allocator,
+                self.runtime.messages.items,
+                self.skills_prompt,
+                fallback_skills,
+            );
+            const sys_msg: zpi.model.Message = .{ .role = .system, .content = &.{.{ .text = rewritten }} };
+            try child.append(sys_msg);
+            if (child_store) |*cs| _ = try cs.appendMessage(sys_msg);
+        } else {
+            for (self.runtime.messages.items) |message| {
+                if (message.role == .system) {
+                    try child.append(message);
+                    if (child_store) |*cs| _ = try cs.appendMessage(message);
+                }
             }
         }
         if (request.system_prompt) |extra_sys| {

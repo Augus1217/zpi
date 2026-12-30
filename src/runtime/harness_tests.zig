@@ -2,6 +2,7 @@
 const std = @import("std");
 const zpi = @import("zpi");
 const harness_mod = @import("harness.zig");
+const harness_child = @import("harness_child.zig");
 const Harness = harness_mod.Harness;
 const Event = harness_mod.Event;
 const Api = harness_mod.Api;
@@ -1737,5 +1738,269 @@ test "tiered skill disclosure switches by threshold, exposes skill_search across
         const expanded = (try @import("skills").expandCommand(a, io, "/skill:beta-cold check", h.discovered_skills)).?;
         defer a.free(expanded);
         try std.testing.expect(std.mem.indexOf(u8, expanded, "Beta instructions.") != null);
+    }
+}
+
+test "codex regressions: explicit system-prompt skips profile files, newSession uses current profile, project context excludes skills, and subagent/unmatched skill_search" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+    try tmp.dir.createDirPath(io, "agent/skills/alpha");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/skills/alpha/SKILL.md",
+        .data = "---\nname: alpha\ndescription: Alpha cold skill.\n---\nAlpha body.\n",
+    });
+    try tmp.dir.createDirPath(io, "agent/skills/beta");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/skills/beta/SKILL.md",
+        .data = "---\nname: beta\ndescription: Beta cold skill.\n---\nBeta body.\n",
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    const projectSystem = struct {
+        fn text(alloc: std.mem.Allocator, h: *const Harness) ![]u8 {
+            const projected = try zpi.model.projectSystemPrompt(alloc, h.runtime.messages.items);
+            defer alloc.free(projected);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(alloc);
+            for (projected) |msg| {
+                if (msg.role != .system) continue;
+                for (msg.content) |part| {
+                    if (part == .text) {
+                        if (out.items.len > 0) try out.append(alloc, '\n');
+                        try out.appendSlice(alloc, part.text);
+                    }
+                }
+            }
+            return out.toOwnedSlice(alloc);
+        }
+    }.text;
+
+    // 1. P1: Malformed SYSTEM.md does NOT block --system-prompt "" or explicit override,
+    //    and valid SYSTEM.md never leaks into runtime.messages or session.jsonl when overridden.
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/SYSTEM.md", .data = "corrupt\x00prompt" });
+    {
+        const h_reset = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .system_prompt = "",
+            .no_proxy = true,
+            .no_session = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_reset.deinit();
+        const s = try projectSystem(a, h_reset);
+        defer a.free(s);
+        try std.testing.expect(std.mem.indexOf(u8, s, "You are a coding assistant.") != null);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/SYSTEM.md", .data = "SECRET_PROFILE_SENTINEL" });
+    const override_sess = try std.fs.path.join(a, &.{ root, "override.jsonl" });
+    defer a.free(override_sess);
+    {
+        const h_over = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .session = override_sess,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .system_prompt = "CLI override base",
+            .no_proxy = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_over.deinit();
+        for (h_over.runtime.messages.items) |m| {
+            for (m.content) |part| if (part == .text) {
+                try std.testing.expect(std.mem.indexOf(u8, part.text, "SECRET_PROFILE_SENTINEL") == null);
+            };
+        }
+        try h_over.store.ensureMaterialized();
+        const disk = try std.Io.Dir.cwd().readFileAlloc(io, override_sess, a, .limited(64 * 1024));
+        defer a.free(disk);
+        try std.testing.expect(std.mem.indexOf(u8, disk, "SECRET_PROFILE_SENTINEL") == null);
+    }
+
+    // 2. P2: Resuming a session with old SYSTEM.md keeps old prompt, while newSession() uses current profile SYSTEM.md.
+    const evolve_sess = try std.fs.path.join(a, &.{ root, "evolve.jsonl" });
+    defer a.free(evolve_sess);
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/SYSTEM.md", .data = "Old profile v1" });
+    {
+        const h1 = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .session = evolve_sess,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h1.deinit();
+        try h1.store.ensureMaterialized();
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/SYSTEM.md", .data = "Current profile v2" });
+    {
+        const h2 = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .session = evolve_sess,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h2.deinit();
+        const resumed_sys = try projectSystem(a, h2);
+        defer a.free(resumed_sys);
+        try std.testing.expectEqualStrings("Old profile v1", resumed_sys);
+
+        _ = try h2.newSession();
+        const fresh_sys = try projectSystem(a, h2);
+        defer a.free(fresh_sys);
+        try std.testing.expectEqualStrings("Current profile v2", fresh_sys);
+    }
+
+    // 3. P2: applyProjectContext() persists project context WITHOUT capturing tiered skill overlays,
+    //    so restarting with promptMode "off" leaves zero <other_skills> or skill_search text.
+    const ctx_sess = try std.fs.path.join(a, &.{ root, "project-ctx.jsonl" });
+    defer a.free(ctx_sess);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/settings.json",
+        .data = "{\"skills\":{\"promptMode\":\"tiered\"}}",
+    });
+    {
+        const h_tiered = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .session = ctx_sess,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_tiered.deinit();
+        h_tiered.setProjectContext("<project-context>PROJECT_SENTINEL</project-context>");
+        try h_tiered.applyProjectContext();
+        try h_tiered.store.ensureMaterialized();
+
+        // Runtime has both project context and tiered skills; session file has ONLY project context.
+        const rt_sys = try projectSystem(a, h_tiered);
+        defer a.free(rt_sys);
+        try std.testing.expect(std.mem.indexOf(u8, rt_sys, "PROJECT_SENTINEL") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rt_sys, "<other_skills") != null);
+
+        const disk = try std.Io.Dir.cwd().readFileAlloc(io, ctx_sess, a, .limited(128 * 1024));
+        defer a.free(disk);
+        try std.testing.expect(std.mem.indexOf(u8, disk, "PROJECT_SENTINEL") != null);
+        try std.testing.expect(std.mem.indexOf(u8, disk, "<available_skills") == null);
+        try std.testing.expect(std.mem.indexOf(u8, disk, "<other_skills") == null);
+        try std.testing.expect(std.mem.indexOf(u8, disk, "skill_search") == null);
+
+        // 4. P2: Subagent inherits skill_search when unfiltered / explicitly listed,
+        //    and rewrites the tiered prompt cleanly when filtered out.
+        try std.testing.expect(harness_child.findInheritableSkillSearchTool(h_tiered.all_enabled_tools, null) != null);
+        const allow_search = [_][]const u8{ "read", "skill_search" };
+        try std.testing.expect(harness_child.findInheritableSkillSearchTool(h_tiered.all_enabled_tools, &allow_search) != null);
+        const only_read = [_][]const u8{"read"};
+        try std.testing.expect(harness_child.findInheritableSkillSearchTool(h_tiered.all_enabled_tools, &only_read) == null);
+
+        const fallback_skills = try h_tiered.formatSkillsPromptForChild(a, false);
+        defer a.free(fallback_skills);
+        const child_sys = try harness_child.buildChildSystemPromptForFilteredSearch(
+            a,
+            h_tiered.runtime.messages.items,
+            h_tiered.skills_prompt,
+            fallback_skills,
+        );
+        defer a.free(child_sys);
+        try std.testing.expect(std.mem.indexOf(u8, child_sys, "PROJECT_SENTINEL") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child_sys, "<other_skills") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child_sys, "/skill:<name>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child_sys, "skill_search") == null);
+
+        // 5. P2: unmatchedToolPatterns matches skill_search when tiered is active.
+        var um_arena = std.heap.ArenaAllocator.init(a);
+        defer um_arena.deinit();
+        const um_tiered = try h_tiered.unmatchedToolPatterns(um_arena.allocator(), "skill_search");
+        try std.testing.expectEqual(@as(usize, 0), um_tiered.len);
+    }
+
+    // Resume the same session with promptMode: "off": no stale <other_skills> or skill_search,
+    // and unmatchedToolPatterns flags skill_search as unmatched.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/settings.json",
+        .data = "{\"skills\":{\"promptMode\":\"off\"}}",
+    });
+    {
+        const h_off = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .session = ctx_sess,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_off.deinit();
+        const sys_off = try projectSystem(a, h_off);
+        defer a.free(sys_off);
+        try std.testing.expect(std.mem.indexOf(u8, sys_off, "PROJECT_SENTINEL") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sys_off, "<other_skills") == null);
+        try std.testing.expect(std.mem.indexOf(u8, sys_off, "skill_search") == null);
+
+        var um_arena = std.heap.ArenaAllocator.init(a);
+        defer um_arena.deinit();
+        const um_off = try h_off.unmatchedToolPatterns(um_arena.allocator(), "skill_search");
+        try std.testing.expectEqual(@as(usize, 1), um_off.len);
+        try std.testing.expectEqualStrings("skill_search", um_off[0]);
+    }
+
+    // 6. P3: /skills status accurately reports skill_search disabled when excluded in tiered mode.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/settings.json",
+        .data = "{\"skills\":{\"promptMode\":\"tiered\"}}",
+    });
+    {
+        const h_excl = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .exclude_tools = "skill_search",
+            .no_proxy = true,
+            .no_session = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_excl.deinit();
+        try std.testing.expect(!h_excl.skills_prompt_summary.has_search_tool);
+        const status = try h_excl.formatSkillsStatusAlloc(a);
+        defer a.free(status);
+        try std.testing.expect(std.mem.indexOf(u8, status, "skill_search disabled") != null);
+        try std.testing.expect(std.mem.indexOf(u8, status, "via skill_search") == null);
     }
 }

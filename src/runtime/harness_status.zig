@@ -32,15 +32,23 @@ pub fn formatSkillsStatusAlloc(self: anytype, a: std.mem.Allocator) ![]u8 {
     const summary = self.skills_prompt_summary;
     switch (summary.effective_mode) {
         .full => try out.print(a, "Loaded skills ({d}) [prompt: full]:\n", .{self.discovered_skills.len}),
-        .tiered => try out.print(a, "Loaded skills ({d}) [prompt: tiered — {d} hot, {d} cold via skill_search]:\n", .{
-            self.discovered_skills.len,
-            summary.hot_count,
-            summary.cold_count,
-        }),
+        .tiered => if (summary.has_search_tool)
+            try out.print(a, "Loaded skills ({d}) [prompt: tiered — {d} hot, {d} cold via skill_search]:\n", .{
+                self.discovered_skills.len,
+                summary.hot_count,
+                summary.cold_count,
+            })
+        else
+            try out.print(a, "Loaded skills ({d}) [prompt: tiered — {d} hot, {d} cold; skill_search disabled]:\n", .{
+                self.discovered_skills.len,
+                summary.hot_count,
+                summary.cold_count,
+            }),
         .off => try out.print(a, "Loaded skills ({d}) [prompt: off]:\n", .{self.discovered_skills.len}),
     }
     for (self.discovered_skills) |sk| {
         try out.print(a, "  • {s}  [{s}", .{ sk.name, sk.source_label });
+        if (sk.explicit and !std.mem.eql(u8, sk.source_label, "explicit")) try out.appendSlice(a, ", explicit");
         if (sk.disable_model_invocation) {
             try out.appendSlice(a, ", manual-only");
         } else if (skills.isDisabled(sk, self.settings.skills.disabled)) {

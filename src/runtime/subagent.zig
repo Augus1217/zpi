@@ -1174,7 +1174,7 @@ fn parseToolList(args: std.json.Value, out: *[max_tool_filters][]const u8) !Pars
 }
 
 pub fn isReadOnlyTool(name: []const u8) bool {
-    inline for (.{ "read", "grep", "find", "ls", "web_fetch", "get_content", "web_search" }) |ro| {
+    inline for (.{ "read", "grep", "find", "ls", "web_fetch", "get_content", "web_search", "skill_search" }) |ro| {
         if (std.mem.eql(u8, name, ro)) return true;
     }
     return false;
@@ -1250,6 +1250,7 @@ test "subagent bounded requests, filters, schema, and UTF-8 output" {
     try std.testing.expectEqualStrings("grep", tool_buf[1]);
     try std.testing.expect(isReadOnlyTool("read"));
     try std.testing.expect(isReadOnlyTool("grep"));
+    try std.testing.expect(isReadOnlyTool("skill_search"));
     try std.testing.expect(!isReadOnlyTool("write"));
     try std.testing.expect(!isReadOnlyTool("bash"));
 }

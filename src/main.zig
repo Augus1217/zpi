@@ -173,7 +173,7 @@ fn runDoctor(init: std.process.Init, a: std.mem.Allocator, options: *const args_
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     try doctor.run(init.io, a, init.environ_map, &stdout.interface, .{
         .host_cwd = try std.process.currentPathAlloc(init.io, a),
-        .home = init.environ_map.get("HOME"),
+        .home = @import("platform").env.homeDir(init.environ_map),
         .environ = init.environ_map,
         .provider = options.provider,
         .model = options.model,
