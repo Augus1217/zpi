@@ -132,6 +132,9 @@ const rules = [_]Rule{
     .{ .name = "CommandCredentialUnsupported", .text = "credential commands are not executed; use $ENV_NAME interpolation or a literal value", .exit_code = 2 },
     .{ .name = "InvalidModelsConfig", .text = "models.json uses an unsupported shape; run `" ++ command ++ " doctor` to see which file is in effect", .exit_code = 1 },
     .{ .name = "InvalidBaseUrl", .text = "provider base URLs must be http(s) URLs without query or fragment; scheme and host are case-insensitive", .exit_code = 1 },
+    .{ .name = "InvalidEndpoint", .text = "endpoint must be an http(s) URL without a fragment", .exit_code = 1 },
+    .{ .name = "CrossOriginRedirectBlocked", .text = "refused to follow a cross-origin redirect while sending credentials", .exit_code = 1 },
+    .{ .name = "CredentialEndpointConflict", .text = "existing auth.json credential is bound to a different endpoint; run `" ++ command ++ " auth logout <provider>` first", .exit_code = 1 },
     .{ .name = "InvalidModelsEnvJson", .text = "ZPI_MODELS_JSON must be a JSON object with a providers map using the models.json schema; the value is not printed", .exit_code = 1 },
     .{ .name = "ModelsEnvJsonTooLarge", .text = "ZPI_MODELS_JSON must be at most 4 MiB", .exit_code = 1 },
     .{ .name = "InvalidTemperature", .text = "models.json `temperature` must be a finite number from 0 to 2", .exit_code = 1 },
@@ -234,7 +237,7 @@ test "diagnostics keep the error-name line and add static detail only when verbo
         "CapabilityDenied",                   "UnsupportedTargetScopedGrant",      "AuditLogBusy",               "InvalidAuditFile",
         "IncompleteAuditLog",                 "AuditLogFailed",                    "InvalidBaseUrl",             "InvalidModelsEnvJson",
         "ModelsEnvJsonTooLarge",              "HostCommandBlockedByMode",          "BackgroundTasksActive",      "InvalidPermissionMode",
-        "ConflictingPermissionMode",
+        "ConflictingPermissionMode",          "InvalidEndpoint",                   "CrossOriginRedirectBlocked", "CredentialEndpointConflict",
     }) |name| try std.testing.expect(hintFor(name) != null);
     try std.testing.expect(hintFor("SomeUnlistedError") == null);
     try std.testing.expect(std.mem.indexOf(u8, hintFor("HttpConnectionClosing").?.text, "before sending response headers") != null);

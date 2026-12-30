@@ -1063,13 +1063,21 @@ test "reload stages a literal model and auth, keeps pinned readers and rolls bac
     try std.testing.expect(h.settings.default_provider == null);
     _ = try h.setThinking("max");
     try tmp.dir.writeFile(io, .{ .sub_path = "models.json", .data = first });
+    // Auth was auto-bound to https://new.invalid during the reload above; switching
+    // models.json back to https://old.invalid strips the mismatched credential.
     try h.reloadAuth();
     try std.testing.expectEqual(zpi.model.ThinkingLevel.max, h.openai_client.config.thinking_level);
+    try std.testing.expectEqualStrings("", h.openai_client.config.api_key);
+    try tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data =
+        \\{"relay":{"type":"api_key","key":"new-key","endpoint":"https://old.invalid"}}
+    });
+    try h.reloadAuth();
+    try std.testing.expectEqualStrings("new-key", h.openai_client.config.api_key);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "models.json", .data =
         \\{"providers":{"relay":{"baseUrl":"invalid"}}}
     });
-    try std.testing.expectError(error.InvalidEndpoint, h.reloadModels());
+    try std.testing.expectError(error.InvalidBaseUrl, h.reloadModels());
     try tmp.dir.writeFile(io, .{ .sub_path = "models.json", .data = second });
     for ([_][]const u8{ "", "{", "{\"relay\":{}}" }) |bad_auth| {
         try tmp.dir.writeFile(io, .{ .sub_path = "auth.json", .data = bad_auth });
