@@ -1544,7 +1544,7 @@ fn httpGetJsonWithAbort(
     defer if (owned_next_url) |u| allocator.free(u);
     var hop: usize = 0;
     while (true) {
-        var response = try http_transport.get(allocator, io, .{
+        const response = try http_transport.get(allocator, io, .{
             .uri = current_uri,
             .extra_headers = headers,
             .environ = env,
@@ -1552,7 +1552,6 @@ fn httpGetJsonWithAbort(
             .cancel_socket = abort_socket,
             .max_body_bytes = max_http_response_bytes,
         });
-        errdefer response.deinit(allocator);
         const status_code: u16 = @backingInt(response.status);
         if (isRedirectStatus(status_code)) {
             defer response.deinit(allocator);
@@ -2455,4 +2454,54 @@ test "parseModelsDevLookup bounds third-party provider IDs and validates selecta
     try std.testing.expectEqual(@as(usize, 1), entries.len);
     try std.testing.expectEqualStrings("valid-third-party", entries[0].provider);
     try std.testing.expectEqualStrings("good-model", entries[0].id);
+}
+
+test "httpGetJson frees redirect Location cleanly without double-free under GPA" {
+    const io = std.testing.io;
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    var stop_flag = std.atomic.Value(bool).init(false);
+
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: @This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                var stream = ctx.srv.accept(ctx.io) catch return;
+                defer stream.close(ctx.io);
+                if (ctx.stop.load(.acquire)) return;
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var reader = stream.reader(ctx.io, &rbuf);
+                var writer = stream.writer(ctx.io, &wbuf);
+                var http_server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = http_server.receiveHead() catch continue;
+                req.respond("", .{
+                    .status = .found,
+                    .extra_headers = &.{.{ .name = "location", .value = "https://other.example.invalid/v1/models" }},
+                }) catch {};
+            }
+        }
+    };
+
+    const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &server, .io = io, .stop = &stop_flag }});
+    defer {
+        stop_flag.store(true, .release);
+        const wake = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+        if (wake.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        thread.join();
+    }
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{d}/v1/models", .{port});
+    defer std.testing.allocator.free(url);
+    const headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer sk-test" }};
+    try std.testing.expectError(
+        error.CrossOriginRedirectBlocked,
+        httpGetJson(std.testing.allocator, io, &env, url, &headers, .none),
+    );
 }

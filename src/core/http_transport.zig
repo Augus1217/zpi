@@ -431,23 +431,31 @@ fn runTunneledPost(
     var owned_bundle: std.crypto.Certificate.Bundle = .empty;
     defer owned_bundle.deinit(allocator);
     var bundle_lock: std.Io.RwLock = .init;
-    const active_bundle: *std.crypto.Certificate.Bundle = if (req_opts.ca_bundle) |provided|
-        provided
-    else blk: {
-        if (req_opts.environ) |env| {
-            if (env.get("SSL_CERT_FILE")) |cert_file| {
-                if (cert_file.len > 0) {
-                    try loadCertFile(&owned_bundle, allocator, io, now, cert_file);
-                    break :blk &owned_bundle;
-                }
+    if (req_opts.ca_bundle) |provided| {
+        owned_bundle = try cloneCaBundle(allocator, provided);
+    } else if (req_opts.environ) |env| {
+        if (env.get("SSL_CERT_FILE")) |cert_file| {
+            if (cert_file.len > 0) {
+                try loadCertFile(&owned_bundle, allocator, io, now, cert_file);
+            } else {
+                owned_bundle.rescan(allocator, io, now) catch |err| switch (err) {
+                    error.Canceled => |e| return e,
+                    else => return error.CertificateBundleLoadFailure,
+                };
             }
+        } else {
+            owned_bundle.rescan(allocator, io, now) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => return error.CertificateBundleLoadFailure,
+            };
         }
+    } else {
         owned_bundle.rescan(allocator, io, now) catch |err| switch (err) {
             error.Canceled => |e| return e,
             else => return error.CertificateBundleLoadFailure,
         };
-        break :blk &owned_bundle;
-    };
+    }
+    const active_bundle: *std.crypto.Certificate.Bundle = &owned_bundle;
 
     var stream = try proxy.host.connect(io, proxy.port, .{ .mode = .stream });
     defer stream.close(io);
@@ -659,6 +667,23 @@ fn hasHeaderIgnoreCase(headers: []const std.http.Header, name: []const u8) bool 
     return false;
 }
 
+fn cloneCaBundle(
+    allocator: std.mem.Allocator,
+    src: *const std.crypto.Certificate.Bundle,
+) !std.crypto.Certificate.Bundle {
+    var out: std.crypto.Certificate.Bundle = .empty;
+    errdefer out.deinit(allocator);
+    try out.bytes.appendSlice(allocator, src.bytes.items);
+    if (src.map.size > 0) {
+        try out.map.ensureTotalCapacityContext(allocator, src.map.size, .{ .cb = &out });
+        var it = src.map.iterator();
+        while (it.next()) |entry| {
+            out.map.putAssumeCapacityNoClobberContext(entry.key_ptr.*, entry.value_ptr.*, .{ .cb = &out });
+        }
+    }
+    return out;
+}
+
 /// Performs a single HTTP/HTTPS GET request (without following redirects),
 /// honoring `ProxyPolicy`, `NO_PROXY`, loopback HTTP bypass, `SSL_CERT_FILE`,
 /// and full HTTPS `CONNECT` tunneling with origin TLS negotiation.
@@ -700,7 +725,10 @@ pub fn get(
                 return runTunneledGet(allocator, io, proxy.*, origin_host, origin_port, req_opts);
             }
         }
-        if (req_opts.environ) |env| {
+        if (req_opts.ca_bundle) |provided| {
+            client.ca_bundle = try cloneCaBundle(allocator, provided);
+            client.now = std.Io.Clock.real.now(io);
+        } else if (req_opts.environ) |env| {
             if (env.get("SSL_CERT_FILE")) |cert_file| {
                 if (cert_file.len > 0) {
                     const now = std.Io.Clock.real.now(io);
@@ -771,23 +799,31 @@ fn runTunneledGet(
     var owned_bundle: std.crypto.Certificate.Bundle = .empty;
     defer owned_bundle.deinit(allocator);
     var bundle_lock: std.Io.RwLock = .init;
-    const active_bundle: *std.crypto.Certificate.Bundle = if (req_opts.ca_bundle) |provided|
-        provided
-    else blk: {
-        if (req_opts.environ) |env| {
-            if (env.get("SSL_CERT_FILE")) |cert_file| {
-                if (cert_file.len > 0) {
-                    try loadCertFile(&owned_bundle, allocator, io, now, cert_file);
-                    break :blk &owned_bundle;
-                }
+    if (req_opts.ca_bundle) |provided| {
+        owned_bundle = try cloneCaBundle(allocator, provided);
+    } else if (req_opts.environ) |env| {
+        if (env.get("SSL_CERT_FILE")) |cert_file| {
+            if (cert_file.len > 0) {
+                try loadCertFile(&owned_bundle, allocator, io, now, cert_file);
+            } else {
+                owned_bundle.rescan(allocator, io, now) catch |err| switch (err) {
+                    error.Canceled => |e| return e,
+                    else => return error.CertificateBundleLoadFailure,
+                };
             }
+        } else {
+            owned_bundle.rescan(allocator, io, now) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => return error.CertificateBundleLoadFailure,
+            };
         }
+    } else {
         owned_bundle.rescan(allocator, io, now) catch |err| switch (err) {
             error.Canceled => |e| return e,
             else => return error.CertificateBundleLoadFailure,
         };
-        break :blk &owned_bundle;
-    };
+    }
+    const active_bundle: *std.crypto.Certificate.Bundle = &owned_bundle;
 
     var stream = try proxy.host.connect(io, proxy.port, .{ .mode = .stream });
     defer stream.close(io);

@@ -274,9 +274,13 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                     const first_model = try str(try field(models.array.items[0], "id"));
                     if (!std.mem.eql(u8, first_model, result.model)) {
                         result.model = first_model;
-                        // Re-evaluate exact catalog match for the newly chosen default model.
+                        // Re-evaluate exact catalog match for the newly chosen default model,
+                        // resetting API to the provider default unless `api` was set explicitly.
                         exact_builtin_match = false;
                         catalog_max_tokens_set = false;
+                        if (!has_provider_api) {
+                            result.api = if (builtin_prov) |bp| bp.api else .openai_completions;
+                        }
                         result.context_window = 0;
                         result.max_tokens = 16384;
                         result.cost = null;
@@ -3337,4 +3341,16 @@ test "listModelsFiltered matches loadFromProviders API precedence for user-decla
             try std.testing.expectEqual(ovr_mini.api, choice.api);
         }
     }
+
+    // 3. Unlisted custom first model under openai resets API from implicit default gpt-5
+    //    (openai_responses) back to provider default (openai_completions), matching listModelsFiltered.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
+        \\{"providers":{"openai":{"models":[{"id":"custom-openai-model"}]}}}
+    });
+    const custom_first = try load(a, std.testing.io, &env, .{ .provider = "openai", .models_file = models_path });
+    try std.testing.expectEqualStrings("custom-openai-model", custom_first.model);
+    try std.testing.expectEqual(Api.openai_completions, custom_first.api);
+    const listed_custom = try listModelsFiltered(a, std.testing.io, &env, models_path, .{ .hide_builtin_models = true });
+    try std.testing.expectEqual(@as(usize, 1), listed_custom.len);
+    try std.testing.expectEqual(Api.openai_completions, listed_custom[0].api);
 }

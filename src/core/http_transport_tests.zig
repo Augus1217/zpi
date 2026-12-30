@@ -477,3 +477,62 @@ test "http_transport.get negotiates origin TLS over HTTPS CONNECT proxy without 
         try std.testing.expect(!proxy.leaked_secret);
     }
 }
+
+test "http_transport.get honors supplied ca_bundle on direct HTTPS without taking ownership" {
+    const TlsProbe = struct {
+        io: std.Io,
+        server: *std.Io.net.Server,
+        saw_client_hello: bool = false,
+
+        fn run(self: *@This()) !void {
+            const stream = try self.server.accept(self.io);
+            defer stream.close(self.io);
+            var read_buf: [2048]u8 = undefined;
+            var reader = stream.reader(self.io, &read_buf);
+            var tls_buf: [512]u8 = undefined;
+            var vecs = [_][]u8{&tls_buf};
+            const n = reader.interface.readVec(&vecs) catch 0;
+            if (n >= 5 and tls_buf[0] == 0x16 and tls_buf[1] == 0x03) {
+                self.saw_client_hello = true;
+            }
+        }
+    };
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(std.testing.io, .{ .reuse_address = true });
+    defer server.deinit(std.testing.io);
+    const url = try std.fmt.allocPrint(std.testing.allocator, "https://127.0.0.1:{d}/v1/models", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    // SSL_CERT_FILE points at a nonexistent path: if direct HTTPS ignored req_opts.ca_bundle,
+    // it would fail with CertificateBundleLoadFailure before ever connecting.
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("SSL_CERT_FILE", "/nonexistent/zpi-test-ca.pem");
+
+    var caller_ca: std.crypto.Certificate.Bundle = .empty;
+    defer caller_ca.deinit(std.testing.allocator);
+    try caller_ca.bytes.appendSlice(std.testing.allocator, "caller-owned-sentinel");
+
+    var probe = TlsProbe{ .io = std.testing.io, .server = &server };
+    var task = try std.Io.concurrent(std.testing.io, TlsProbe.run, .{&probe});
+    defer _ = task.cancel(std.testing.io) catch {};
+
+    const res = http_transport.get(std.testing.allocator, std.testing.io, .{
+        .uri = uri,
+        .environ = &env,
+        .proxy_policy = .none,
+        .ca_bundle = &caller_ca,
+    });
+    try std.testing.expect(std.meta.isError(res));
+    if (res) |r| {
+        r.deinit(std.testing.allocator);
+    } else |err| {
+        try std.testing.expect(err != error.CertificateBundleLoadFailure);
+    }
+    try task.await(std.testing.io);
+    try std.testing.expect(probe.saw_client_hello);
+    // Caller-owned bundle storage remains intact and will be freed cleanly by `defer caller_ca.deinit`.
+    try std.testing.expectEqualStrings("caller-owned-sentinel", caller_ca.bytes.items);
+}
