@@ -363,7 +363,7 @@ def main() -> int:
                     ZPI_ACTION_PROMPT="MULTITURN_FINAL_ONLY",
                     NO_PROXY="127.0.0.1,localhost",
                 )
-                p_act = subprocess.run(["bash", str(ACTION_SCRIPT)], env=act_env, capture_output=True, text=True, timeout=15)
+                p_act = subprocess.run(["sh", str(ACTION_SCRIPT)], env=act_env, capture_output=True, text=True, timeout=15)
                 assert p_act.returncode == 0, (p_act.returncode, p_act.stdout, p_act.stderr)
                 gh_text = gh_out.read_text(encoding="utf-8")
                 assert "termination-reason<<" in gh_text and "\ncompleted\n" in gh_text, gh_text

@@ -148,4 +148,4 @@ runs:
         ZPI_ACTION_CWD: ${{ inputs.working-directory }}
         ZPI_ACTION_FAIL_ON_BUDGET: ${{ inputs.fail-on-budget-exceeded }}
         ZPI_ACTION_GITHUB_TOKEN: ${{ inputs.github-token }}
-      run: bash "${{ github.action_path }}/scripts/zpi-action.sh"
+      run: sh "${{ github.action_path }}/scripts/zpi-action.sh"

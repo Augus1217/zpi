@@ -1,7 +1,8 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 # Official runner for syuchua/zpi GitHub Action (action.yml).
+# Written in strict POSIX sh so it passes `sh -n` across dash and macOS sh.
 # All inputs arrive through ZPI_ACTION_* environment variables to prevent
 # expression/shell injection.
 
@@ -12,18 +13,17 @@ MODE="${ZPI_ACTION_MODE:-print}"
 TEMP_ROOT="${RUNNER_TEMP:-/tmp}"
 
 die() {
-  echo "::error::$*" >&2
+  printf '::error::%s\n' "$*" >&2
   exit 2
 }
 
 parse_bool() {
-  local name="$1"
-  local raw
-  raw="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
-  case "$raw" in
-    true) echo "true" ;;
-    false) echo "false" ;;
-    *) die "${name} must be 'true' or 'false', got: $2" ;;
+  _name="$1"
+  _raw="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+  case "$_raw" in
+    true) printf '%s\n' "true" ;;
+    false) printf '%s\n' "false" ;;
+    *) die "${_name} must be 'true' or 'false', got: $2" ;;
   esac
 }
 
@@ -38,80 +38,89 @@ sha256_file() {
 }
 
 detect_target() {
-  local os arch
-  os="$(uname -s)"
-  arch="$(uname -m)"
-  case "$os" in
+  _os="$(uname -s)"
+  _arch="$(uname -m)"
+  case "$_os" in
     Linux)
-      case "$arch" in
-        x86_64|amd64) echo "linux-x64-musl-headless" ;;
-        aarch64|arm64) echo "linux-arm64-musl-headless" ;;
-        *) die "Unsupported Linux architecture: $arch" ;;
+      case "$_arch" in
+        x86_64|amd64) printf '%s\n' "linux-x64-musl-headless" ;;
+        aarch64|arm64) printf '%s\n' "linux-arm64-musl-headless" ;;
+        *) die "Unsupported Linux architecture: $_arch" ;;
       esac
       ;;
     Darwin)
-      case "$arch" in
-        arm64|aarch64) echo "macos-arm64" ;;
-        x86_64) echo "macos-x64" ;;
-        *) die "Unsupported macOS architecture: $arch" ;;
+      case "$_arch" in
+        arm64|aarch64) printf '%s\n' "macos-arm64" ;;
+        x86_64) printf '%s\n' "macos-x64" ;;
+        *) die "Unsupported macOS architecture: $_arch" ;;
       esac
       ;;
     *)
-      die "Unsupported runner OS for zpi-action: $os (use Linux or macOS runners)"
+      die "Unsupported runner OS for zpi-action: $_os (use Linux or macOS runners)"
       ;;
   esac
 }
 
 curl_github() {
-  local url="$1"
-  local out="$2"
-  local -a hdrs=(-H "Accept: application/vnd.github+json" -H "User-Agent: zpi-action")
-  if [[ -n "${ZPI_ACTION_GITHUB_TOKEN:-}" ]]; then
-    hdrs+=(-H "Authorization: Bearer ${ZPI_ACTION_GITHUB_TOKEN}")
+  _url="$1"
+  _out="$2"
+  if [ -n "${ZPI_ACTION_GITHUB_TOKEN:-}" ]; then
+    curl -fsSL --retry 3 --retry-delay 2 \
+      -H "Accept: application/vnd.github+json" \
+      -H "User-Agent: zpi-action" \
+      -H "Authorization: Bearer ${ZPI_ACTION_GITHUB_TOKEN}" \
+      -o "$_out" "$_url"
+  else
+    curl -fsSL --retry 3 --retry-delay 2 \
+      -H "Accept: application/vnd.github+json" \
+      -H "User-Agent: zpi-action" \
+      -o "$_out" "$_url"
   fi
-  curl -fsSL --retry 3 --retry-delay 2 "${hdrs[@]}" -o "$out" "$url"
 }
 
 resolve_and_install_binary() {
-  if [[ -n "$BINARY_PATH" ]]; then
-    [[ -x "$BINARY_PATH" ]] || die "binary-path is not executable: $BINARY_PATH"
-    echo "$BINARY_PATH"
+  if [ -n "$BINARY_PATH" ]; then
+    [ -x "$BINARY_PATH" ] || die "binary-path is not executable: $BINARY_PATH"
+    printf '%s\n' "$BINARY_PATH"
     return 0
   fi
 
-  if [[ ! "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
-    die "Invalid version string: $VERSION"
-  fi
+  case "$VERSION" in
+    ""|*[!0-9A-Za-z._+-]*)
+      die "Invalid version string: $VERSION"
+      ;;
+  esac
 
-  local target api_url meta_file="" stage_dir="" tmp_bin="" release_version archive_name archive_url sha_url cache_dir bin_path
-  trap 'rm -f "${meta_file:-}" "${tmp_bin:-}"; rm -rf "${stage_dir:-}"' EXIT
+  _meta_file=""
+  _stage_dir=""
+  _tmp_bin=""
+  trap 'rm -f "${_meta_file:-}" "${_tmp_bin:-}"; rm -rf "${_stage_dir:-}"' EXIT
 
-  target="$(detect_target)"
+  _target="$(detect_target)"
   case "$VERSION" in
     latest)
-      api_url="https://api.github.com/repos/${REPO}/releases/latest"
+      _api_url="https://api.github.com/repos/${REPO}/releases/latest"
       ;;
     nightly)
-      api_url="https://api.github.com/repos/${REPO}/releases/tags/nightly"
+      _api_url="https://api.github.com/repos/${REPO}/releases/tags/nightly"
       ;;
     v*)
-      api_url="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
+      _api_url="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
       ;;
     *)
-      api_url="https://api.github.com/repos/${REPO}/releases/tags/v${VERSION}"
+      _api_url="https://api.github.com/repos/${REPO}/releases/tags/v${VERSION}"
       ;;
   esac
 
   # BSD/macOS mktemp requires XXXXXX at the very end of the template.
-  meta_file="$(mktemp "${TEMP_ROOT}/zpi-release-meta.XXXXXX")"
-  curl_github "$api_url" "$meta_file"
+  _meta_file="$(mktemp "${TEMP_ROOT}/zpi-release-meta.XXXXXX")"
+  curl_github "$_api_url" "$_meta_file"
 
   if ! command -v python3 >/dev/null 2>&1; then
     die "python3 is required to parse GitHub release metadata"
   fi
 
-  local parsed
-  parsed="$(python3 - "$meta_file" "$target" <<'PY'
+  _parsed="$(python3 - "$_meta_file" "$_target" <<'PY'
 import json, re, sys
 meta = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 target = sys.argv[2]
@@ -134,94 +143,91 @@ print(assets[archive])
 print(assets[checksum])
 PY
 )"
-  release_version="$(printf '%s\n' "$parsed" | sed -n '1p')"
-  archive_name="$(printf '%s\n' "$parsed" | sed -n '2p')"
-  archive_url="$(printf '%s\n' "$parsed" | sed -n '3p')"
-  sha_url="$(printf '%s\n' "$parsed" | sed -n '4p')"
+  _release_version="$(printf '%s\n' "$_parsed" | sed -n '1p')"
+  _archive_name="$(printf '%s\n' "$_parsed" | sed -n '2p')"
+  _archive_url="$(printf '%s\n' "$_parsed" | sed -n '3p')"
+  _sha_url="$(printf '%s\n' "$_parsed" | sed -n '4p')"
 
-  local cache_root="${RUNNER_TOOL_CACHE:-${TEMP_ROOT}/zpi-cache}"
-  cache_dir="${cache_root}/zpi/${release_version}/${target}"
-  bin_path="${cache_dir}/zpi"
-  if [[ -x "$bin_path" ]]; then
-    echo "$bin_path"
+  _cache_root="${RUNNER_TOOL_CACHE:-${TEMP_ROOT}/zpi-cache}"
+  _cache_dir="${_cache_root}/zpi/${_release_version}/${_target}"
+  _bin_path="${_cache_dir}/zpi"
+  if [ -x "$_bin_path" ]; then
+    printf '%s\n' "$_bin_path"
     return 0
   fi
 
-  stage_dir="$(mktemp -d "${TEMP_ROOT}/zpi-dl.XXXXXX")"
-  curl -fsSL --retry 3 --retry-delay 2 -o "${stage_dir}/${archive_name}" "$archive_url"
-  curl -fsSL --retry 3 --retry-delay 2 -o "${stage_dir}/${archive_name}.sha256" "$sha_url"
+  _stage_dir="$(mktemp -d "${TEMP_ROOT}/zpi-dl.XXXXXX")"
+  curl -fsSL --retry 3 --retry-delay 2 -o "${_stage_dir}/${_archive_name}" "$_archive_url"
+  curl -fsSL --retry 3 --retry-delay 2 -o "${_stage_dir}/${_archive_name}.sha256" "$_sha_url"
 
-  local expected actual
-  expected="$(awk 'NR==1 {print $1}' "${stage_dir}/${archive_name}.sha256" | tr 'A-F' 'a-f' | tr -d '\r\n')"
-  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-    die "Invalid SHA-256 checksum file for ${archive_name}"
+  _expected="$(awk 'NR==1 {print $1}' "${_stage_dir}/${_archive_name}.sha256" | tr 'A-F' 'a-f' | tr -d '\r\n')"
+  case "$_expected" in
+    *[!0-9a-f]*) die "Invalid SHA-256 checksum file for ${_archive_name}" ;;
+  esac
+  if [ "${#_expected}" -ne 64 ]; then
+    die "Invalid SHA-256 checksum file for ${_archive_name}"
   fi
-  actual="$(sha256_file "${stage_dir}/${archive_name}")"
-  if [[ "$expected" != "$actual" ]]; then
-    die "SHA-256 mismatch for ${archive_name} (expected ${expected}, got ${actual})"
+  _actual="$(sha256_file "${_stage_dir}/${_archive_name}")"
+  if [ "$_expected" != "$_actual" ]; then
+    die "SHA-256 mismatch for ${_archive_name} (expected ${_expected}, got ${_actual})"
   fi
 
-  tar -xzf "${stage_dir}/${archive_name}" -C "$stage_dir"
-  local extracted="" candidate
-  while IFS= read -r candidate; do
-    if [[ -n "$candidate" ]]; then
-      extracted="$candidate"
-      break
-    fi
-  done < <(find "$stage_dir" -maxdepth 3 -type f \( -name zpi -o -name zpi-nightly \))
-  [[ -n "$extracted" ]] || die "Archive ${archive_name} did not contain a zpi binary"
+  tar -xzf "${_stage_dir}/${_archive_name}" -C "$_stage_dir"
+  _extracted="$(find "$_stage_dir" -maxdepth 3 -type f \( -name zpi -o -name zpi-nightly \) | sed -n '1p')"
+  [ -n "$_extracted" ] || die "Archive ${_archive_name} did not contain a zpi binary"
 
-  # Stage inside cache_dir, chmod before publish, and atomically rename into place.
-  mkdir -p "$cache_dir"
-  tmp_bin="$(mktemp "${cache_dir}/.zpi.tmp.XXXXXX")"
-  cp "$extracted" "$tmp_bin"
-  chmod 0755 "$tmp_bin"
-  mv -f "$tmp_bin" "$bin_path"
-  tmp_bin=""
-  echo "$bin_path"
+  # Stage inside _cache_dir, chmod before publish, and atomically rename into place.
+  mkdir -p "$_cache_dir"
+  _tmp_bin="$(mktemp "${_cache_dir}/.zpi.tmp.XXXXXX")"
+  cp "$_extracted" "$_tmp_bin"
+  chmod 0755 "$_tmp_bin"
+  mv -f "$_tmp_bin" "$_bin_path"
+  _tmp_bin=""
+  printf '%s\n' "$_bin_path"
 }
 
 export_api_key_if_set() {
-  local key="${ZPI_ACTION_API_KEY:-}"
-  [[ -n "$key" ]] || return 0
-  local prov="${ZPI_ACTION_PROVIDER:-}"
-  if [[ -z "$prov" && "${ZPI_ACTION_MODEL:-}" == */* ]]; then
-    prov="${ZPI_ACTION_MODEL%%/*}"
+  _key="${ZPI_ACTION_API_KEY:-}"
+  [ -n "$_key" ] || return 0
+  _prov="${ZPI_ACTION_PROVIDER:-}"
+  if [ -z "$_prov" ]; then
+    case "${ZPI_ACTION_MODEL:-}" in
+      */*) _prov="${ZPI_ACTION_MODEL%%/*}" ;;
+    esac
   fi
-  case "$prov" in
-    openai) export OPENAI_API_KEY="$key" ;;
-    anthropic) export ANTHROPIC_API_KEY="$key" ;;
-    gemini|google) export GEMINI_API_KEY="$key" ;;
-    openrouter) export OPENROUTER_API_KEY="$key" ;;
-    deepseek) export DEEPSEEK_API_KEY="$key" ;;
-    groq) export GROQ_API_KEY="$key" ;;
-    mistral) export MISTRAL_API_KEY="$key" ;;
-    xai) export XAI_API_KEY="$key" ;;
-    zai) export ZAI_API_KEY="$key" ;;
-    minimax) export MINIMAX_API_KEY="$key" ;;
+  case "$_prov" in
+    openai) export OPENAI_API_KEY="$_key" ;;
+    anthropic) export ANTHROPIC_API_KEY="$_key" ;;
+    gemini|google) export GEMINI_API_KEY="$_key" ;;
+    openrouter) export OPENROUTER_API_KEY="$_key" ;;
+    deepseek) export DEEPSEEK_API_KEY="$_key" ;;
+    groq) export GROQ_API_KEY="$_key" ;;
+    mistral) export MISTRAL_API_KEY="$_key" ;;
+    xai) export XAI_API_KEY="$_key" ;;
+    zai) export ZAI_API_KEY="$_key" ;;
+    minimax) export MINIMAX_API_KEY="$_key" ;;
     "")
       die "api-key input requires provider (or model as PROVIDER/ID) so the key can be bound to the right environment variable"
       ;;
     *)
-      die "Unsupported provider '$prov' for api-key input; pass the provider's API key via step env: instead"
+      die "Unsupported provider '$_prov' for api-key input; pass the provider's API key via step env: instead"
       ;;
   esac
 }
 
 write_github_output() {
-  local name="$1"
-  local value="$2"
-  [[ -n "${GITHUB_OUTPUT:-}" ]] || return 0
-  local delim
-  delim="zpi_delim_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  _name="$1"
+  _value="$2"
+  [ -n "${GITHUB_OUTPUT:-}" ] || return 0
+  _delim="zpi_delim_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
   {
-    printf '%s<<%s\n' "$name" "$delim"
-    printf '%s\n' "$value"
-    printf '%s\n' "$delim"
+    printf '%s<<%s\n' "$_name" "$_delim"
+    printf '%s\n' "$_value"
+    printf '%s\n' "$_delim"
   } >> "$GITHUB_OUTPUT"
 }
 
-if [[ "$MODE" != "print" && "$MODE" != "json" ]]; then
+if [ "$MODE" != "print" ] && [ "$MODE" != "json" ]; then
   die "mode must be 'print' or 'json', got: $MODE"
 fi
 
@@ -230,13 +236,13 @@ FAIL_ON_BUDGET="$(parse_bool "fail-on-budget-exceeded" "${ZPI_ACTION_FAIL_ON_BUD
 
 PROMPT_TEXT="${ZPI_ACTION_PROMPT:-}"
 PROMPT_FILE="${ZPI_ACTION_PROMPT_FILE:-}"
-if [[ -n "$PROMPT_TEXT" && -n "$PROMPT_FILE" ]]; then
+if [ -n "$PROMPT_TEXT" ] && [ -n "$PROMPT_FILE" ]; then
   die "Specify either prompt or prompt-file, not both"
 fi
-if [[ -n "$PROMPT_FILE" ]]; then
-  [[ -f "$PROMPT_FILE" ]] || die "prompt-file does not exist: $PROMPT_FILE"
-  [[ -s "$PROMPT_FILE" ]] || die "prompt-file is empty: $PROMPT_FILE"
-elif [[ -z "$PROMPT_TEXT" ]]; then
+if [ -n "$PROMPT_FILE" ]; then
+  [ -f "$PROMPT_FILE" ] || die "prompt-file does not exist: $PROMPT_FILE"
+  [ -s "$PROMPT_FILE" ] || die "prompt-file is empty: $PROMPT_FILE"
+elif [ -z "$PROMPT_TEXT" ]; then
   die "Either prompt or prompt-file must be non-empty"
 fi
 
@@ -251,54 +257,53 @@ ERR_FILE="${RUN_DIR}/stderr.txt"
 EVENTS_FILE=""
 touch "$OUT_FILE"
 
-PROMPT_STDIN_FILE=""
-if [[ -n "$PROMPT_FILE" ]]; then
+if [ -n "$PROMPT_FILE" ]; then
   PROMPT_STDIN_FILE="$PROMPT_FILE"
 else
   PROMPT_STDIN_FILE="${RUN_DIR}/prompt.txt"
   printf '%s' "$PROMPT_TEXT" > "$PROMPT_STDIN_FILE"
 fi
 
-declare -a ARGS=("--no-session" "--mode" "$MODE")
-[[ -n "${ZPI_ACTION_PROVIDER:-}" ]] && ARGS+=("--provider" "${ZPI_ACTION_PROVIDER}")
-[[ -n "${ZPI_ACTION_MODEL:-}" ]] && ARGS+=("--model" "${ZPI_ACTION_MODEL}")
-[[ -n "${ZPI_ACTION_ENDPOINT:-}" ]] && ARGS+=("--endpoint" "${ZPI_ACTION_ENDPOINT}")
-[[ -n "${ZPI_ACTION_THINKING:-}" ]] && ARGS+=("--thinking" "${ZPI_ACTION_THINKING}")
-[[ -n "${ZPI_ACTION_TOOLS:-}" ]] && ARGS+=("--tools" "${ZPI_ACTION_TOOLS}")
-[[ -n "${ZPI_ACTION_EXCLUDE_TOOLS:-}" ]] && ARGS+=("--exclude-tools" "${ZPI_ACTION_EXCLUDE_TOOLS}")
-if [[ "$NO_TOOLS" == "true" ]]; then
-  ARGS+=("--no-tools")
+set -- --no-session --mode "$MODE"
+[ -n "${ZPI_ACTION_PROVIDER:-}" ] && set -- "$@" --provider "${ZPI_ACTION_PROVIDER}"
+[ -n "${ZPI_ACTION_MODEL:-}" ] && set -- "$@" --model "${ZPI_ACTION_MODEL}"
+[ -n "${ZPI_ACTION_ENDPOINT:-}" ] && set -- "$@" --endpoint "${ZPI_ACTION_ENDPOINT}"
+[ -n "${ZPI_ACTION_THINKING:-}" ] && set -- "$@" --thinking "${ZPI_ACTION_THINKING}"
+[ -n "${ZPI_ACTION_TOOLS:-}" ] && set -- "$@" --tools "${ZPI_ACTION_TOOLS}"
+[ -n "${ZPI_ACTION_EXCLUDE_TOOLS:-}" ] && set -- "$@" --exclude-tools "${ZPI_ACTION_EXCLUDE_TOOLS}"
+if [ "$NO_TOOLS" = "true" ]; then
+  set -- "$@" --no-tools
 fi
-[[ -n "${ZPI_ACTION_SANDBOX:-}" ]] && ARGS+=("--sandbox" "${ZPI_ACTION_SANDBOX}")
-[[ -n "${ZPI_ACTION_SANDBOX_NETWORK:-}" ]] && ARGS+=("--sandbox-network" "${ZPI_ACTION_SANDBOX_NETWORK}")
-[[ -n "${ZPI_ACTION_PERMISSION_MODE:-}" ]] && ARGS+=("--permission-mode" "${ZPI_ACTION_PERMISSION_MODE}")
-[[ -n "${ZPI_ACTION_MAX_TURNS:-}" ]] && ARGS+=("--max-turns" "${ZPI_ACTION_MAX_TURNS}")
-[[ -n "${ZPI_ACTION_MAX_COST:-}" ]] && ARGS+=("--max-cost" "${ZPI_ACTION_MAX_COST}")
-[[ -n "${ZPI_ACTION_TIMEOUT:-}" ]] && ARGS+=("--timeout" "${ZPI_ACTION_TIMEOUT}")
-[[ -n "${ZPI_ACTION_OUTPUT_SCHEMA:-}" ]] && ARGS+=("--output-schema" "${ZPI_ACTION_OUTPUT_SCHEMA}")
-[[ -n "${ZPI_ACTION_CWD:-}" ]] && ARGS+=("--cwd" "${ZPI_ACTION_CWD}")
+[ -n "${ZPI_ACTION_SANDBOX:-}" ] && set -- "$@" --sandbox "${ZPI_ACTION_SANDBOX}"
+[ -n "${ZPI_ACTION_SANDBOX_NETWORK:-}" ] && set -- "$@" --sandbox-network "${ZPI_ACTION_SANDBOX_NETWORK}"
+[ -n "${ZPI_ACTION_PERMISSION_MODE:-}" ] && set -- "$@" --permission-mode "${ZPI_ACTION_PERMISSION_MODE}"
+[ -n "${ZPI_ACTION_MAX_TURNS:-}" ] && set -- "$@" --max-turns "${ZPI_ACTION_MAX_TURNS}"
+[ -n "${ZPI_ACTION_MAX_COST:-}" ] && set -- "$@" --max-cost "${ZPI_ACTION_MAX_COST}"
+[ -n "${ZPI_ACTION_TIMEOUT:-}" ] && set -- "$@" --timeout "${ZPI_ACTION_TIMEOUT}"
+[ -n "${ZPI_ACTION_OUTPUT_SCHEMA:-}" ] && set -- "$@" --output-schema "${ZPI_ACTION_OUTPUT_SCHEMA}"
+[ -n "${ZPI_ACTION_CWD:-}" ] && set -- "$@" --cwd "${ZPI_ACTION_CWD}"
 
 # Pipe prompt over stdin (supports up to 1 MiB, avoiding Linux 128 KiB argv E2BIG and /proc cmdline exposure).
 set +e
-if [[ "$MODE" == "json" ]]; then
+if [ "$MODE" = "json" ]; then
   EVENTS_FILE="${RUN_DIR}/events.jsonl"
-  "$ZPI_BIN" "${ARGS[@]}" <"$PROMPT_STDIN_FILE" >"$EVENTS_FILE" 2>"$ERR_FILE"
+  "$ZPI_BIN" "$@" <"$PROMPT_STDIN_FILE" >"$EVENTS_FILE" 2>"$ERR_FILE"
   EXIT_CODE=$?
 else
-  "$ZPI_BIN" "${ARGS[@]}" <"$PROMPT_STDIN_FILE" >"$OUT_FILE" 2>"$ERR_FILE"
+  "$ZPI_BIN" "$@" <"$PROMPT_STDIN_FILE" >"$OUT_FILE" 2>"$ERR_FILE"
   EXIT_CODE=$?
 fi
 set -e
 
-if [[ -s "$ERR_FILE" ]]; then
+if [ -s "$ERR_FILE" ]; then
   cat "$ERR_FILE" >&2
 fi
 
 TERMINATION_REASON=""
 ESTIMATED_COST=""
 
-if [[ "$MODE" == "json" && -f "$EVENTS_FILE" ]] && command -v python3 >/dev/null 2>&1; then
-  parsed_meta="$(python3 - "$EVENTS_FILE" "$OUT_FILE" <<'PY'
+if [ "$MODE" = "json" ] && [ -f "$EVENTS_FILE" ] && command -v python3 >/dev/null 2>&1; then
+  PARSED_META="$(python3 - "$EVENTS_FILE" "$OUT_FILE" <<'PY'
 import json, sys
 events_path, out_path = sys.argv[1], sys.argv[2]
 deltas = []
@@ -354,11 +359,11 @@ print(reason)
 print(cost)
 PY
 )"
-  TERMINATION_REASON="$(printf '%s\n' "$parsed_meta" | sed -n '1p')"
-  ESTIMATED_COST="$(printf '%s\n' "$parsed_meta" | sed -n '2p')"
+  TERMINATION_REASON="$(printf '%s\n' "$PARSED_META" | sed -n '1p')"
+  ESTIMATED_COST="$(printf '%s\n' "$PARSED_META" | sed -n '2p')"
 fi
 
-if [[ -z "$TERMINATION_REASON" ]]; then
+if [ -z "$TERMINATION_REASON" ]; then
   case "$EXIT_CODE" in
     0) TERMINATION_REASON="completed" ;;
     2) TERMINATION_REASON="configuration_error" ;;
@@ -376,7 +381,7 @@ fi
 
 # Cap inline GitHub Action output at 256 KiB on a UTF-8 boundary; full output is always in output-file.
 INLINE_OUTPUT=""
-if [[ -f "$OUT_FILE" ]]; then
+if [ -f "$OUT_FILE" ]; then
   if command -v python3 >/dev/null 2>&1; then
     INLINE_OUTPUT="$(python3 - "$OUT_FILE" <<'PY'
 import sys
@@ -396,9 +401,9 @@ write_github_output "output-file" "$OUT_FILE"
 write_github_output "events-file" "$EVENTS_FILE"
 write_github_output "estimated-cost-usd" "$ESTIMATED_COST"
 
-if [[ "$EXIT_CODE" -ne 0 ]]; then
-  if [[ "$FAIL_ON_BUDGET" == "false" ]] && [[ "$TERMINATION_REASON" == "cost_budget_exceeded" || "$TERMINATION_REASON" == "timeout" || "$TERMINATION_REASON" == "turn_limit_exceeded" ]]; then
-    echo "::warning::Zpi stopped early (${TERMINATION_REASON}, exit code ${EXIT_CODE}); continuing because fail-on-budget-exceeded=false" >&2
+if [ "$EXIT_CODE" -ne 0 ]; then
+  if [ "$FAIL_ON_BUDGET" = "false" ] && { [ "$TERMINATION_REASON" = "cost_budget_exceeded" ] || [ "$TERMINATION_REASON" = "timeout" ] || [ "$TERMINATION_REASON" = "turn_limit_exceeded" ]; }; then
+    printf '::warning::Zpi stopped early (%s, exit code %s); continuing because fail-on-budget-exceeded=false\n' "$TERMINATION_REASON" "$EXIT_CODE" >&2
     exit 0
   fi
   exit "$EXIT_CODE"

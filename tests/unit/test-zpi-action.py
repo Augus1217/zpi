@@ -128,7 +128,7 @@ class ZpiActionTests(unittest.TestCase):
                     ZPI_ACTION_TIMEOUT="60",
                 )
                 env.update(extra_env)
-                proc = subprocess.run(["bash", str(ACTION_SCRIPT)], env=env, capture_output=True, text=True)
+                proc = subprocess.run(["sh", str(ACTION_SCRIPT)], env=env, capture_output=True, text=True)
                 return proc, parse_github_output(gh_out)
 
             # 1. Multi-turn JSON extracts ONLY the final assistant message, strips secrets, handles EOF safely.
@@ -236,7 +236,7 @@ class ZpiActionTests(unittest.TestCase):
             )
 
             # 1. Valid SHA-256 downloads, verifies, atomically caches, and runs.
-            proc = subprocess.run(["bash", str(ACTION_SCRIPT)], env=env, capture_output=True, text=True)
+            proc = subprocess.run(["sh", str(ACTION_SCRIPT)], env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(parse_github_output(gh_out)["output"], "downloaded-ok")
             self.assertTrue((cache_root / "zpi" / "0.6.6" / target / "zpi").is_file())
@@ -244,7 +244,7 @@ class ZpiActionTests(unittest.TestCase):
 
             # 2. Second run hits tool cache (only metadata fetch, no archive download).
             gh_out.write_text("", encoding="utf-8")
-            proc2 = subprocess.run(["bash", str(ACTION_SCRIPT)], env=env, capture_output=True, text=True)
+            proc2 = subprocess.run(["sh", str(ACTION_SCRIPT)], env=env, capture_output=True, text=True)
             self.assertEqual(proc2.returncode, 0, proc2.stderr)
             self.assertEqual(len(curl_calls.read_text().splitlines()), 4)
 
@@ -252,7 +252,7 @@ class ZpiActionTests(unittest.TestCase):
             target_sha.write_text("0" * 64 + f"  {target_archive.name}\n", encoding="utf-8")
             bad_cache = temp / "bad-cache"
             bad_env = dict(env, RUNNER_TOOL_CACHE=str(bad_cache))
-            proc_bad = subprocess.run(["bash", str(ACTION_SCRIPT)], env=bad_env, capture_output=True, text=True)
+            proc_bad = subprocess.run(["sh", str(ACTION_SCRIPT)], env=bad_env, capture_output=True, text=True)
             self.assertEqual(proc_bad.returncode, 2)
             self.assertIn("SHA-256 mismatch", proc_bad.stderr)
             self.assertFalse((bad_cache / "zpi").exists())
