@@ -154,7 +154,12 @@ def publish(dist: Path, sha: str, build: str) -> None:
         raise ValueError("Nightly source mismatch")
     verify_bundle(dist, sha, build, "nightly")
     title = f"Zpi Nightly v{build}"
-    notes = f"Source: {sha}\n\nExperimental build. Use ZPI_CHANNEL=nightly to install zpi-nightly."
+    published = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    notes = (
+        f"Source: {sha}\n"
+        f"Published: {published}\n\n"
+        "Experimental build. Use ZPI_CHANNEL=nightly to install zpi-nightly."
+    )
     # Never publish an outdated run, even after waiting for the release lock.
     def check_main():
         if gh("api", "repos/{owner}/{repo}/git/ref/heads/main", "--jq", ".object.sha") != sha:

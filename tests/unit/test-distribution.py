@@ -172,6 +172,8 @@ class DistributionTests(unittest.TestCase):
             self.assertIn("--prerelease", edited)
             self.assertIn("--latest=false", edited)
             self.assertIn(f"Zpi Nightly v{version}", edited)
+            notes = edited[edited.index("--notes") + 1]
+            self.assertRegex(notes, r"(?m)^Published: \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$")
 
             # The first publication stages a draft and makes it visible only after verification.
             gh.reset_mock()
