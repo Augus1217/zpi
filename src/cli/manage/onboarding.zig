@@ -7,7 +7,7 @@ const catalog = @import("catalog");
 const oauth = @import("oauth");
 const mcp_config = @import("mcp_config");
 const build_options = @import("build_options");
-const manage = @import("manage.zig");
+const manage = @import("../manage.zig");
 const formatHelp = manage.formatHelp;
 
 pub const ProbeMode = enum { auto, force, disabled };

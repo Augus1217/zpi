@@ -1,8 +1,8 @@
 //! Integration unit tests for `Harness`.
 const std = @import("std");
 const zpi = @import("zpi");
-const harness_mod = @import("harness.zig");
-const harness_child = @import("harness_child.zig");
+const harness_mod = @import("../harness.zig");
+const harness_child = @import("child.zig");
 const Harness = harness_mod.Harness;
 const Event = harness_mod.Event;
 const Api = harness_mod.Api;

@@ -2,9 +2,9 @@
 const std = @import("std");
 const mcp_config = @import("mcp_config");
 const plugin_manifest = @import("plugin_manifest");
-const plugin_install = @import("plugin_install.zig");
+const plugin_install = @import("../plugin_install.zig");
 const build_options = @import("build_options");
-const manage = @import("manage.zig");
+const manage = @import("../manage.zig");
 
 pub fn runPlugin(
     io: std.Io,

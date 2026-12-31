@@ -2,8 +2,8 @@
 const std = @import("std");
 const zpi = @import("zpi");
 const settings_mod = @import("settings");
-const harness_hooks = @import("harness_hooks.zig");
-const harness_mod = @import("harness.zig");
+const harness_hooks = @import("hooks.zig");
+const harness_mod = @import("../harness.zig");
 const Harness = harness_mod.Harness;
 const agent = zpi.agent;
 

@@ -1,11 +1,11 @@
 //! Export, history summary, git diff, and checkpoint `/rewind` helpers for `Harness`.
 const std = @import("std");
 const zpi = @import("zpi");
-const checkpoint = @import("checkpoint.zig");
-const harness_hooks = @import("harness_hooks.zig");
-const harness_callbacks = @import("harness_callbacks.zig");
-const harness_tree = @import("harness_tree.zig");
-const harness_mod = @import("harness.zig");
+const checkpoint = @import("../checkpoint.zig");
+const harness_hooks = @import("hooks.zig");
+const harness_callbacks = @import("callbacks.zig");
+const harness_tree = @import("tree.zig");
+const harness_mod = @import("../harness.zig");
 const Harness = harness_mod.Harness;
 
 /// Export the complete active branch (including messages before compaction) to Markdown.

@@ -17,8 +17,8 @@ const oauth = @import("oauth");
 const settings_mod = @import("settings");
 const models_json = @import("models_json");
 const mcp_config = @import("mcp_config");
-const manage_onboarding = @import("manage_onboarding.zig");
-const manage_plugins = @import("manage_plugins.zig");
+const manage_onboarding = @import("manage/onboarding.zig");
+const manage_plugins = @import("manage/plugins.zig");
 const self_update = @import("self_update.zig");
 const build_options = @import("build_options");
 
@@ -1286,5 +1286,5 @@ test {
     _ = self_update;
     _ = manage_onboarding;
     _ = manage_plugins;
-    _ = @import("manage_tests.zig");
+    _ = @import("manage/tests.zig");
 }

@@ -30,17 +30,17 @@ const subagent = @import("subagent.zig");
 pub const goal = @import("goal.zig");
 pub const checkpoint = @import("checkpoint.zig");
 pub const plan_tools = @import("plan_tools");
-const harness_security = @import("harness_security.zig");
-const harness_hooks = @import("harness_hooks.zig");
-const harness_tree = @import("harness_tree.zig");
-const harness_child = @import("harness_child.zig");
-const harness_status = @import("harness_status.zig");
-const harness_plugins = @import("harness_plugins.zig");
-const harness_goal = @import("harness_goal.zig");
-const harness_callbacks = @import("harness_callbacks.zig");
-const harness_sandbox = @import("harness_sandbox.zig");
-const harness_rewind = @import("harness_rewind.zig");
-const harness_compaction = @import("harness_compaction.zig");
+const harness_security = @import("harness/security.zig");
+const harness_hooks = @import("harness/hooks.zig");
+const harness_tree = @import("harness/tree.zig");
+const harness_child = @import("harness/child.zig");
+const harness_status = @import("harness/status.zig");
+const harness_plugins = @import("harness/plugins.zig");
+const harness_goal = @import("harness/goal.zig");
+const harness_callbacks = @import("harness/callbacks.zig");
+const harness_sandbox = @import("harness/sandbox.zig");
+const harness_rewind = @import("harness/rewind.zig");
+const harness_compaction = @import("harness/compaction.zig");
 const worktree = @import("worktree");
 const plugins = @import("plugins");
 const plugin_manifest = @import("plugin_manifest");
@@ -3918,7 +3918,7 @@ test {
 }
 
 test {
-    _ = @import("harness_tests.zig");
+    _ = @import("harness/tests.zig");
     _ = checkpoint;
     _ = plan_tools;
     _ = harness_security;

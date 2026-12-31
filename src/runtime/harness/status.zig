@@ -1,7 +1,7 @@
 //! Status and job/plugin/MCP formatting helpers for `Harness`.
 const std = @import("std");
 const zpi = @import("zpi");
-const subagent = @import("subagent.zig");
+const subagent = @import("../subagent.zig");
 const skills = @import("skills");
 
 pub fn formatSkillsStatusAlloc(self: anytype, a: std.mem.Allocator) ![]u8 {

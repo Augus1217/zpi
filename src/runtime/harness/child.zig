@@ -3,7 +3,7 @@ const std = @import("std");
 const zpi = @import("zpi");
 const config = @import("config");
 const agent = zpi.agent;
-const subagent = @import("subagent.zig");
+const subagent = @import("../subagent.zig");
 const worktree = @import("worktree");
 
 pub const ChildCompactor = struct {

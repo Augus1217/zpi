@@ -1,8 +1,8 @@
 //! Autonomous `/goal` verification loop helpers for `Harness`.
 const std = @import("std");
 const zpi = @import("zpi");
-const goal = @import("goal.zig");
-const harness_mod = @import("harness.zig");
+const goal = @import("../goal.zig");
+const harness_mod = @import("../harness.zig");
 const Harness = harness_mod.Harness;
 const SubmitResult = harness_mod.SubmitResult;
 

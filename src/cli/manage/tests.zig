@@ -6,9 +6,9 @@ const oauth = @import("oauth");
 const settings_mod = @import("settings");
 const plugin_manifest = @import("plugin_manifest");
 const build_options = @import("build_options");
-const manage = @import("manage.zig");
-const manage_onboarding = @import("manage_onboarding.zig");
-const manage_plugins = @import("manage_plugins.zig");
+const manage = @import("../manage.zig");
+const manage_onboarding = @import("onboarding.zig");
+const manage_plugins = @import("plugins.zig");
 
 const max_file_bytes = manage.max_file_bytes;
 const ModelApiKeyCleanup = manage_onboarding.ModelApiKeyCleanup;
