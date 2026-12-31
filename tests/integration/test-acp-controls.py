@@ -325,8 +325,25 @@ def verify_security_and_session_hardening(zpi: str):
         }))
         return models
 
+    def isolated_env(root: Path, agent_dir: Path) -> dict[str, str]:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "ZPI_MODELS_FILE",
+                "PI_CODING_AGENT_DIR",
+                "PI_CODING_AGENT_SESSION_DIR",
+            )
+        }
+        env["HOME"] = str(root / "home")
+        env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+        env["PI_CODING_AGENT_SESSION_DIR"] = str(root / "sessions")
+        return env
+
     # 1. ACP 2nd turn bash(unsandboxed:true) keeps permission-mode-deny active;
-    #    code_exec bridge calling read('/etc/passwd') fail-stops with refusal.
+    #    code_exec bridge calling read(outside_path) fail-stops with refusal.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         agent_dir = root / "agent"
@@ -355,7 +372,7 @@ def verify_security_and_session_hardening(zpi: str):
             }}]},
         ])
         models = write_models(agent_dir, srv.server_port)
-        env = dict(os.environ, HOME=str(root / "home"), PI_CODING_AGENT_DIR=str(agent_dir))
+        env = isolated_env(root, agent_dir)
         proc = spawn([
             zpi,
             "--mode", "acp",
@@ -404,7 +421,7 @@ def verify_security_and_session_hardening(zpi: str):
             {"text": "plan done"},
         ])
         models = write_models(agent_dir, srv.server_port)
-        env = dict(os.environ, HOME=str(root / "home"), PI_CODING_AGENT_DIR=str(agent_dir))
+        env = isolated_env(root, agent_dir)
         proc = spawn([
             zpi,
             "--mode", "acp",
@@ -455,12 +472,24 @@ def verify_security_and_session_hardening(zpi: str):
             sid = call(proc2, 2, "session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
             r = call(proc2, 3, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "read"}]})
             assert r["result"]["stopReason"] == "refusal", r
+            # postToolUse denial must fail-stop immediately after the completed read tool,
+            # without issuing a 2nd provider request, while preserving read's real outcome.
+            assert len(srv2.requests) == 1, srv2.requests
+            tool_done = [
+                u for u in proc2.updates
+                if u.get("sessionUpdate") == "tool_call_update" and u.get("status") == "completed"
+            ]
+            assert any("hello\n" in (u.get("rawOutput") or "") for u in tool_done), proc2.updates
+            sec_audit_events = [json.loads(line) for line in audit.read_text().splitlines() if line.strip()]
+            read_ops = [e for e in sec_audit_events if e.get("event") == "operation" and e.get("capability") == "filesystem.read"]
+            assert len(read_ops) == 1 and read_ops[0].get("outcome") == "allowed", sec_audit_events
         finally:
             proc2.stdin.close()
             proc2.wait(timeout=10)
             srv2.shutdown()
 
-    # 3. Native RPC honors --permission-mode deny (negotiates approval=false, never emits approval_request).
+    # 3. Native RPC honors --permission-mode deny (negotiates approval=false, never emits approval_request)
+    #    and emits schema-compliant hook_diagnostic on non-deny secure stop hook denial.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         agent_dir = root / "agent"
@@ -473,7 +502,7 @@ def verify_security_and_session_hardening(zpi: str):
             {"text": "should not reach"},
         ])
         models = write_models(agent_dir, srv.server_port)
-        env = dict(os.environ, HOME=str(root / "home"), PI_CODING_AGENT_DIR=str(agent_dir))
+        env = isolated_env(root, agent_dir)
         rpc_proc = subprocess.Popen(
             [
                 zpi,
@@ -536,6 +565,73 @@ def verify_security_and_session_hardening(zpi: str):
             rpc_proc.wait(timeout=10)
             srv.shutdown()
 
+        # Non-deny secure RPC with turnEvents=true emits hook_diagnostic when stop hook is denied.
+        (agent_dir / "settings.json").write_text(json.dumps({
+            "hooks": {"stop": [{"command": "echo secret-stop-cmd"}]}
+        }))
+        audit_diag = root / "rpc-diag-audit.jsonl"
+        srv_diag = start_scripted([{"text": "done"}])
+        models_diag = write_models(agent_dir, srv_diag.server_port)
+        rpc_diag = subprocess.Popen(
+            [
+                zpi,
+                "--mode", "rpc",
+                "--cwd", str(ws),
+                "--models-file", str(models_diag),
+                "--provider", "fake",
+                "--model", "fake-model",
+                "--security", "secure",
+                "--allow-capability", "rpc.control",
+                "--audit-log", str(audit_diag),
+                "--no-proxy",
+                "--no-skills",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+            cwd=str(ws),
+        )
+        q2: "queue.Queue[str | None]" = queue.Queue()
+        threading.Thread(target=lambda: ([q2.put(line) for line in rpc_diag.stdout], q2.put(None)), daemon=True).start()
+
+        def rpc_recv2(pred, timeout=10.0):
+            seen = []
+            end = time.time() + timeout
+            while time.time() < end:
+                try:
+                    line = q2.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                seen.append(msg)
+                if pred(msg):
+                    return msg, seen
+            return None, seen
+
+        try:
+            rpc_diag.stdin.write(json.dumps({"type": "initialize", "id": "i2", "capabilities": {"turnEvents": True}}) + "\n")
+            rpc_diag.stdin.flush()
+            init2, _ = rpc_recv2(lambda m: m.get("id") == "i2")
+            assert init2 is not None and init2["success"], init2
+            rpc_diag.stdin.write(json.dumps({"type": "prompt", "id": "p2", "message": "hi"}) + "\n")
+            rpc_diag.stdin.flush()
+            settled2, events2 = rpc_recv2(lambda m: m.get("type") == "agent_settled")
+            assert settled2 is not None, events2
+            diags = [e for e in events2 if e.get("type") == "hook_diagnostic"]
+            assert diags == [{"type": "hook_diagnostic", "event": "stop", "code": "CapabilityDenied"}], events2
+        finally:
+            rpc_diag.stdin.close()
+            rpc_diag.wait(timeout=10)
+            srv_diag.shutdown()
+
     # 4. ACP session/new failure at materialize preserves prior sessionId and conversation context.
     if os.name == "posix" and os.geteuid() != 0:
         with tempfile.TemporaryDirectory() as tmp:
@@ -546,7 +642,7 @@ def verify_security_and_session_hardening(zpi: str):
             ws.mkdir()
             srv = start_scripted([{"text": "turn1"}, {"text": "turn2"}])
             models = write_models(agent_dir, srv.server_port)
-            env = dict(os.environ, HOME=str(root / "home"), PI_CODING_AGENT_DIR=str(agent_dir))
+            env = isolated_env(root, agent_dir)
             proc = spawn([
                 zpi,
                 "--mode", "acp",

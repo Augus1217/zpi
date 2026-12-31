@@ -331,6 +331,15 @@
         },
         {
           "type": "object",
+          "required": ["type", "event", "code"],
+          "properties": {
+            "type": { "const": "hook_diagnostic" },
+            "event": { "type": "string" },
+            "code": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
           "required": ["type", "event"],
           "properties": {
             "type": { "const": "provider_event" },

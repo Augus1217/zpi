@@ -460,7 +460,7 @@ def check_schema_file():
     }
     assert req_cmds == expected_cmds, (req_cmds, expected_cmds)
     event_types = {item["properties"]["type"]["const"] for item in defs["Event"]["oneOf"]}
-    for required in ("turn_start", "turn_end", "approval_request", "tool_execution_start", "agent_settled"):
+    for required in ("turn_start", "turn_end", "approval_request", "tool_execution_start", "plugin_diagnostic", "hook_diagnostic", "agent_settled"):
         assert required in event_types, (required, event_types)
 
 

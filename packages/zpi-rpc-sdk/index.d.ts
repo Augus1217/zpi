@@ -147,6 +147,12 @@ export interface PluginDiagnosticEvent {
   code: string;
 }
 
+export interface HookDiagnosticEvent {
+  type: 'hook_diagnostic';
+  event: string;
+  code: string;
+}
+
 export type ZpiRpcEvent =
   | ApprovalRequestEvent
   | TurnStartEvent
@@ -157,6 +163,7 @@ export type ZpiRpcEvent =
   | ToolExecutionEndEvent
   | GoalUpdateEvent
   | PluginDiagnosticEvent
+  | HookDiagnosticEvent
   | { type: string; [key: string]: unknown };
 
 export interface PromptAndWaitResult {

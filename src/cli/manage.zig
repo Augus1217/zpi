@@ -253,7 +253,7 @@ pub fn runAuth(
         if (api_name) |an| try entry_gop.value_ptr.object.put(a, "api", .{ .string = an });
 
         try mcp_config.writeJsonPrivateAtomic(a, io, path, .{ .object = root });
-        if (endpoint_changed and models_file == null and catalog.findProvider(provider) == null) {
+        if (endpoint_changed and catalog.findProvider(provider) == null and isDefaultModelsFile(a, io, launch_cwd, env, path)) {
             if (catalog.replaceProviderInCache(a, io, env, provider, &.{})) |_| {} else |_| {}
         }
         if (api_key_env) |env_name| {
@@ -2054,6 +2054,21 @@ fn sameBaseEndpoint(a: std.mem.Allocator, left: []const u8, right: []const u8) b
     const left_n = config.normalizeBaseUrl(a, left) catch return false;
     const right_n = config.normalizeBaseUrl(a, right) catch return false;
     return std.mem.eql(u8, left_n, right_n);
+}
+
+fn isDefaultModelsFile(
+    a: std.mem.Allocator,
+    io: std.Io,
+    launch_cwd: []const u8,
+    env: *const std.process.Environ.Map,
+    path: []const u8,
+) bool {
+    const default_path = resolveModelsFilePath(a, launch_cwd, env, null) catch return false;
+    const canonical_a = std.Io.Dir.cwd().realPathFileAlloc(io, path, a) catch
+        (std.fs.path.resolveAlloc(a, &.{ launch_cwd, path }) catch return false);
+    const canonical_b = std.Io.Dir.cwd().realPathFileAlloc(io, default_path, a) catch
+        (std.fs.path.resolveAlloc(a, &.{ launch_cwd, default_path }) catch return false);
+    return std.mem.eql(u8, canonical_a, canonical_b);
 }
 
 const CredentialEndpointConflict = struct {
@@ -4747,14 +4762,51 @@ test "auth set --base-url clears endpoint-bound credentials and headers on endpo
         for (cached) |c| try std.testing.expect(!std.mem.eql(u8, c.provider, "myrelay"));
     }
 
-    // 3. Changing endpoint while supplying a fresh --api-key-env writes the new credential cleanly.
+    // 3. Passing the default models.json explicitly via --models-file also invalidates the default cache,
+    //    while passing a separate isolated --models-file does not touch the default cache.
+    _ = try catalog.mergeIntoCache(a, io, &env, &.{.{
+        .provider = "myrelay",
+        .id = "explicit-flag-stale",
+        .api = .openai_completions,
+        .context_window = 64_000,
+        .max_tokens = 4_096,
+    }});
+    const models_path_z = try a.allocSentinel(u8, models_path.len, 0);
+    @memcpy(models_path_z, models_path);
     out.clearRetainingCapacity();
-    try runAuth(io, a, ".", &env, &.{ "set", "myrelay", "--base-url", "https://third.example.test/v1", "--api-key-env", "NEW_RELAY_KEY" }, null, &out.writer);
+    try runAuth(io, a, ".", &env, &.{ "set", "myrelay", "--models-file", models_path_z, "--base-url", "https://third.example.test/v1", "--api-key-env", "NEW_RELAY_KEY" }, null, &out.writer);
     {
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, models_path, a, .limited(64 * 1024));
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
         const entry = parsed.value.object.get("providers").?.object.get("myrelay").?.object;
         try std.testing.expectEqualStrings("https://third.example.test/v1", entry.get("baseUrl").?.string);
         try std.testing.expectEqualStrings("$NEW_RELAY_KEY", entry.get("apiKey").?.string);
+        const cached = catalog.loadCache(a, io, &env);
+        for (cached) |c| try std.testing.expect(!std.mem.eql(u8, c.provider, "myrelay"));
+    }
+
+    _ = try catalog.mergeIntoCache(a, io, &env, &.{.{
+        .provider = "myrelay",
+        .id = "keep-when-isolated-file",
+        .api = .openai_completions,
+        .context_window = 64_000,
+        .max_tokens = 4_096,
+    }});
+    const isolated_models_path = try std.fs.path.join(a, &.{ agent_dir, "other-models.json" });
+    const isolated_models_path_z = try a.allocSentinel(u8, isolated_models_path.len, 0);
+    @memcpy(isolated_models_path_z, isolated_models_path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = isolated_models_path,
+        .data = "{\"providers\":{\"myrelay\":{\"baseUrl\":\"https://isolated-old.example.test/v1\",\"apiKey\":\"sk-iso\"}}}",
+    });
+    out.clearRetainingCapacity();
+    try runAuth(io, a, ".", &env, &.{ "set", "myrelay", "--models-file", isolated_models_path_z, "--base-url", "https://isolated-new.example.test/v1" }, null, &out.writer);
+    {
+        const cached = catalog.loadCache(a, io, &env);
+        var saw_kept = false;
+        for (cached) |c| {
+            if (std.mem.eql(u8, c.provider, "myrelay") and std.mem.eql(u8, c.id, "keep-when-isolated-file")) saw_kept = true;
+        }
+        try std.testing.expect(saw_kept);
     }
 }

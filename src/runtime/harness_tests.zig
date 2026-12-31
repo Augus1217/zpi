@@ -2071,6 +2071,7 @@ test "issue #11 security boundaries: deny escalation persistence, code_exec brid
             .no_session = true,
             .no_skills = true,
             .no_prompt_templates = true,
+            .sandbox_mode = .workspace_write,
             .deny_permissions = true,
         }, null);
         defer h_deny.deinit();
@@ -2090,6 +2091,7 @@ test "issue #11 security boundaries: deny escalation persistence, code_exec brid
             .no_session = true,
             .no_skills = true,
             .no_prompt_templates = true,
+            .sandbox_mode = .workspace_write,
         }, null);
         defer h_normal.deinit();
         const normal_ctx: agent.ToolContext = .{ .allocator = aa, .io = io, .cwd = h_normal.cwd };
@@ -2196,9 +2198,14 @@ test "issue #11 security boundaries: deny escalation persistence, code_exec brid
         h_sec_soft.setSink(.{ .context = &recorder, .emit = HookRecorder.emit });
         defer h_sec_soft.setSink(null);
 
+        const pre_fb = try h_sec_soft.runtime.before_tool_gate.?(h_sec_soft.runtime.before_tool_context, read_tool.?, tool_ctx, read_args);
+        try std.testing.expect(pre_fb != null);
+        try std.testing.expect(std.mem.indexOf(u8, pre_fb.?.text, "Blocked by preToolUse hook #1: CapabilityDenied") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pre_fb.?.text, "echo pre") == null);
         const post_fb = try h_sec_soft.runtime.after_tool_execute.?(h_sec_soft.runtime.before_tool_context, read_tool.?, tool_ctx, read_args, .{ .text = "hello\n" });
         try std.testing.expect(post_fb != null);
-        try std.testing.expect(std.mem.indexOf(u8, post_fb.?, "[postToolUse hook denied]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, post_fb.?, "[postToolUse hook #1 denied: CapabilityDenied]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, post_fb.?, "echo post") == null);
         try h_sec_soft.runtime.on_turn_stop.?(h_sec_soft.runtime.before_tool_context);
         try std.testing.expect(recorder.saw_stop_denied);
     }

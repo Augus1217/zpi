@@ -418,16 +418,20 @@ pub const Agent = struct {
                 call_idx += 1;
                 try sink.emit(sink.context, .{ .tool_start = call });
                 const tool_started = model.Timing.start(self.timing, self.io);
-                const result: ToolResult = if (steered)
-                    .{ .text = "Skipped due to queued user message.", .is_error = true }
+                const exec: ToolExecOutcome = if (steered)
+                    .{ .result = .{ .text = "Skipped due to queued user message.", .is_error = true } }
                 else if (rejected_batch) |reason_text|
-                    .{ .text = try std.fmt.allocPrint(turn_alloc, "{s} No calls in this batch were executed. Re-issue the corrected tool calls.", .{reason_text}), .is_error = true }
+                    .{ .result = .{ .text = try std.fmt.allocPrint(turn_alloc, "{s} No calls in this batch were executed. Re-issue the corrected tool calls.", .{reason_text}), .is_error = true } }
                 else
                     try self.executeTool(call, turn_alloc, sink, null, request_tools);
                 model.Timing.finish(self.timing, self.io, tool_started, "tool_execute_only");
-                try self.appendToolResult(turn_alloc, call, result);
+                try self.appendToolResult(turn_alloc, call, exec.result);
                 try self.notifyCommit(sink);
-                try sink.emit(sink.context, .{ .tool_end = .{ .call = call, .result = result } });
+                try sink.emit(sink.context, .{ .tool_end = .{ .call = call, .result = exec.result } });
+                if (exec.post_error) |err| {
+                    if (call_idx == calls.len) self.unresolved_tools = false;
+                    return err;
+                }
             }
             self.unresolved_tools = false;
             if (pending_steering == null) {
@@ -672,7 +676,7 @@ pub const Agent = struct {
             sink_mutex: *std.Io.Mutex,
             tools: []const Tool,
             arena: std.heap.ArenaAllocator,
-            outcome: anyerror!ToolResult = .{ .text = "" },
+            outcome: anyerror!ToolExecOutcome = .{ .result = .{ .text = "" } },
             fn run(w: *@This()) void {
                 w.outcome = w.agent_ptr.executeTool(w.call, w.arena.allocator(), w.sink, w.sink_mutex, w.tools);
             }
@@ -709,12 +713,15 @@ pub const Agent = struct {
         for (workers[0..started]) |*worker| {
             _ = worker.outcome catch |err| return err;
         }
+        var batch_post_error: ?anyerror = null;
         for (batch, workers[0..started]) |call, *worker| {
-            const result = worker.outcome catch unreachable;
-            try self.appendToolResult(worker.arena.allocator(), call, result);
+            const exec = worker.outcome catch unreachable;
+            try self.appendToolResult(worker.arena.allocator(), call, exec.result);
             try self.notifyCommit(sink);
-            try sink.emit(sink.context, .{ .tool_end = .{ .call = call, .result = result } });
+            try sink.emit(sink.context, .{ .tool_end = .{ .call = call, .result = exec.result } });
+            if (batch_post_error == null and exec.post_error != null) batch_post_error = exec.post_error;
         }
+        if (batch_post_error) |err| return err;
     }
 
     fn appendToolResult(self: *Agent, scratch: std.mem.Allocator, call: model.ToolCall, result: ToolResult) !void {
@@ -758,10 +765,15 @@ pub const Agent = struct {
             };
         }
     };
-    fn executeTool(self: *Agent, call: model.ToolCall, allocator: std.mem.Allocator, sink: Sink, sink_mutex: ?*std.Io.Mutex, tools: []const Tool) !ToolResult {
+    const ToolExecOutcome = struct {
+        result: ToolResult,
+        post_error: ?anyerror = null,
+    };
+
+    fn executeTool(self: *Agent, call: model.ToolCall, allocator: std.mem.Allocator, sink: Sink, sink_mutex: ?*std.Io.Mutex, tools: []const Tool) !ToolExecOutcome {
         for (tools) |tool| {
             if (!std.mem.eql(u8, call.name, tool.definition.name)) continue;
-            if (!tool.available()) return .{ .text = "Tool failed: PluginUnavailable", .is_error = true };
+            if (!tool.available()) return .{ .result = .{ .text = "Tool failed: PluginUnavailable", .is_error = true } };
             var update = Update{ .call = call, .sink = sink, .plugin_id = tool.plugin_id, .io = self.io, .mutex = sink_mutex };
             var authorization: ?security.Authorization = null;
             const context: ToolContext = .{
@@ -781,7 +793,7 @@ pub const Agent = struct {
             if (!tool.defer_authorization) if (self.authorize_tool) |authorize| authorize(self.security_context, tool, context, call.arguments, &authorization) catch |err| {
                 if (err == error.CapabilityDenied) {
                     if (self.fail_stop_on_denial) return error.CapabilityDenied;
-                    return authorizationDenied(allocator, authorization);
+                    return .{ .result = try authorizationDenied(allocator, authorization) };
                 }
                 return err;
             };
@@ -803,17 +815,17 @@ pub const Agent = struct {
                     if (err == error.Canceled or err == error.OutOfMemory) return err;
                     if (err == error.CapabilityDenied) {
                         if (self.fail_stop_on_denial) return error.CapabilityDenied;
-                        return authorizationDenied(allocator, authorization);
+                        return .{ .result = try authorizationDenied(allocator, authorization) };
                     }
                     if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
                         return err;
                     }
                     // Fail closed: never allow tool execution when a policy/security gate errors.
-                    return .{ .text = try allocator.print("Tool blocked by gate: {s}", .{@errorName(err)}), .is_error = true };
+                    return .{ .result = .{ .text = try allocator.print("Tool blocked by gate: {s}", .{@errorName(err)}), .is_error = true } };
                 };
                 if (gated) |blocked| {
                     if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .failed);
-                    return blocked;
+                    return .{ .result = blocked };
                 }
             }
             if (self.before_tool_execute) |hook| {
@@ -841,7 +853,7 @@ pub const Agent = struct {
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
                 if (err == error.CapabilityDenied) {
                     if (self.fail_stop_on_denial) return error.CapabilityDenied;
-                    return authorizationDenied(allocator, authorization);
+                    return .{ .result = try authorizationDenied(allocator, authorization) };
                 }
                 if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
                     return err;
@@ -852,15 +864,16 @@ pub const Agent = struct {
                         break :blk null;
                     };
                     if (formatted) |custom_msg| {
-                        return .{ .text = custom_msg, .is_error = true };
+                        return .{ .result = .{ .text = custom_msg, .is_error = true } };
                     }
                 }
-                return .{ .text = try allocator.print("Tool failed: {s}", .{@errorName(err)}), .is_error = true };
+                return .{ .result = .{ .text = try allocator.print("Tool failed: {s}", .{@errorName(err)}), .is_error = true } };
             };
             if (update.failure) |failure| {
                 if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .unknown);
                 return failure;
             }
+            var post_error: ?anyerror = null;
             if (self.after_tool_execute) |after_hook| {
                 const extra_opt = after_hook(self.before_tool_context, tool, context, call.arguments, result) catch |err| blk: {
                     if (err == error.Canceled or err == error.OutOfMemory) {
@@ -868,10 +881,12 @@ pub const Agent = struct {
                         return err;
                     }
                     if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
-                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .denied);
-                        return err;
+                        // Preserve the completed tool's real audit outcome and result;
+                        // the caller will commit the tool result and then fail-stop.
+                        post_error = err;
+                        break :blk @as(?[]const u8, null);
                     }
-                    break :blk null;
+                    break :blk @as(?[]const u8, null);
                 };
                 if (extra_opt) |extra| {
                     if (extra.len > 0) {
@@ -882,26 +897,26 @@ pub const Agent = struct {
                     }
                 }
             }
-            if (self.tool_result_filter) |filter_fn| {
+            if (post_error == null) if (self.tool_result_filter) |filter_fn| {
                 const filtered_opt = filter_fn(self.before_tool_context, tool, context, call.arguments, result) catch |err| blk: {
                     if (err == error.Canceled or err == error.OutOfMemory) {
                         if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (err == error.Canceled) .cancelled else .unknown);
                         return err;
                     }
                     if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
-                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .denied);
-                        return err;
+                        post_error = err;
+                        break :blk @as(?ToolResult, null);
                     }
-                    break :blk null;
+                    break :blk @as(?ToolResult, null);
                 };
                 if (filtered_opt) |filtered| {
                     result = filtered;
                 }
-            }
+            };
             if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (result.is_error) .failed else .allowed);
-            return result;
+            return .{ .result = result, .post_error = post_error };
         }
-        return .{ .text = try allocator.print("Unknown tool: {s}", .{call.name}), .is_error = true };
+        return .{ .result = .{ .text = try allocator.print("Unknown tool: {s}", .{call.name}), .is_error = true } };
     }
 };
 

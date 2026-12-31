@@ -3335,7 +3335,7 @@ pub const Harness = struct {
         if (self.session_mode != .default) return null;
         const rules = self.settings.hooks.pre_tool_use;
         if (rules.len == 0) return null;
-        for (rules) |rule| {
+        for (rules, 0..) |rule, idx| {
             if (!harness_hooks.hookMatchesTool(rule.matcher, tool.definition.name)) continue;
             const payload = try std.json.Stringify.valueAlloc(tool_ctx.allocator, .{
                 .event = "preToolUse",
@@ -3348,7 +3348,7 @@ pub const Harness = struct {
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
                 if (self.deny_permissions and isSecurityBoundaryError(err)) return err;
                 return .{
-                    .text = try std.fmt.allocPrint(tool_ctx.allocator, "Blocked by preToolUse hook ({s}): {s}", .{ rule.command, @errorName(err) }),
+                    .text = try std.fmt.allocPrint(tool_ctx.allocator, "Blocked by preToolUse hook #{d}: {s}", .{ idx + 1, @errorName(err) }),
                     .is_error = true,
                 };
             };
@@ -3425,7 +3425,7 @@ pub const Harness = struct {
         }
         if (self.session_mode == .default) {
             const rules = self.settings.hooks.post_tool_use;
-            for (rules) |rule| {
+            for (rules, 0..) |rule, idx| {
                 if (!harness_hooks.hookMatchesTool(rule.matcher, tool.definition.name)) continue;
                 const payload = try std.json.Stringify.valueAlloc(tool_ctx.allocator, .{
                     .event = "postToolUse",
@@ -3440,7 +3440,7 @@ pub const Harness = struct {
                     if (self.deny_permissions and isSecurityBoundaryError(err)) return err;
                     if (err == error.CapabilityDenied) {
                         if (feedback.items.len > 0) try feedback.append(tool_ctx.allocator, '\n');
-                        try feedback.print(tool_ctx.allocator, "[postToolUse hook denied] {s}: CapabilityDenied", .{rule.command});
+                        try feedback.print(tool_ctx.allocator, "[postToolUse hook #{d} denied: CapabilityDenied]", .{idx + 1});
                     }
                     continue;
                 };

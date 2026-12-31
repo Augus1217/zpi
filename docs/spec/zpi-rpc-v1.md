@@ -216,7 +216,7 @@ All commands below require the server to be idle (`AgentBusy` otherwise):
 | `tool_execution_start` | `id`, `name`, `arguments` | `arguments` is the parsed JSON object passed to the tool. |
 | `tool_execution_update` | `id`, `name`, `result` | Live streaming tool update (`text`, `is_error`, optional `details`). |
 | `tool_execution_end` | `id`, `result` | Final tool result (`text`, `is_error`, optional `details`). |
-| `approval_request` | `requestId`, `capability`, `source`, `targetKind`, optional `target`, `scopeOptions` | Emitted in `--security secure` when `capabilities.approval` is negotiated `true` (never in `--unattended`). |
+| `approval_request` | `requestId`, `capability`, `source`, `targetKind`, optional `target`, `scopeOptions` | Emitted in `--security secure` when `capabilities.approval` is negotiated `true` (never in `--unattended` or `--permission-mode deny`). |
 | `auto_retry_start` | `attempt`, `max_attempts`, `delay_ms`, `error_code` | Automatic transient provider retry scheduled. |
 | `auto_retry_end` | `success`, `attempt`, optional `error_code` | Retry attempt settled. |
 | `compaction` | `tokens_before`, optional `first_kept_id`, `automatic` | Context compaction completed. |
@@ -226,6 +226,7 @@ All commands below require the server to be idle (`AgentBusy` otherwise):
 | `turn_end` | `turnId`, `aborted`, `elapsedMs`, optional `stopReason`, `usage` | Emitted right before `agent_settled` when `capabilities.turnEvents` is negotiated `true`. |
 | `goal_update` | `phase`, `iteration`, `maxIterations`, optional `detail` | Emitted during `/goal` autonomous loops when `capabilities.turnEvents` is negotiated `true`. |
 | `plugin_diagnostic` | `pluginId`, `phase`, `code` | Emitted for first-party JS/TS plugin lifecycle diagnostics when `capabilities.turnEvents` is negotiated `true`. |
+| `hook_diagnostic` | `event`, `code` | Emitted when a non-fatal shell hook (such as `stop`) is denied in `--security secure` without `--permission-mode deny` and `capabilities.turnEvents` is negotiated `true`. |
 | `agent_settled` | `aborted` | Settlement barrier for every started turn. |
 
 ## Lifecycle and security
