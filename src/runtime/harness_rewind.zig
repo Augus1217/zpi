@@ -268,3 +268,7 @@ pub fn rewind(self: *Harness, allocator: std.mem.Allocator, raw_arg: []const u8)
     try out.appendSlice(allocator, "]\n");
     return out.toOwnedSlice(allocator);
 }
+
+test {
+    std.testing.refAllDecls(@This());
+}

@@ -442,3 +442,7 @@ pub fn onTurnStopErased(context: ?*anyopaque) anyerror!void {
         self.gpa.free(res.output);
     }
 }
+
+test {
+    std.testing.refAllDecls(@This());
+}

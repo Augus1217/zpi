@@ -246,14 +246,6 @@ pub fn isReadOnlyModeSafeTool(tool: agent.Tool) bool {
     return tool.read_only_concurrent or std.mem.eql(u8, tool.definition.name, "web_fetch");
 }
 
-pub fn isPlanMode(self: *const Harness) bool {
-    return self.session_mode == .plan;
-}
-
-pub fn isReadOnlyMode(self: *const Harness) bool {
-    return self.session_mode == .read_only;
-}
-
 pub fn toolsForMode(self: *const Harness, mode: harness_mod.SessionMode) []agent.Tool {
     return switch (mode) {
         .default => self.all_enabled_tools,
@@ -301,11 +293,9 @@ pub fn setSessionMode(self: *Harness, mode: harness_mod.SessionMode) error{Backg
         }
     }
     self.session_mode = mode;
-    activateToolsForMode(
-        self,
-    );
+    activateToolsForMode(self);
 }
 
-pub fn setPlanMode(self: *Harness, enabled: bool) error{BackgroundTasksActive}!void {
-    return self.setHarness.SessionMode(if (enabled) .plan else .default);
+test {
+    std.testing.refAllDecls(@This());
 }

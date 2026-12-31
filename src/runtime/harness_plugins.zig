@@ -410,3 +410,7 @@ pub fn runPluginCommand(self: *Harness, a: std.mem.Allocator, name: []const u8, 
     }
     return error.UnknownPluginCommand;
 }
+
+test {
+    std.testing.refAllDecls(@This());
+}

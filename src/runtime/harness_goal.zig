@@ -222,3 +222,7 @@ fn finishGoalRecord(
     if (verify_passed) |ok| self.goal_record.verify_passed = ok;
     if (blocked_reason) |reason| self.goal_record.setBlockedReason(self.gpa, reason);
 }
+
+test {
+    std.testing.refAllDecls(@This());
+}

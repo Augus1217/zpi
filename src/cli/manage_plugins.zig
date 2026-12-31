@@ -709,3 +709,7 @@ const plugin_dts_template =
 
 // -----------------------------------------------------------------------------
 // Unit tests
+
+test {
+    std.testing.refAllDecls(@This());
+}

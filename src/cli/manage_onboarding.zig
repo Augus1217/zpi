@@ -1003,3 +1003,7 @@ fn readOnboardingLine(a: std.mem.Allocator, io: std.Io, file: std.Io.File) !?[]u
     }
     return try out.toOwnedSlice(a);
 }
+
+test {
+    std.testing.refAllDecls(@This());
+}

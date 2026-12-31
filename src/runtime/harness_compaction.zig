@@ -268,3 +268,7 @@ pub fn summarizeBranch(self: *Harness, departing: []const zpi.session.EntryView)
     if (summary.len == 0) return error.BranchSummaryFailed;
     return try self.gpa.dupe(u8, summary);
 }
+
+test {
+    std.testing.refAllDecls(@This());
+}
