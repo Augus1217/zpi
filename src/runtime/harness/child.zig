@@ -347,16 +347,23 @@ pub fn runChild(
     const ChildSinkBridge = struct {
         inner: agent.Sink,
         store: ?*zpi.session.Store,
-        committed_usage: zpi.model.Usage = .{},
+        harness: @TypeOf(self),
+        launched_generation: u64,
+        selection: @TypeOf(child_selection),
         req_usage: zpi.model.Usage = .{},
-        requests: usize = 0,
+        pending_requests: usize = 0,
         fn flushReq(bridge: *@This()) void {
-            bridge.committed_usage.input_tokens +|= bridge.req_usage.input_tokens;
-            bridge.committed_usage.output_tokens +|= bridge.req_usage.output_tokens;
-            bridge.committed_usage.cache_read_tokens +|= bridge.req_usage.cache_read_tokens;
-            bridge.committed_usage.cache_write_tokens +|= bridge.req_usage.cache_write_tokens;
-            bridge.committed_usage.total_tokens +|= bridge.req_usage.total_tokens;
+            const has_usage = bridge.req_usage.input_tokens > 0 or bridge.req_usage.output_tokens > 0 or
+                bridge.req_usage.cache_read_tokens > 0 or bridge.req_usage.cache_write_tokens > 0;
+            if (bridge.pending_requests == 0 and !has_usage) return;
+            bridge.harness.recordSubagentUsageForGeneration(
+                bridge.launched_generation,
+                bridge.selection,
+                bridge.req_usage,
+                bridge.pending_requests,
+            );
             bridge.req_usage = .{};
+            bridge.pending_requests = 0;
         }
         fn emit(raw: *anyopaque, event: agent.Event) anyerror!void {
             const bridge: *@This() = @ptrCast(@alignCast(raw));
@@ -364,9 +371,10 @@ pub fn runChild(
                 switch (event.provider) {
                     .start => {
                         bridge.flushReq();
-                        bridge.requests += 1;
+                        bridge.pending_requests += 1;
                     },
                     .usage => |u| bridge.req_usage = u,
+                    .done => bridge.flushReq(),
                     else => {},
                 }
             }
@@ -379,11 +387,11 @@ pub fn runChild(
     var bridge: ChildSinkBridge = .{
         .inner = sink,
         .store = if (child_store != null) &child_store.? else null,
+        .harness = self,
+        .launched_generation = launched_generation,
+        .selection = child_selection,
     };
-    defer {
-        bridge.flushReq();
-        self.recordSubagentUsageForGeneration(launched_generation, child_selection, bridge.committed_usage, bridge.requests);
-    }
+    defer bridge.flushReq();
     try child.prompt(child_prompt, .{ .context = &bridge, .emit = ChildSinkBridge.emit });
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(ctx.allocator);

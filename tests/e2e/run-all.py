@@ -22,6 +22,7 @@ def build_unit_suites() -> list[tuple[str, list[str]]]:
         ("unit/test-package-release.py", [py, "tests/unit/test-package-release.py"]),
         ("unit/test-install.py", [py, "tests/unit/test-install.py"]),
         ("unit/test-distribution.py", [py, "tests/unit/test-distribution.py"]),
+        ("unit/test-zpi-action.py", [py, "tests/unit/test-zpi-action.py"]),
         ("unit/test-bench-smoke.py", [py, "tests/unit/test-bench-smoke.py"]),
     ]
 
@@ -43,6 +44,7 @@ def build_integration_suites(zpi: Path, pi_sdk: str) -> list[tuple[str, list[str
         ("integration/test-ux-protocol-subagent.py", [py, "tests/integration/test-ux-protocol-subagent.py", zpi_str]),
         ("integration/test-subagent-goal.py", [py, "tests/integration/test-subagent-goal.py", zpi_str]),
         ("integration/test-usability-upgrades.py", [py, "tests/integration/test-usability-upgrades.py", zpi_str]),
+        ("integration/test-ci-budgets.py", [py, "tests/integration/test-ci-budgets.py", zpi_str]),
         ("integration/test-connectivity-extensibility.py", [py, "tests/integration/test-connectivity-extensibility.py"]),
         ("integration/test-context-budget.py", [py, "tests/integration/test-context-budget.py"]),
         ("integration/test-acp.py", [py, "tests/integration/test-acp.py", zpi_str]),

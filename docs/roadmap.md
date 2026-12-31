@@ -35,22 +35,38 @@ Focus: Turning Zpi into a resilient daily-driver coding agent with durable rollb
 
 ---
 
-## `v0.6.6` — Headless Daemon, Official CI Suite & Structured Autonomous Loops *(Planned)*
+## `v0.6.6` — Security Hardening, Prompt/Skill Governance & CI Automation Budgets *(In Progress)*
 
-Focus: Turning Zpi's `1.73 MB` Linux `-Dtui=none` binary and `87.2 MiB` 32-session footprint into a best-in-class headless agent runtime for servers, containers, CI, and remote control.
+Focus: Delivering the security boundary hardening, prompt/skill ergonomics, model discovery upgrades, and non-interactive CI budget controls as a focused, high-confidence release ahead of the multi-session daemon milestone.
 
-- **Persistent Multi-Session Daemon (`zpi serve`)**
-  - Single long-lived daemon hosting multiple workspaces, sessions, background jobs, and concurrent permission approval queues over authenticated HTTP / WebSocket / SSE.
-  - `zpi attach <session>` lets local terminals detach/reattach cleanly without interrupting running turns; exposes a clean control surface for `zpi-web`, editor clients, and remote controllers (e.g. mobile/Telegram/WebRTC bridges).
-- **Official CI & Automation Suite (`zpi-action`)**
-  - Ready-to-use GitHub Action powered by the `1.73 MB` Linux headless archive for sub-second startup in CI runners.
-  - Hard execution budgets (`--max-cost`, `--max-turns`, `--timeout`), structured JSON verdict output (`--output-schema`), and turnkey recipes for PR review, CI failure diagnosis, and issue triage.
-- **Structured Autonomous Loops (`/goal` v2)**
-  - Upgrade `/goal` from flat iteration retries into a multi-stage task DAG with explicit verification commands, diagnostic failure feedback, cost/time circuit breakers, and auditable completion summaries.
+- **Security & Permission Boundary Hardening *(Implemented on `main`)***
+  - Explicit `--permission-mode` (`interactive`, `once_only`, `deny`) with fail-stop enforcement across CLI, ACP, RPC, and `code_exec` bridges.
+  - Endpoint-credential binding across `init`, `auth login`, `auth set`, `models sync`, and legacy `auth.json` entries; native read-only / Plan mode write guards, shell hook command redaction, atomic ACP `session/new` persistence, and Windows strict-isolation + `MoveFileExW` self-update fixes.
+- **Prompt Customization & Tiered Skill Disclosure *(Implemented on `main`)***
+  - User-level `~/.zpi/agent/SYSTEM.md` and `APPEND_SYSTEM.md` overrides with automatic fallback to built-in prompts.
+  - Tiered skill prompt disclosure with an on-demand `skill_search` tool to keep default prompts compact when many skills are installed.
+- **Model Discovery, Distribution Channels & ACP v1 SDK *(Implemented on `main`)***
+  - Custom provider enrichment from `models.dev`, automatic `/models` endpoint probing during `zpi init`, `ZPI_MODELS_JSON` whole-provider replacement, TUI/ACP runtime model & credential hot-reload, opt-in Keenable `web_search`, and polished TUI model picker.
+  - Verified Nightly & PR Preview distribution channels (`zpi-core.wasm` + SDK archive verification) and extracted native `acp_sdk` v1 (`ExitPlanMode` approval, standalone Zig Worker helper).
+- **CI Execution Budgets & Official `zpi-action` *(Implemented on `main`)***
+  - Hard execution budgets (`--max-cost <usd>`, `--timeout <sec>`) paired with existing `--max-turns`, `--output-schema`, and `--permission-mode deny`, emitting deterministic exit codes (`3` / `124` / `1`) and structured JSON termination reasons (including subagent cost aggregation).
+  - Ready-to-use GitHub Action (`action.yml` / `zpi-action`) powered by the `1.73 MB` Linux headless archive with SHA-256 verification and turnkey recipes in `examples/github-actions/` for PR review, CI failure diagnosis, and issue triage (see [`docs/github-action.md`](github-action.md)).
 
 ---
 
-## `v0.6.7` — Windows Production Readiness & Flagship ACP Experience *(Planned)*
+## `v0.6.7` — Headless Daemon (`zpi serve`) & Structured Autonomous Loops (`/goal` v2) *(Planned)*
+
+Focus: Turning Zpi's `1.73 MB` Linux `-Dtui=none` binary and `87.2 MiB` 32-session footprint into a best-in-class headless agent runtime for servers, containers, and remote control.
+
+- **Persistent Multi-Session Daemon (`zpi serve` & `zpi attach`)**
+  - Single long-lived daemon hosting bounded concurrent workspaces, sessions, background jobs, and permission approval queues over authenticated HTTP / WebSocket / SSE (loopback or `0600` Unix domain socket by default with high-entropy bearer token auth).
+  - `zpi attach <session>` lets local terminals detach/reattach cleanly without interrupting running turns; exposes a clean control surface for `zpi-web`, editor clients, and remote controllers (e.g. mobile/Telegram/WebRTC bridges).
+- **Structured Autonomous Loops (`/goal` v2)**
+  - Upgrade `/goal` from flat iteration retries into a bounded multi-stage task DAG with per-stage verification commands, diagnostic failure feedback, stage-level `/rewind` checkpoints, cost/time circuit breakers, and auditable completion summaries.
+
+---
+
+## `v0.6.8` — Windows Production Readiness & Flagship ACP Experience *(Planned)*
 
 Focus: Closing the remaining platform and editor gaps so Zpi feels native across every major developer environment.
 
@@ -64,7 +80,7 @@ Focus: Closing the remaining platform and editor gaps so Zpi feels native across
 
 ## `v0.7.0` — Stable Contracts & Reproducible Real-World Benchmarks *(Target Milestone)*
 
-Focus: Consolidating `v0.6.5`–`v0.6.7` into a production-stable minor release backed by hard engineering evidence.
+Focus: Consolidating `v0.6.5`–`v0.6.8` into a production-stable minor release backed by hard engineering evidence.
 
 - **Frozen Public Contracts**
   - Stabilize JSONL RPC v1, Native Plugin ABI, and `settings.json` schema with documented migration guarantees and backwards-compatibility tests.

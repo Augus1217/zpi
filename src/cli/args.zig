@@ -86,6 +86,8 @@ pub const Options = struct {
     unattended: bool = false,
     full_access: bool = false,
     max_turns: ?usize = null,
+    max_cost_usd: ?f64 = null,
+    timeout_seconds: ?u64 = null,
     output_schema: ?[]const u8 = null,
     context_files: bool = false,
     no_context_files: bool = false,
@@ -397,6 +399,23 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
             result.max_turns = limit;
             continue;
         }
+        if (!positional_only and (std.mem.eql(u8, arg, "--max-cost") or std.mem.startsWith(u8, arg, "--max-cost="))) {
+            const prefix = "--max-cost=";
+            const value = if (std.mem.eql(u8, arg, "--max-cost")) try takeValue(args, &i) else arg[prefix.len..];
+            if (value.len == 0 or std.mem.indexOfAny(u8, value, " \t\r\n_xXpP") != null) return error.InvalidMaxCost;
+            const limit = std.fmt.parseFloat(f64, value) catch return error.InvalidMaxCost;
+            if (!std.math.isFinite(limit) or limit <= 0.0 or limit > 10_000.0) return error.InvalidMaxCost;
+            result.max_cost_usd = limit;
+            continue;
+        }
+        if (!positional_only and (std.mem.eql(u8, arg, "--timeout") or std.mem.startsWith(u8, arg, "--timeout="))) {
+            const prefix = "--timeout=";
+            const value = if (std.mem.eql(u8, arg, "--timeout")) try takeValue(args, &i) else arg[prefix.len..];
+            const limit = std.fmt.parseInt(u64, value, 10) catch return error.InvalidTimeout;
+            if (limit == 0 or limit > 86_400) return error.InvalidTimeout;
+            result.timeout_seconds = limit;
+            continue;
+        }
         if (!positional_only and std.mem.eql(u8, arg, "--enable-project-context")) {
             result.context_files = true;
             continue;
@@ -584,6 +603,9 @@ pub fn parse(allocator: std.mem.Allocator, args: []const [:0]const u8, stdin_is_
     }
     result.mode = selected_mode orelse .auto;
     if (result.mode == .auto) result.mode = if (stdin_is_tty and stdout_is_tty) .interactive else .print;
+    if (result.timeout_seconds != null and (result.mode == .interactive or result.mode == .rpc or result.mode == .acp)) {
+        return error.TimeoutRequiresSingleShotMode;
+    }
     if (result.no_session and result.session != null) return error.ConflictingSessionOptions;
     if (result.continue_session and (result.session != null or result.no_session)) return error.ConflictingSessionOptions;
     if (result.session_dir) |path| {
@@ -907,4 +929,30 @@ test "CLI parses --permission-mode and enforces unattended compatibility" {
     try std.testing.expectError(error.MissingValue, parse(a, &.{ "--mode", "acp", "--permission-mode" }, false, false));
     try std.testing.expectError(error.ConflictingPermissionMode, parse(a, &.{ "--unattended", "--permission-mode", "interactive", "-p", "hi" }, false, false));
     try std.testing.expectError(error.ConflictingPermissionMode, parse(a, &.{ "--unattended", "--permission-mode=once-only", "-p", "hi" }, false, false));
+}
+
+test "CLI parses --max-cost and --timeout and rejects invalid values" {
+    const a = std.testing.allocator;
+    var ok = try parse(a, &.{ "--max-cost", "0.25", "--timeout", "120", "-p", "hi" }, false, false);
+    defer ok.prompt.deinit(a);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), ok.max_cost_usd.?, 1e-9);
+    try std.testing.expectEqual(@as(?u64, 120), ok.timeout_seconds);
+
+    var inline_ok = try parse(a, &.{ "--max-cost=5", "--timeout=86400", "-p", "hi" }, false, false);
+    defer inline_ok.prompt.deinit(a);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), inline_ok.max_cost_usd.?, 1e-9);
+    try std.testing.expectEqual(@as(?u64, 86_400), inline_ok.timeout_seconds);
+
+    for ([_][:0]const u8{ "0", "-1", "10000.01", "nan", "inf", "abc", "", " 1.0", "0x10" }) |bad_cost| {
+        try std.testing.expectError(error.InvalidMaxCost, parse(a, &.{ "--max-cost", bad_cost, "hi" }, false, false));
+    }
+    try std.testing.expectError(error.MissingValue, parse(a, &.{"--max-cost"}, false, false));
+
+    for ([_][:0]const u8{ "0", "-5", "86401", "1.5", "abc", "" }) |bad_timeout| {
+        try std.testing.expectError(error.InvalidTimeout, parse(a, &.{ "--timeout", bad_timeout, "hi" }, false, false));
+    }
+    try std.testing.expectError(error.MissingValue, parse(a, &.{"--timeout"}, false, false));
+    try std.testing.expectError(error.TimeoutRequiresSingleShotMode, parse(a, &.{ "--timeout", "10" }, true, true));
+    try std.testing.expectError(error.TimeoutRequiresSingleShotMode, parse(a, &.{ "--mode", "rpc", "--timeout", "10" }, false, false));
+    try std.testing.expectError(error.TimeoutRequiresSingleShotMode, parse(a, &.{ "--mode", "acp", "--timeout", "10" }, false, false));
 }

@@ -119,6 +119,8 @@ const help = @import("manage").formatHelp(
     \\  --permission-mode MODE     Approval policy: interactive (default), once-only, or deny (auto-deny fail-stop)
     \\  --unattended               Headless fail-stop mode requiring secure + policy + sandbox + audit
     \\  --max-turns N              Limit agent turns per prompt (1..10000; default unlimited)
+    \\  --max-cost USD             Limit estimated USD cost across turns and subagents (>0..10000; exits 3)
+    \\  --timeout SECONDS          Wall-clock timeout for print/json modes (1..86400; exits 124)
     \\  --output-schema PATH       Require final JSON output matching a JSON Schema file
     \\  --enable-project-context   Load AGENTS.md/CLAUDE.md as inert data
     \\  --no-context-files         Disable project context loading
@@ -143,6 +145,7 @@ const help = @import("manage").formatHelp(
 
 var active_interrupt: ?*zpi.model.Interrupt = null;
 const shutdown_requested = &adapter_mod.shutdown_requested;
+var timeout_fired = std.atomic.Value(bool).init(false);
 
 fn handleSigint() void {
     if (@atomicLoad(?*zpi.model.Interrupt, &active_interrupt, .acquire)) |interrupt| {
@@ -155,9 +158,66 @@ fn handleSigterm() void {
     handleSigint();
 }
 
+const TimeoutWatchdog = struct {
+    io: std.Io,
+    target: *zpi.model.Interrupt,
+    timed_out: *std.atomic.Value(bool),
+    stop_wake: zpi.model.Interrupt,
+    timeout_seconds: u64,
+    thread: ?std.Thread = null,
+
+    fn init(io: std.Io, target: *zpi.model.Interrupt, timed_out: *std.atomic.Value(bool), timeout_seconds: u64) !TimeoutWatchdog {
+        return .{
+            .io = io,
+            .target = target,
+            .timed_out = timed_out,
+            .stop_wake = try zpi.model.Interrupt.init(),
+            .timeout_seconds = timeout_seconds,
+        };
+    }
+
+    fn start(self: *TimeoutWatchdog) !void {
+        self.thread = try std.Thread.spawn(.{}, runWatchdog, .{self});
+    }
+
+    fn deinit(self: *TimeoutWatchdog) void {
+        self.stop_wake.trigger();
+        if (self.thread) |thread| thread.join();
+        self.stop_wake.deinit(self.io);
+    }
+
+    fn waitStop(wake: *zpi.model.Interrupt, io: std.Io) std.Io.Cancelable!void {
+        return wake.cancel().wait(io);
+    }
+
+    fn waitTimer(io: std.Io, seconds: u64) std.Io.Cancelable!void {
+        return io.sleep(.fromSeconds(@intCast(seconds)), .awake);
+    }
+
+    fn runWatchdog(self: *TimeoutWatchdog) void {
+        const Completion = union(enum) {
+            stop: std.Io.Cancelable!void,
+            timer: std.Io.Cancelable!void,
+        };
+        var storage: [2]Completion = undefined;
+        var select = std.Io.Select(Completion).init(self.io, &storage);
+        defer select.cancelDiscard();
+        select.concurrent(.stop, waitStop, .{ &self.stop_wake, self.io }) catch return;
+        select.concurrent(.timer, waitTimer, .{ self.io, self.timeout_seconds }) catch return;
+        switch (select.await() catch return) {
+            .timer => |res| if (res) |_| {
+                self.timed_out.store(true, .release);
+                self.target.trigger();
+            } else |_| {},
+            .stop => {},
+        }
+    }
+};
+
 pub fn main(init: std.process.Init) void {
-    run(init) catch |err| {
+    run(init) catch |raw_err| {
         if (shutdown_requested.load(.acquire)) std.process.exit(143);
+        const err = if (raw_err == error.Canceled and timeout_fired.load(.acquire)) error.ExecutionTimeout else raw_err;
         var buffer: [2048]u8 = undefined;
         var stderr = std.Io.File.stderr().writerStreaming(init.io, &buffer);
         error_hint.report(&stderr.interface, err, verboseProbe(init)) catch {};
@@ -415,7 +475,7 @@ fn run(init: std.process.Init) !void {
     }
     const effective_plugin_paths = merged_plugins.items;
 
-    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp or effective_plugin_paths.len > 0 or options.extensions.items.len > 0) try zpi.model.Interrupt.init() else null;
+    var interrupt: ?zpi.model.Interrupt = if (options.mode == .interactive or options.mode == .rpc or options.mode == .acp or options.timeout_seconds != null or effective_plugin_paths.len > 0 or options.extensions.items.len > 0) try zpi.model.Interrupt.init() else null;
     const Handlers = @import("platform").signals.Handlers(handleSigint, handleSigterm);
     const handle_shutdown = effective_plugin_paths.len > 0;
     var handlers: ?Handlers = null;
@@ -425,6 +485,13 @@ fn run(init: std.process.Init) !void {
             @atomicStore(?*zpi.model.Interrupt, &active_interrupt, null, .release);
             int.deinit(init.io);
         }
+    }
+    timeout_fired.store(false, .release);
+    var timeout_watchdog: ?TimeoutWatchdog = null;
+    defer if (timeout_watchdog) |*wd| wd.deinit();
+    if (options.timeout_seconds) |timeout_sec| {
+        timeout_watchdog = try TimeoutWatchdog.init(init.io, &interrupt.?, &timeout_fired, timeout_sec);
+        try timeout_watchdog.?.start();
     }
     if (interrupt) |*int| {
         if (handle_shutdown) shutdown_requested.store(false, .release);
@@ -570,6 +637,9 @@ fn run(init: std.process.Init) !void {
         .deny_permissions = options.unattended or (options.permission_mode == .deny),
         .unattended = options.unattended,
         .max_turns = options.max_turns,
+        .max_cost_usd = options.max_cost_usd,
+        .timeout_seconds = options.timeout_seconds,
+        .timeout_triggered = if (options.timeout_seconds != null) &timeout_fired else null,
         .cancel_token = cancel_token,
     }, if (options.mode == .rpc or options.mode == .acp) null else .{ .context = &adapter, .emit = CliAdapter.emit });
     defer {
@@ -587,6 +657,9 @@ fn run(init: std.process.Init) !void {
     if (options.mode != .rpc and options.mode != .acp) try warnUnmatchedTools(init.io, a, h, options.tools);
     if (h.sandbox_degraded and options.mode != .interactive and options.mode != .rpc and options.mode != .acp) {
         std.Io.File.stderr().writeStreamingAll(init.io, "zpi: warning: OS sandbox unavailable on this host; running unconfined (pass --require-sandbox to fail closed)\n") catch {};
+    }
+    if (options.max_cost_usd != null and h.statusSummary().cost == null and options.mode != .interactive and options.mode != .rpc and options.mode != .acp) {
+        std.Io.File.stderr().writeStreamingAll(init.io, "zpi: warning: --max-cost is set, but pricing is unavailable for the active model; unpriced requests cannot be estimated\n") catch {};
     }
     if (options.mode == .rpc) {
         const timings_enabled = std.mem.eql(u8, init.environ_map.get("ZPI_RPC_TIMINGS") orelse "", "1");

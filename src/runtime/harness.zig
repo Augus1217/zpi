@@ -139,6 +139,12 @@ pub const Options = struct {
     unattended: bool = false,
     /// Upper bound on agent turns per prompt; CLI overrides settings and agent defaults.
     max_turns: ?usize = null,
+    /// Upper bound on estimated USD cost across primary, fallback, compaction, and subagent usage.
+    max_cost_usd: ?f64 = null,
+    /// Wall-clock deadline in seconds for this invocation (enforced via Interrupt watchdog).
+    timeout_seconds: ?u64 = null,
+    /// Shared atomic flag set when `--timeout` expires.
+    timeout_triggered: ?*const std.atomic.Value(bool) = null,
     /// Require local provider credentials before launching MCP, extensions, or plugins.
     validate_credentials: bool = false,
 };
@@ -580,12 +586,17 @@ pub const Harness = struct {
     unattended: bool = false,
     /// Overrides `agent.Agent.max_turns` on every (re)staged runtime; null keeps the default.
     max_turns_override: ?usize = null,
+    max_cost_usd: ?f64 = null,
+    timeout_seconds: ?u64 = null,
+    timeout_triggered: ?*const std.atomic.Value(bool) = null,
     worktree_mutex: std.Io.Mutex = .init,
     goal_mutex: std.Io.Mutex = .init,
     goal_record: goal.Record = .{},
     checkpoint_mutex: std.Io.Mutex = .init,
     checkpoints: checkpoint.Store = .{},
     subagent_usage_mutex: std.Io.Mutex = .init,
+    usage_tracker: SessionUsageTracker = .{},
+    invocation_prior_usd: f64 = 0.0,
     subagent_summary: RoutedUsageSummary = .{},
     compaction_summary: RoutedUsageSummary = .{},
     subagent_manager: subagent.AsyncManager = .{},
@@ -656,6 +667,9 @@ pub const Harness = struct {
             .deny_permissions = options.unattended or options.deny_permissions,
             .unattended = options.unattended,
             .max_turns_override = options.max_turns,
+            .max_cost_usd = options.max_cost_usd,
+            .timeout_seconds = options.timeout_seconds,
+            .timeout_triggered = options.timeout_triggered,
             .approval = null,
             .approval_context = null,
         };
@@ -2117,11 +2131,7 @@ pub const Harness = struct {
         self.checkpoint_mutex.lockUncancelable(self.io);
         self.checkpoints.clear(self.gpa);
         self.checkpoint_mutex.unlock(self.io);
-        self.subagent_usage_mutex.lockUncancelable(self.io);
-        self.subagent_summary = .{};
-        self.compaction_summary = .{};
-        self.session_generation +%= 1;
-        self.subagent_usage_mutex.unlock(self.io);
+        self.resetSessionUsageKeepingInvocationCost();
         return self.statusSummary();
     }
 
@@ -2233,11 +2243,7 @@ pub const Harness = struct {
         self.context_store.clear();
         self.todo_store.clear(self.io, self.gpa);
         self.loadPersistedCheckpoints();
-        self.subagent_usage_mutex.lockUncancelable(self.io);
-        self.subagent_summary = .{};
-        self.compaction_summary = .{};
-        self.session_generation +%= 1;
-        self.subagent_usage_mutex.unlock(self.io);
+        self.resetSessionUsageKeepingInvocationCost();
         installed = true;
         if (self.plugin_context_prompt) |old| {
             self.gpa.free(old);
@@ -2379,7 +2385,18 @@ pub const Harness = struct {
             !std.mem.eql(u8, sel.model, active.selection.model);
         self.subagent_usage_mutex.lockUncancelable(self.io);
         defer self.subagent_usage_mutex.unlock(self.io);
-        if (self.session_generation != launched_generation) return;
+        if (self.session_generation != launched_generation) {
+            if (sel.cost) |pricing| {
+                self.invocation_prior_usd += pricing.estimateUsdForApi(
+                    sel.api,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                );
+            }
+            return;
+        }
         self.subagent_summary.add(sel.api, sel.cost, usage, requests, diff_model);
     }
 
@@ -2406,6 +2423,49 @@ pub const Harness = struct {
         return self.compaction_summary;
     }
 
+    fn resetSessionUsageKeepingInvocationCost(self: *Harness) void {
+        const active = self.snapshotModelConfig();
+        defer active.deinit();
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        defer self.subagent_usage_mutex.unlock(self.io);
+        const snap = self.usage_tracker.snapshot(active.selection.provider, active.selection.model, active.selection.api);
+        self.invocation_prior_usd += snap.primary.estimated_usd + snap.fallback.estimated_usd +
+            self.subagent_summary.estimated_usd + self.compaction_summary.estimated_usd;
+        self.usage_tracker.reset();
+        self.subagent_summary = .{};
+        self.compaction_summary = .{};
+        self.session_generation +%= 1;
+    }
+
+    pub fn totalEstimatedCostUsd(self: *Harness) f64 {
+        const active = self.snapshotModelConfig();
+        defer active.deinit();
+        self.subagent_usage_mutex.lockUncancelable(self.io);
+        defer self.subagent_usage_mutex.unlock(self.io);
+        const snap = self.usage_tracker.snapshot(active.selection.provider, active.selection.model, active.selection.api);
+        return self.invocation_prior_usd +
+            snap.primary.estimated_usd +
+            snap.fallback.estimated_usd +
+            self.subagent_summary.estimated_usd +
+            self.compaction_summary.estimated_usd;
+    }
+
+    pub fn isTimedOut(self: *const Harness) bool {
+        return if (self.timeout_triggered) |flag| flag.load(.acquire) else false;
+    }
+
+    pub fn checkExecutionBudget(self: *Harness) !void {
+        if (self.isTimedOut()) return error.ExecutionTimeout;
+        if (self.max_cost_usd) |limit| {
+            if (self.totalEstimatedCostUsd() >= limit) return error.CostBudgetExceeded;
+        }
+    }
+
+    fn checkBudgetErased(context: ?*anyopaque) anyerror!void {
+        const self: *Harness = @ptrCast(@alignCast(context.?));
+        return self.checkExecutionBudget();
+    }
+
     fn runChildErased(parent: *anyopaque, ctx: agent.ToolContext, request: subagent.Request, sink: agent.Sink) anyerror!subagent.ChildOutput {
         const self: *Harness = @ptrCast(@alignCast(parent));
         return harness_child.runChild(self, ctx, request, sink, loadStoredMessages);
@@ -2413,6 +2473,8 @@ pub const Harness = struct {
 
     pub fn configureSecurity(self: *Harness, runtime: *agent.Agent) void {
         runtime.fail_stop_on_denial = self.deny_permissions;
+        runtime.budget_context = self;
+        runtime.check_budget = checkBudgetErased;
         if (self.security_policy.mode == .compatibility and !self.audit_sink.enabled() and self.security_policy.grants.len == 0) return;
         runtime.security_context = self;
         runtime.authorize_tool = authorizeToolErased;
@@ -3349,9 +3411,13 @@ pub const Harness = struct {
             self.persistCheckpoints();
         }
         try self.emitEvent(.turn_started);
+        self.checkExecutionBudget() catch |err| {
+            self.emitEvent(.{ .turn_error = err }) catch {};
+            return err;
+        };
         const preparation_started = zpi.model.Timing.start(self.runtime.timing, self.io);
         self.runtime.promptMessage(message, .{ .context = self, .emit = agentEmitErased }) catch |err| {
-            var final_err = err;
+            var final_err = if (err == error.Canceled and self.isTimedOut()) error.ExecutionTimeout else err;
             self.runtime.reconcile(.{ .context = self, .emit = agentEmitErased }) catch |reconcile_err| {
                 if (final_err != error.SessionCommitFailed) final_err = reconcile_err;
             };
@@ -3602,17 +3668,42 @@ pub const Harness = struct {
 
     pub fn agentEmitErased(context: *anyopaque, event: agent.Event) anyerror!void {
         const self: *Harness = @ptrCast(@alignCast(context));
-        if (event == .provider and event.provider == .usage) {
-            const serving = self.activeServingSelection();
-            const prompt_tokens = promptTokensForApi(serving.api, event.provider.usage);
-            if (prompt_tokens > 0 and self.runtime.messages.items.len > 0) {
-                self.usage_anchor = .{
-                    .message_count = self.runtime.messages.items.len,
-                    .prompt_tokens = prompt_tokens,
-                    .tool_count = self.enabled_tools.len,
-                };
-            }
-        }
+        if (event == .provider) switch (event.provider) {
+            .start => {
+                const primary = self.statusSummary();
+                const serving = self.activeServingStatus();
+                self.subagent_usage_mutex.lockUncancelable(self.io);
+                self.usage_tracker.beginRequest(
+                    primary.provider,
+                    primary.model,
+                    serving.provider,
+                    serving.model,
+                    serving.api,
+                    serving.cost,
+                );
+                self.subagent_usage_mutex.unlock(self.io);
+            },
+            .usage => |u| {
+                const serving = self.activeServingSelection();
+                self.subagent_usage_mutex.lockUncancelable(self.io);
+                self.usage_tracker.updateActiveUsage(u);
+                self.subagent_usage_mutex.unlock(self.io);
+                const prompt_tokens = promptTokensForApi(serving.api, u);
+                if (prompt_tokens > 0 and self.runtime.messages.items.len > 0) {
+                    self.usage_anchor = .{
+                        .message_count = self.runtime.messages.items.len,
+                        .prompt_tokens = prompt_tokens,
+                        .tool_count = self.enabled_tools.len,
+                    };
+                }
+            },
+            .done => {
+                self.subagent_usage_mutex.lockUncancelable(self.io);
+                self.usage_tracker.flushActive();
+                self.subagent_usage_mutex.unlock(self.io);
+            },
+            else => {},
+        };
         if (event == .message_appended) {
             const message = event.message_appended;
             const timing = self.runtime.timing;

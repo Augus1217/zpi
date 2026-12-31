@@ -37,15 +37,29 @@ pub fn runGoal(self: *Harness, spec: goal.Spec, images: []const zpi.model.Image)
     var last_result: SubmitResult = .{ .handled = false, .final_text = "" };
     var iteration: usize = 1;
     while (iteration <= spec.max_iterations) : (iteration += 1) {
-        if (self.runtime.cancel) |cancel| if (cancel.isCanceled()) {
-            finishGoalRecord(self, .canceled, iteration - 1, started_ms, null, null);
+        self.checkExecutionBudget() catch |err| {
+            finishGoalRecord(self, .failed, iteration - 1, started_ms, null, null);
+            self.emitEvent(.{ .turn_error = err }) catch {};
             try self.emitEvent(.{ .goal_update = .{
-                .phase = .canceled,
+                .phase = .failed,
                 .iteration = iteration - 1,
                 .max_iterations = spec.max_iterations,
-                .detail = "Canceled",
+                .detail = @errorName(err),
             } });
-            return error.Canceled;
+            return err;
+        };
+        if (self.runtime.cancel) |cancel| if (cancel.isCanceled()) {
+            const cancel_err: anyerror = if (self.isTimedOut()) error.ExecutionTimeout else error.Canceled;
+            const status: goal.Status = if (cancel_err == error.Canceled) .canceled else .failed;
+            finishGoalRecord(self, status, iteration - 1, started_ms, null, null);
+            if (cancel_err == error.ExecutionTimeout) self.emitEvent(.{ .turn_error = cancel_err }) catch {};
+            try self.emitEvent(.{ .goal_update = .{
+                .phase = if (cancel_err == error.Canceled) .canceled else .failed,
+                .iteration = iteration - 1,
+                .max_iterations = spec.max_iterations,
+                .detail = @errorName(cancel_err),
+            } });
+            return cancel_err;
         };
 
         self.goal_mutex.lockUncancelable(self.io);
@@ -108,16 +122,20 @@ pub fn runGoal(self: *Harness, spec: goal.Spec, images: []const zpi.model.Image)
                         .detail = verify_cmd,
                     } });
                     const vres = self.executeUserShell(iter_alloc, verify_cmd, self.runtime.cancel) catch |verr| {
-                        if (verr == error.Canceled or verr == error.CapabilityDenied or verr == error.PathOutsideWorkspace or verr == error.SandboxWriteDenied) {
-                            const st: goal.Status = if (verr == error.Canceled) .canceled else .failed;
+                        const effective_verr = if (verr == error.Canceled and self.isTimedOut()) error.ExecutionTimeout else verr;
+                        if (effective_verr == error.Canceled or effective_verr == error.ExecutionTimeout or effective_verr == error.CostBudgetExceeded or effective_verr == error.CapabilityDenied or effective_verr == error.PathOutsideWorkspace or effective_verr == error.SandboxWriteDenied) {
+                            const st: goal.Status = if (effective_verr == error.Canceled) .canceled else .failed;
                             finishGoalRecord(self, st, iteration, started_ms, false, null);
+                            if (effective_verr == error.ExecutionTimeout or effective_verr == error.CostBudgetExceeded) {
+                                self.emitEvent(.{ .turn_error = effective_verr }) catch {};
+                            }
                             self.emitEvent(.{ .goal_update = .{
-                                .phase = if (verr == error.Canceled) .canceled else .failed,
+                                .phase = if (effective_verr == error.Canceled) .canceled else .failed,
                                 .iteration = iteration,
                                 .max_iterations = spec.max_iterations,
-                                .detail = @errorName(verr),
+                                .detail = @errorName(effective_verr),
                             } }) catch {};
-                            return verr;
+                            return effective_verr;
                         }
                         const fail_text = try iter_alloc.print("Verification command error: {s}", .{@errorName(verr)});
                         try self.emitEvent(.{ .goal_update = .{

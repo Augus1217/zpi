@@ -659,7 +659,9 @@ const Worker = struct {
             self.finalizeTelemetry(started_ms);
             self.result.error_code = @errorName(err);
             self.batch.noteCompletion(self.request.name, false, @errorName(err), self.turns, self.result.durationMs);
-            if (self.batch.context.fail_stop and (err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)) {
+            if (err == error.CostBudgetExceeded or err == error.ExecutionTimeout or
+                (self.batch.context.fail_stop and (err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)))
+            {
                 self.fail_stop_err = err;
                 self.batch.stop();
             }

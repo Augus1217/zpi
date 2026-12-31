@@ -38,6 +38,7 @@ pub fn runCompaction(self: *Harness, custom_instructions: ?[]const u8, automatic
     const tokens_before = (try zpi.context_budget.estimateAnchoredInputTokens(self.gpa, self.runtime.messages.items, defs, self.usage_anchor)).tokens;
     const summarized_count = plan.cut_index - plan.summarize_start;
     const summary: []u8 = blk: {
+        try self.checkExecutionBudget();
         if (self.settings.routing.compaction) |route_spec| {
             if (self.resolveRouteClient(route_spec)) |route| {
                 defer route.destroy(self.gpa);
@@ -62,6 +63,7 @@ pub fn runCompaction(self: *Harness, custom_instructions: ?[]const u8, automatic
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
             }
         }
+        try self.checkExecutionBudget();
         var primary_usage: zpi.model.Usage = .{};
         const r = zpi.compaction.summarizeWithUsageOut(
             self.gpa,
@@ -218,6 +220,7 @@ pub fn summarizeBranch(self: *Harness, departing: []const zpi.session.EntryView)
         .{ .role = .user, .content = &.{.{ .text = prompt }} },
     };
     var routed_ok = false;
+    try self.checkExecutionBudget();
     if (self.settings.routing.compaction) |route_spec| {
         if (self.resolveRouteClient(route_spec)) |route| {
             defer route.destroy(self.gpa);
@@ -252,6 +255,7 @@ pub fn summarizeBranch(self: *Harness, departing: []const zpi.session.EntryView)
         }
     }
     if (!routed_ok) {
+        try self.checkExecutionBudget();
         self.provider.run(self.gpa, &input, &.{}, .{ .context = &capture, .emit = harness_tree.BranchSummaryCapture.emit }) catch |err| {
             if (hasBillableUsage(capture.usage)) {
                 self.recordCompactionUsageWithSelection(self.selection, capture.usage, 1);

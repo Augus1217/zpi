@@ -1,0 +1,64 @@
+name: Zpi CI Failure Diagnosis
+
+on:
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diagnose:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Fetch failed job log excerpt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          gh run view "$RUN_ID" --log-failed | tail -n 300 > "${RUNNER_TEMP}/failed.log"
+          {
+            echo "Diagnose the failed CI run below. Inspect the referenced source and test files,"
+            echo "identify the exact root cause, and propose a minimal concrete fix."
+            echo
+            echo '```text'
+            cat "${RUNNER_TEMP}/failed.log"
+            echo '```'
+          } > "${RUNNER_TEMP}/diagnosis-prompt.txt"
+
+      - id: diagnose
+        uses: syuchua/zpi@v0.6.6
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        with:
+          version: v0.6.6
+          provider: anthropic
+          model: claude-sonnet-4-6
+          mode: json
+          tools: read,grep,find,ls
+          sandbox: read-only
+          sandbox-network: off
+          permission-mode: deny
+          max-turns: 10
+          max-cost: '0.30'
+          timeout: 180
+          prompt-file: ${{ runner.temp }}/diagnosis-prompt.txt
+
+      - name: Publish diagnosis to Step Summary
+        env:
+          OUTPUT_FILE: ${{ steps.diagnose.outputs.output-file }}
+          COST: ${{ steps.diagnose.outputs.estimated-cost-usd }}
+        run: |
+          {
+            echo "## Zpi CI Failure Diagnosis (est. cost: \$${COST:-n/a})"
+            echo
+            cat "$OUTPUT_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -2566,7 +2566,22 @@ pub const CliAdapter = struct {
                     if (was_active) self.reportHerdrState("idle") catch {};
                     self.outSegment("\n", "", "") catch {};
                 }
-                if (self.mode == .json) try self.json(.{ .type = "error", .error_code = @errorName(err) });
+                if (self.mode == .json) {
+                    if (terminationReason(err)) |reason| {
+                        const h = self.harness;
+                        try self.jsonOmitNull(.{
+                            .type = "error",
+                            .error_code = @errorName(err),
+                            .reason = reason,
+                            .estimated_cost_usd = if (h) |ptr| ptr.totalEstimatedCostUsd() else 0.0,
+                            .max_cost_usd = if (h) |ptr| ptr.max_cost_usd else null,
+                            .timeout_seconds = if (h) |ptr| ptr.timeout_seconds else null,
+                            .max_turns = if (h) |ptr| ptr.max_turns_override else null,
+                        });
+                    } else {
+                        try self.json(.{ .type = "error", .error_code = @errorName(err) });
+                    }
+                }
             },
             .compaction_empty => {
                 if (self.mode == .interactive) {
@@ -2608,7 +2623,16 @@ pub const CliAdapter = struct {
                         .maxIterations = g.max_iterations,
                         .detail = if (g.detail.len > 0) g.detail else null,
                     });
-                    if (is_terminal) try self.json(.{ .type = "agent_settled" });
+                    if (is_terminal) {
+                        const est_usd: ?f64 = if (self.harness) |h| blk: {
+                            const v = h.totalEstimatedCostUsd();
+                            break :blk if (v > 0.0) v else null;
+                        } else null;
+                        try self.jsonOmitNull(.{
+                            .type = "agent_settled",
+                            .estimated_cost_usd = est_usd,
+                        });
+                    }
                 } else if (self.mode == .interactive) {
                     try self.finishThinking();
                     try self.finishMarkdown();
@@ -3041,7 +3065,16 @@ pub const CliAdapter = struct {
                         self.status_mutex.lockUncancelable(self.io);
                         self.active_turn = false;
                         self.status_mutex.unlock(self.io);
-                        if (self.mode == .json) try self.json(.{ .type = "agent_settled" });
+                        if (self.mode == .json) {
+                            const est_usd: ?f64 = if (self.harness) |h| blk: {
+                                const v = h.totalEstimatedCostUsd();
+                                break :blk if (v > 0.0) v else null;
+                            } else null;
+                            try self.jsonOmitNull(.{
+                                .type = "agent_settled",
+                                .estimated_cost_usd = est_usd,
+                            });
+                        }
                         if (self.mode == .interactive) self.reportHerdrState("idle") catch {};
                     }
                 },
@@ -3109,8 +3142,24 @@ pub const CliAdapter = struct {
         return copySelectionErased(context, text);
     }
 
+    fn terminationReason(err: anyerror) ?[]const u8 {
+        return switch (err) {
+            error.CostBudgetExceeded => "cost_budget_exceeded",
+            error.ExecutionTimeout => "timeout",
+            error.TurnLimitExceeded => "turn_limit_exceeded",
+            else => null,
+        };
+    }
+
     pub fn json(self: *CliAdapter, value: anytype) !void {
         const encoded = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
+        defer self.allocator.free(encoded);
+        try std.Io.File.stdout().writeStreamingAll(self.io, encoded);
+        try std.Io.File.stdout().writeStreamingAll(self.io, "\n");
+    }
+
+    pub fn jsonOmitNull(self: *CliAdapter, value: anytype) !void {
+        const encoded = try std.json.Stringify.valueAlloc(self.allocator, value, .{ .emit_null_optional_fields = false });
         defer self.allocator.free(encoded);
         try std.Io.File.stdout().writeStreamingAll(self.io, encoded);
         try std.Io.File.stdout().writeStreamingAll(self.io, "\n");

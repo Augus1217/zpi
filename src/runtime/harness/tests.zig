@@ -2330,3 +2330,68 @@ test "issue #11 security boundaries: deny escalation persistence, code_exec brid
         }
     }
 }
+
+test "harness aggregates invocation cost across session resets and enforces max_cost_usd and timeout_triggered" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+    try tmp.dir.createDirPath(io, "agent");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/models.json",
+        .data =
+        \\{"providers":{"p":{"api":"openai-completions","baseUrl":"https://api.example.com/v1","apiKey":"k","models":[{"id":"m","contextWindow":32000,"cost":{"input":10.0,"output":20.0}}]}}}
+        ,
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+    var timed_out = std.atomic.Value(bool).init(false);
+
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .cwd = root,
+        .provider = "p",
+        .model = "m",
+        .no_proxy = true,
+        .no_session = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+        .max_cost_usd = 0.25,
+        .timeout_seconds = 30,
+        .timeout_triggered = &timed_out,
+    }, null);
+    defer h.deinit();
+
+    // Primary usage: 10_000 in ($0.10) + 5_000 out ($0.10) = $0.20 (below $0.25)
+    try Harness.agentEmitErased(h, .{ .provider = .start });
+    try Harness.agentEmitErased(h, .{ .provider = .{ .usage = .{ .input_tokens = 10_000, .output_tokens = 5_000, .total_tokens = 15_000 } } });
+    try Harness.agentEmitErased(h, .{ .provider = .{ .done = .stop } });
+    try std.testing.expectApproxEqAbs(@as(f64, 0.20), h.totalEstimatedCostUsd(), 1e-6);
+    try h.checkExecutionBudget();
+
+    // Resetting session preserves prior spend so --max-cost cannot be bypassed.
+    const prev_gen = h.currentSessionGeneration();
+    _ = try h.newSession();
+    try std.testing.expectApproxEqAbs(@as(f64, 0.20), h.totalEstimatedCostUsd(), 1e-6);
+
+    // Late spend from a pre-reset async subagent still accrues into invocation cost.
+    h.recordSubagentUsageForGeneration(prev_gen, h.selection, .{ .input_tokens = 2_000, .output_tokens = 0, .total_tokens = 2_000 }, 1);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.22), h.totalEstimatedCostUsd(), 1e-6);
+    try h.checkExecutionBudget();
+
+    // Current-generation subagent adds $0.04 -> $0.26 >= $0.25 -> CostBudgetExceeded.
+    h.recordSubagentUsageWithSelection(h.selection, .{ .input_tokens = 4_000, .output_tokens = 0, .total_tokens = 4_000 }, 1);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.26), h.totalEstimatedCostUsd(), 1e-6);
+    try std.testing.expectError(error.CostBudgetExceeded, h.checkExecutionBudget());
+
+    // Timeout takes precedence over cost budget when watchdog has fired.
+    timed_out.store(true, .release);
+    try std.testing.expectError(error.ExecutionTimeout, h.checkExecutionBudget());
+}

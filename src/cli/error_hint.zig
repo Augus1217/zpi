@@ -106,6 +106,11 @@ const rules = [_]Rule{
     .{ .name = "SkillExpansionTooLarge", .text = "expanded skill body exceeded the 512 KiB budget; shorten the skill arguments or repeated placeholders", .exit_code = 1 },
     .{ .name = "InvalidMaxTurns", .text = "use --max-turns N with an integer between 1 and 10000", .exit_code = 2 },
     .{ .name = "TurnLimitExceeded", .text = "the agent ran out of turns; raise --max-turns N for long multi-step tasks or narrow the request", .exit_code = 1 },
+    .{ .name = "InvalidMaxCost", .text = "use --max-cost USD with a finite number greater than 0 and at most 10000", .exit_code = 2 },
+    .{ .name = "CostBudgetExceeded", .text = "estimated session cost reached --max-cost; raise --max-cost USD or narrow the request", .exit_code = 3 },
+    .{ .name = "InvalidTimeout", .text = "use --timeout SECONDS with an integer between 1 and 86400", .exit_code = 2 },
+    .{ .name = "TimeoutRequiresSingleShotMode", .text = "--timeout is only supported in single-shot print/text or json modes (not interactive, rpc, or acp)", .exit_code = 2 },
+    .{ .name = "ExecutionTimeout", .text = "the run exceeded --timeout; raise --timeout SECONDS or narrow the request", .exit_code = 124 },
     .{ .name = "SandboxUnavailable", .text = "no supported OS sandbox backend is available on this host (Windows has no kernel sandbox backend yet, and --security secure requires a sandbox); run without --require-sandbox/--sandbox/--security secure, or install bwrap on older Linux kernels", .exit_code = 1 },
     .{ .name = "SandboxRequired", .text = "--require-sandbox (or settings.json sandboxRequired) forbids running with --sandbox off", .exit_code = 2 },
     .{ .name = "DoctorWarnings", .text = command ++ " doctor --strict reported warnings; resolve the hints above and re-run", .exit_code = 1 },
@@ -233,6 +238,11 @@ test "diagnostics keep the error-name line and add static detail only when verbo
     try std.testing.expectEqualStrings("use --mode text|json|print|rpc|acp", hintFor("InvalidMode").?.text);
     try std.testing.expectEqual(@as(u8, 2), hintFor("UnknownOption").?.exit_code);
     try std.testing.expectEqual(@as(u8, 1), hintFor("HttpRequestFailed").?.exit_code);
+    try std.testing.expectEqual(@as(u8, 2), hintFor("InvalidMaxCost").?.exit_code);
+    try std.testing.expectEqual(@as(u8, 3), hintFor("CostBudgetExceeded").?.exit_code);
+    try std.testing.expectEqual(@as(u8, 2), hintFor("InvalidTimeout").?.exit_code);
+    try std.testing.expectEqual(@as(u8, 2), hintFor("TimeoutRequiresSingleShotMode").?.exit_code);
+    try std.testing.expectEqual(@as(u8, 124), hintFor("ExecutionTimeout").?.exit_code);
     inline for (.{
         "InvalidSecurityMode",                "InvalidCapability",                 "InvalidSecurityPolicy",      "InvalidAuditPath",
         "AuditIdExhausted",                   "InvalidAuditTime",                  "SecureModeRequiresAuditLog", "RequestGrantRequiresAuditLog",

@@ -1,0 +1,151 @@
+name: 'Zpi Agent Action'
+description: 'Run Zpi headless coding agent in GitHub Actions with hard turn, cost, and timeout budgets.'
+author: 'syuchua'
+branding:
+  icon: 'terminal'
+  color: 'orange'
+
+inputs:
+  prompt:
+    description: 'Prompt text to send to Zpi (mutually exclusive with prompt-file).'
+    required: false
+    default: ''
+  prompt-file:
+    description: 'Path to a UTF-8 file containing the prompt text.'
+    required: false
+    default: ''
+  version:
+    description: 'Zpi release to download: latest, nightly, or a tag such as v0.6.6.'
+    required: false
+    default: 'latest'
+  binary-path:
+    description: 'Optional pre-installed zpi binary path (skips GitHub Release download).'
+    required: false
+    default: ''
+  provider:
+    description: 'Model provider ID (e.g. openai, anthropic, gemini, openrouter).'
+    required: false
+    default: ''
+  model:
+    description: 'Model ID or PROVIDER/ID[:THINKING].'
+    required: false
+    default: ''
+  endpoint:
+    description: 'Optional custom provider base URL or API endpoint.'
+    required: false
+    default: ''
+  api-key:
+    description: 'Optional provider API key (prefer passing provider env vars like OPENAI_API_KEY via step env).'
+    required: false
+    default: ''
+  thinking:
+    description: 'Reasoning level: off, minimal, low, medium, high, xhigh, max.'
+    required: false
+    default: ''
+  mode:
+    description: 'Output mode: print (default) or json (JSONL events + extracted cost/verdict).'
+    required: false
+    default: 'print'
+  tools:
+    description: 'Tool allowlist expression passed to --tools (e.g. read,grep,find,ls).'
+    required: false
+    default: ''
+  exclude-tools:
+    description: 'Tool denylist expression passed to --exclude-tools.'
+    required: false
+    default: ''
+  no-tools:
+    description: 'Disable all tools (--no-tools).'
+    required: false
+    default: 'false'
+  sandbox:
+    description: 'OS sandbox mode: read-only (default in CI), workspace-write, or off.'
+    required: false
+    default: 'read-only'
+  sandbox-network:
+    description: 'Child process network under sandbox: off (default) or on.'
+    required: false
+    default: 'off'
+  permission-mode:
+    description: 'Approval policy: deny (default in CI), once-only, or interactive.'
+    required: false
+    default: 'deny'
+  max-turns:
+    description: 'Maximum agent turns per prompt (1..10000).'
+    required: false
+    default: '20'
+  max-cost:
+    description: 'Maximum estimated USD cost across turns and subagents (e.g. 0.25).'
+    required: false
+    default: ''
+  timeout:
+    description: 'Wall-clock execution timeout in seconds (1..86400).'
+    required: false
+    default: '300'
+  output-schema:
+    description: 'Path to a JSON Schema file enforcing structured JSON output.'
+    required: false
+    default: ''
+  working-directory:
+    description: 'Working directory passed to --cwd.'
+    required: false
+    default: ''
+  fail-on-budget-exceeded:
+    description: 'Fail the step when Zpi exits due to --max-cost, --timeout, or --max-turns.'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token used to query Zpi release metadata (avoids anonymous API rate limits).'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: 'Raw Zpi exit code (0=success, 1=runtime error, 2=config error, 3=cost budget exceeded, 124=timeout).'
+    value: ${{ steps.run.outputs.exit-code }}
+  termination-reason:
+    description: 'Normalized termination reason: completed, cost_budget_exceeded, timeout, turn_limit_exceeded, configuration_error, or error.'
+    value: ${{ steps.run.outputs.termination-reason }}
+  output:
+    description: 'Final response text (or validated JSON when output-schema is set), bounded to 256 KiB; read output-file for full output.'
+    value: ${{ steps.run.outputs.output }}
+  output-file:
+    description: 'Path to the file containing the full final response.'
+    value: ${{ steps.run.outputs.output-file }}
+  events-file:
+    description: 'Path to the raw JSONL events file when mode is json.'
+    value: ${{ steps.run.outputs.events-file }}
+  estimated-cost-usd:
+    description: 'Estimated session cost in USD extracted from JSON mode events when available.'
+    value: ${{ steps.run.outputs.estimated-cost-usd }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: run
+      shell: bash
+      env:
+        ZPI_ACTION_PROMPT: ${{ inputs.prompt }}
+        ZPI_ACTION_PROMPT_FILE: ${{ inputs.prompt-file }}
+        ZPI_ACTION_VERSION: ${{ inputs.version }}
+        ZPI_ACTION_BINARY_PATH: ${{ inputs.binary-path }}
+        ZPI_ACTION_PROVIDER: ${{ inputs.provider }}
+        ZPI_ACTION_MODEL: ${{ inputs.model }}
+        ZPI_ACTION_ENDPOINT: ${{ inputs.endpoint }}
+        ZPI_ACTION_API_KEY: ${{ inputs.api-key }}
+        ZPI_ACTION_THINKING: ${{ inputs.thinking }}
+        ZPI_ACTION_MODE: ${{ inputs.mode }}
+        ZPI_ACTION_TOOLS: ${{ inputs.tools }}
+        ZPI_ACTION_EXCLUDE_TOOLS: ${{ inputs.exclude-tools }}
+        ZPI_ACTION_NO_TOOLS: ${{ inputs.no-tools }}
+        ZPI_ACTION_SANDBOX: ${{ inputs.sandbox }}
+        ZPI_ACTION_SANDBOX_NETWORK: ${{ inputs.sandbox-network }}
+        ZPI_ACTION_PERMISSION_MODE: ${{ inputs.permission-mode }}
+        ZPI_ACTION_MAX_TURNS: ${{ inputs.max-turns }}
+        ZPI_ACTION_MAX_COST: ${{ inputs.max-cost }}
+        ZPI_ACTION_TIMEOUT: ${{ inputs.timeout }}
+        ZPI_ACTION_OUTPUT_SCHEMA: ${{ inputs.output-schema }}
+        ZPI_ACTION_CWD: ${{ inputs.working-directory }}
+        ZPI_ACTION_FAIL_ON_BUDGET: ${{ inputs.fail-on-budget-exceeded }}
+        ZPI_ACTION_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: bash "${{ github.action_path }}/scripts/zpi-action.sh"

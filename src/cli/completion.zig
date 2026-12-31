@@ -83,7 +83,7 @@ const bash_script =
     \\        --sandbox) COMPREPLY=( $(compgen -W "off read-only workspace-write" -- "$cur") ); return 0 ;;
     \\        --subagent-isolation) COMPREPLY=( $(compgen -W "shared worktree auto" -- "$cur") ); return 0 ;;
     \\      esac
-    \\      COMPREPLY=( $(compgen -W "-p --print --mode --tui-mode --provider --model --thinking --show-thinking --models-file --endpoint --image --cwd --session --session-dir --continue --branch --no-session --tools --exclude-tools --no-tools --no-builtin-tools --plugin --no-plugins --native-plugin --mcp-stdio --mcp-http --mcp-sse --security --security-policy --audit-log --sandbox --sandbox-network --env-isolation --subagent-isolation --unattended --max-turns --output-schema --enable-project-context --trust-project --verbose --help --version" -- "$cur") )
+    \\      COMPREPLY=( $(compgen -W "-p --print --mode --tui-mode --provider --model --thinking --show-thinking --models-file --endpoint --image --cwd --session --session-dir --continue --branch --no-session --tools --exclude-tools --no-tools --no-builtin-tools --plugin --no-plugins --native-plugin --mcp-stdio --mcp-http --mcp-sse --security --security-policy --audit-log --sandbox --sandbox-network --env-isolation --subagent-isolation --permission-mode --unattended --max-turns --max-cost --timeout --output-schema --enable-project-context --trust-project --verbose --help --version" -- "$cur") )
     \\      ;;
     \\  esac
     \\}
@@ -124,6 +124,9 @@ const zsh_script =
     \\      '--native-plugin[Load native plugin]:path:_files' \
     \\      '--security[Security mode]:mode:(compatibility secure)' \
     \\      '--sandbox[Sandbox mode]:mode:(off read-only workspace-write)' \
+    \\      '--max-turns[Maximum turns per prompt]:turns:' \
+    \\      '--max-cost[Maximum estimated USD cost]:usd:' \
+    \\      '--timeout[Wall-clock timeout in seconds]:seconds:' \
     \\      '--help[Show help]' \
     \\      '--version[Show version]'
     \\    return
@@ -167,6 +170,9 @@ const fish_script =
     \\complete -c @cmd@ -l security -x -a "compatibility secure" -d "Security policy mode"
     \\complete -c @cmd@ -l sandbox -x -a "off read-only workspace-write" -d "OS sandbox mode"
     \\complete -c @cmd@ -l subagent-isolation -x -a "shared worktree auto" -d "Subagent workspace mode"
+    \\complete -c @cmd@ -l max-turns -x -d "Maximum turns per prompt"
+    \\complete -c @cmd@ -l max-cost -x -d "Maximum estimated USD cost"
+    \\complete -c @cmd@ -l timeout -x -d "Wall-clock timeout in seconds"
     \\complete -c @cmd@ -l no-plugins -d "Ignore plugins configured in settings.json"
     \\complete -c @cmd@ -s c -l continue -d "Continue newest session"
     \\complete -c @cmd@ -s h -l help -d "Show help"

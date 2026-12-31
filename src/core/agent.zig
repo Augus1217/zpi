@@ -139,6 +139,10 @@ pub const Agent = struct {
     /// (bypassing slash/skill/template expansion) while respecting `max_turns`
     /// and cancellation. `attempt` is 0-indexed per top-level `runMessage`.
     on_stop_validate: ?*const fn (?*anyopaque, std.mem.Allocator, usize) anyerror!?[]u8 = null,
+    /// Optional execution budget check (e.g. --max-cost / --timeout) invoked
+    /// before each turn and before executing tool calls.
+    budget_context: ?*anyopaque = null,
+    check_budget: ?*const fn (?*anyopaque) anyerror!void = null,
     fail_stop_on_denial: bool = false,
     policy_root_override: ?[]const u8 = null,
     max_turns: ?usize = null,
@@ -228,6 +232,7 @@ pub const Agent = struct {
         var stop_validation_attempts: usize = 0;
         var turn: usize = 0;
         while (self.max_turns == null or turn < self.max_turns.?) : (turn += 1) {
+            if (self.check_budget) |check| try check(self.budget_context);
             if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
             // Tools can change mid-turn (for example leaving Plan Mode through
             // exit_plan approval), so size the buffer from the current tool list.
@@ -242,7 +247,10 @@ pub const Agent = struct {
                 try self.notifyCommit(sink);
             }
             if (self.compaction_hook) |hook| {
-                if (hook.before_turn) |prepare| try prepare(hook.context);
+                if (hook.before_turn) |prepare| {
+                    try prepare(hook.context);
+                    if (self.check_budget) |check| try check(self.budget_context);
+                }
             }
             var turn_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer turn_arena.deinit();
@@ -269,6 +277,7 @@ pub const Agent = struct {
                 const hint = last_retry_hint orelse self.provider.retryHint(err);
                 if (!overflow_recovered and hint != null and hint.?.context_overflow and self.compaction_hook != null and self.compaction_hook.?.recover_overflow != null) {
                     if (try self.compaction_hook.?.recover_overflow.?(self.compaction_hook.?.context)) {
+                        if (self.check_budget) |check| try check(self.budget_context);
                         overflow_recovered = true;
                         collected = .{ .allocator = turn_alloc, .sink = sink };
                         last_retry_hint = null;
@@ -311,6 +320,7 @@ pub const Agent = struct {
                 if (self.compaction_hook) |hook| {
                     if (hook.recover_overflow) |recover| {
                         if (try recover(hook.context)) {
+                            if (self.check_budget) |check| try check(self.budget_context);
                             overflow_recovered = true;
                             collected = .{ .allocator = turn_alloc, .sink = sink };
                             last_retry_hint = null;
@@ -370,6 +380,7 @@ pub const Agent = struct {
             try self.append(.{ .role = .assistant, .content = content.items });
             if (reason == .tool_use) self.unresolved_tools = true;
             try self.notifyCommit(sink);
+            if (self.check_budget) |check| try check(self.budget_context);
             if (reason == .stop) {
                 if (pending_steering == null) {
                     if (self.steering_hook) |hook| {
@@ -386,7 +397,7 @@ pub const Agent = struct {
                 }
                 if (self.on_turn_stop) |stop_hook| {
                     stop_hook(self.before_tool_context) catch |err| {
-                        if (err == error.Canceled or err == error.OutOfMemory) return err;
+                        if (err == error.Canceled or err == error.OutOfMemory or isBudgetAbortError(err)) return err;
                         if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) return err;
                     };
                 }
@@ -397,6 +408,7 @@ pub const Agent = struct {
             var call_idx: usize = 0;
             const calls = collected.calls.items;
             while (call_idx < calls.len) {
+                if (self.check_budget) |check| try check(self.budget_context);
                 if (self.cancel) |cancel| if (cancel.isCanceled()) return error.Canceled;
                 if (!steered) {
                     if (self.steering_hook) |hook| {
@@ -444,6 +456,7 @@ pub const Agent = struct {
                 }
             }
         }
+        if (self.check_budget) |check| try check(self.budget_context);
         return error.TurnLimitExceeded;
     }
 
@@ -824,7 +837,7 @@ pub const Agent = struct {
                     else
                         .failed;
                     if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, outcome);
-                    if (err == error.Canceled or err == error.OutOfMemory) return err;
+                    if (err == error.Canceled or err == error.OutOfMemory or isBudgetAbortError(err)) return err;
                     if (err == error.CapabilityDenied) {
                         if (self.fail_stop_on_denial) return error.CapabilityDenied;
                         return .{ .result = try authorizationDenied(allocator, authorization) };
@@ -862,7 +875,7 @@ pub const Agent = struct {
                     .failed;
                 if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, outcome);
                 if (update.failure) |failure| return failure;
-                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                if (err == error.Canceled or err == error.OutOfMemory or isBudgetAbortError(err)) return err;
                 if (err == error.CapabilityDenied) {
                     if (self.fail_stop_on_denial) return error.CapabilityDenied;
                     return .{ .result = try authorizationDenied(allocator, authorization) };
@@ -892,7 +905,7 @@ pub const Agent = struct {
                         if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .unknown);
                         return err;
                     }
-                    if (err == error.Canceled or (self.fail_stop_on_denial and isSecurityBoundaryError(err))) {
+                    if (err == error.Canceled or isBudgetAbortError(err) or (self.fail_stop_on_denial and isSecurityBoundaryError(err))) {
                         // Preserve the completed tool's real audit outcome and result;
                         // the caller will commit the tool result and then stop the turn.
                         post_error = err;
@@ -931,6 +944,10 @@ pub const Agent = struct {
         return .{ .result = .{ .text = try allocator.print("Unknown tool: {s}", .{call.name}), .is_error = true } };
     }
 };
+
+fn isBudgetAbortError(err: anyerror) bool {
+    return err == error.CostBudgetExceeded or err == error.ExecutionTimeout;
+}
 
 fn isSecurityBoundaryError(err: anyerror) bool {
     return err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied;

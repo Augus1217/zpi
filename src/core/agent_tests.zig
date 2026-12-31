@@ -503,6 +503,81 @@ test "agent rejects a zero turn limit before calling the provider" {
     try std.testing.expectError(error.InvalidTurnLimit, runtime.prompt("x", .{ .context = undefined, .emit = Events.emit }));
 }
 
+test "agent check_budget stops before tool execution and propagates budget errors from tools" {
+    const BudgetProvider = struct {
+        calls: usize = 0,
+        fn run(ctx: *anyopaque, allocator: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            const args = try std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
+            defer args.deinit();
+            try sink.emit(sink.context, .start);
+            try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "c_b1", .name = "side_effect", .arguments = args.value } } });
+            try sink.emit(sink.context, .{ .done = .tool_use });
+        }
+    };
+    const SideEffectTool = struct {
+        ran: usize = 0,
+        return_budget_err: bool = false,
+        fn execute(ctx: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.ran += 1;
+            if (self.return_budget_err) return error.CostBudgetExceeded;
+            return .{ .text = "ok" };
+        }
+    };
+    const Guard = struct {
+        exceeded: bool = false,
+        checks: usize = 0,
+        fn check(ctx: ?*anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.checks += 1;
+            if (self.exceeded) return error.CostBudgetExceeded;
+        }
+    };
+    const empty_schema = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"type\":\"object\"}", .{});
+    defer empty_schema.deinit();
+
+    // Case 1: check_budget trips after provider turn before tool execution.
+    var provider: BudgetProvider = .{};
+    var tool_state: SideEffectTool = .{};
+    var guard: Guard = .{};
+    const GuardOnDoneSink = struct {
+        guard: *Guard,
+        fn emit(ctx: *anyopaque, event: agent.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (event == .provider and event.provider == .done) self.guard.exceeded = true;
+        }
+    };
+    var sink_state: GuardOnDoneSink = .{ .guard = &guard };
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "side_effect", .description = "d", .parameters = empty_schema.value },
+        .context = &tool_state,
+        .execute = SideEffectTool.execute,
+    }};
+    var runtime = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider, .run_fn = BudgetProvider.run }, &tools, "/tmp");
+    defer runtime.deinit();
+    runtime.budget_context = &guard;
+    runtime.check_budget = Guard.check;
+    try std.testing.expectError(error.CostBudgetExceeded, runtime.prompt("go", .{ .context = &sink_state, .emit = GuardOnDoneSink.emit }));
+    try std.testing.expectEqual(@as(usize, 1), provider.calls);
+    try std.testing.expectEqual(@as(usize, 0), tool_state.ran);
+
+    // Case 2: tool returning CostBudgetExceeded (e.g. subagent) propagates rather than turning into a tool error string.
+    var provider2: BudgetProvider = .{};
+    var tool_state2: SideEffectTool = .{ .return_budget_err = true };
+    const tools2 = [_]agent.Tool{.{
+        .definition = .{ .name = "side_effect", .description = "d", .parameters = empty_schema.value },
+        .context = &tool_state2,
+        .execute = SideEffectTool.execute,
+    }};
+    var runtime2 = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider2, .run_fn = BudgetProvider.run }, &tools2, "/tmp");
+    defer runtime2.deinit();
+    var events2: Events = .{};
+    try std.testing.expectError(error.CostBudgetExceeded, runtime2.prompt("go", .{ .context = &events2, .emit = Events.emit }));
+    try std.testing.expectEqual(@as(usize, 1), tool_state2.ran);
+}
+
 test "agent cancellation between tools stops remaining calls and reconciles unknown outcome" {
     var interrupt = try model.Interrupt.init();
     defer interrupt.deinit(std.testing.io);
