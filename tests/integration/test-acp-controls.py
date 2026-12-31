@@ -504,51 +504,54 @@ def verify_security_and_session_hardening(zpi: str):
         ])
         models = write_models(agent_dir, srv.server_port)
         env = isolated_env(root, agent_dir)
-        rpc_proc = subprocess.Popen(
-            [
-                zpi,
-                "--mode", "rpc",
-                "--cwd", str(ws),
-                "--models-file", str(models),
-                "--provider", "fake",
-                "--model", "fake-model",
-                "--permission-mode", "deny",
-                "--security", "secure",
-                "--allow-capability", "rpc.control",
-                "--audit-log", str(audit),
-                "--no-proxy",
-                "--no-skills",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env=env,
-            cwd=str(ws),
-        )
-        q: "queue.Queue[str | None]" = queue.Queue()
-        threading.Thread(target=lambda: ([q.put(line) for line in rpc_proc.stdout], q.put(None)), daemon=True).start()
+        def open_rpc(extra_args, models_file):
+            proc = subprocess.Popen(
+                [
+                    zpi,
+                    "--mode", "rpc",
+                    "--cwd", str(ws),
+                    "--models-file", str(models_file),
+                    "--provider", "fake",
+                    "--model", "fake-model",
+                    "--security", "secure",
+                    "--allow-capability", "rpc.control",
+                    "--no-proxy",
+                    "--no-skills",
+                    *extra_args,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=env,
+                cwd=str(ws),
+            )
+            q: "queue.Queue[str | None]" = queue.Queue()
+            threading.Thread(target=lambda: ([q.put(line) for line in proc.stdout], q.put(None)), daemon=True).start()
 
-        def rpc_recv(pred, timeout=10.0):
-            seen = []
-            end = time.time() + timeout
-            while time.time() < end:
-                try:
-                    line = q.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                if line is None:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                msg = json.loads(line)
-                seen.append(msg)
-                if pred(msg):
-                    return msg, seen
-            return None, seen
+            def recv(pred, timeout=10.0):
+                seen = []
+                end = time.time() + timeout
+                while time.time() < end:
+                    try:
+                        line = q.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    if line is None:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    seen.append(msg)
+                    if pred(msg):
+                        return msg, seen
+                return None, seen
 
+            return proc, recv
+
+        rpc_proc, rpc_recv = open_rpc(["--permission-mode", "deny", "--audit-log", str(audit)], models)
         try:
             rpc_proc.stdin.write(json.dumps({"type": "initialize", "id": "i1", "capabilities": {"approval": True}}) + "\n")
             rpc_proc.stdin.flush()
@@ -573,50 +576,7 @@ def verify_security_and_session_hardening(zpi: str):
         audit_diag = root / "rpc-diag-audit.jsonl"
         srv_diag = start_scripted([{"text": "done"}])
         models_diag = write_models(agent_dir, srv_diag.server_port)
-        rpc_diag = subprocess.Popen(
-            [
-                zpi,
-                "--mode", "rpc",
-                "--cwd", str(ws),
-                "--models-file", str(models_diag),
-                "--provider", "fake",
-                "--model", "fake-model",
-                "--security", "secure",
-                "--allow-capability", "rpc.control",
-                "--audit-log", str(audit_diag),
-                "--no-proxy",
-                "--no-skills",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env=env,
-            cwd=str(ws),
-        )
-        q2: "queue.Queue[str | None]" = queue.Queue()
-        threading.Thread(target=lambda: ([q2.put(line) for line in rpc_diag.stdout], q2.put(None)), daemon=True).start()
-
-        def rpc_recv2(pred, timeout=10.0):
-            seen = []
-            end = time.time() + timeout
-            while time.time() < end:
-                try:
-                    line = q2.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                if line is None:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                msg = json.loads(line)
-                seen.append(msg)
-                if pred(msg):
-                    return msg, seen
-            return None, seen
-
+        rpc_diag, rpc_recv2 = open_rpc(["--audit-log", str(audit_diag)], models_diag)
         try:
             rpc_diag.stdin.write(json.dumps({"type": "initialize", "id": "i2", "capabilities": {"turnEvents": True}}) + "\n")
             rpc_diag.stdin.flush()

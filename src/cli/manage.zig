@@ -248,18 +248,26 @@ pub fn runAuth(
             // Before rewriting a custom provider's baseUrl, bind any legacy
             // endpointless auth.json credential to the old endpoint so
             // config.load cannot silently migrate it to the new endpoint.
+            // Never bind shared auth.json using an isolated --models-file's URL.
             if (catalog.findProvider(provider) == null) {
                 if (try oauth.load(a, io, env, provider)) |stored_cred| {
                     if (stored_cred.endpoint == null) {
+                        const is_default_file = isDefaultModelsFile(a, io, launch_cwd, env, path);
                         const old_norm: ?[]const u8 = if (existing_endpoint_raw) |old|
                             config.normalizeBaseUrl(a, old) catch null
                         else
                             null;
-                        if (old_norm) |bind_ep| {
-                            if (!std.mem.eql(u8, bind_ep, new_url)) {
-                                _ = try oauth.bindCredentialEndpoint(a, io, env, provider, bind_ep);
+                        if (is_default_file) {
+                            if (old_norm) |bind_ep| {
+                                if (!std.mem.eql(u8, bind_ep, new_url)) {
+                                    if (!try oauth.bindCredentialEndpoint(a, io, env, provider, bind_ep)) {
+                                        return error.CredentialEndpointConflict;
+                                    }
+                                }
+                            } else {
+                                return error.CredentialEndpointConflict;
                             }
-                        } else {
+                        } else if (api_key_value == null and (old_norm == null or !std.mem.eql(u8, old_norm.?, new_url))) {
                             return error.CredentialEndpointConflict;
                         }
                     }
@@ -4832,14 +4840,26 @@ test "auth set --base-url clears endpoint-bound credentials and headers on endpo
         try std.testing.expect(saw_kept);
     }
 
-    // 4. Legacy endpointless auth.json credential for a custom provider is bound to the
-    //    previous baseUrl before switching endpoints, and fails closed when no prior
-    //    endpoint can be established.
+    // 4. Legacy endpointless auth.json credential (including explicit "endpoint": null)
+    //    for a custom provider is bound to the previous baseUrl before switching endpoints,
+    //    never mutated from an isolated --models-file, and fails closed when ambiguous.
     const auth_path = try std.fs.path.join(a, &.{ agent_dir, "auth.json" });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = auth_path,
-        .data = "{\"myrelay\":{\"type\":\"api_key\",\"key\":\"sk-legacy-auth\"}}",
+        .data = "{\"myrelay\":{\"type\":\"api_key\",\"key\":\"sk-legacy-auth\",\"endpoint\":null}}",
     });
+    // Isolated --models-file with a different endpoint must fail closed without binding shared auth.json.
+    out.clearRetainingCapacity();
+    try std.testing.expectError(
+        error.CredentialEndpointConflict,
+        runAuth(io, a, ".", &env, &.{ "set", "myrelay", "--models-file", isolated_models_path_z, "--base-url", "https://isolated-third.example.test/v1" }, null, &out.writer),
+    );
+    {
+        const still_unbound = (try oauth.load(a, io, &env, "myrelay")).?;
+        try std.testing.expect(still_unbound.endpoint == null);
+    }
+
+    // Default models.json binds the legacy credential (even with "endpoint": null) to the old URL.
     out.clearRetainingCapacity();
     try runAuth(io, a, ".", &env, &.{ "set", "myrelay", "--base-url", "https://fourth.example.test/v1" }, null, &out.writer);
     {

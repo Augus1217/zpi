@@ -2051,6 +2051,19 @@ test "issue #11 security boundaries: deny escalation persistence, code_exec brid
             error.CapabilityDenied,
             h.tool_set.runtime_ctx.request_unsandboxed_bash.?(h.tool_set.runtime_ctx.unsandboxed_bash_ctx.?, a, io, "echo hi", null),
         );
+        const DummyCb = struct {
+            fn path(_: *anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8, _: []const u8, _: bool, _: ?zpi.model.Cancel) anyerror!bool {
+                return true;
+            }
+            fn plan(_: ?*anyopaque, _: []const u8, _: std.mem.Allocator, _: ?zpi.model.Cancel) anyerror!plan_tools.PlanApprovalOutcome {
+                return .approved;
+            }
+        };
+        var dummy: u8 = 0;
+        h.setPathAccessCallback(&dummy, DummyCb.path);
+        h.setPlanApprovalCallback(&dummy, DummyCb.plan);
+        try std.testing.expect(h.tool_set.runtime_ctx.request_path_access == null);
+        try std.testing.expect(h.exit_plan_ctx.approve_fn == null);
     }
 
     // 2. codeModeCallToolErased propagates security boundary errors when fail_stop=true and returns ok=false when fail_stop=false.
@@ -2184,11 +2197,17 @@ test "issue #11 security boundaries: deny escalation persistence, code_exec brid
 
         const HookRecorder = struct {
             saw_stop_denied: bool = false,
+            saw_validate_denied: bool = false,
             fn emit(ctx: *anyopaque, ev: Event) anyerror!void {
                 const self: *@This() = @ptrCast(@alignCast(ctx));
                 switch (ev) {
-                    .hook_diagnostic => |d| if (std.mem.eql(u8, d.event, "stop") and std.mem.eql(u8, d.code, "CapabilityDenied")) {
-                        self.saw_stop_denied = true;
+                    .hook_diagnostic => |d| {
+                        if (std.mem.eql(u8, d.event, "stop") and std.mem.eql(u8, d.code, "CapabilityDenied")) {
+                            self.saw_stop_denied = true;
+                        }
+                        if (std.mem.eql(u8, d.event, "stop_validate") and std.mem.eql(u8, d.code, "CapabilityDenied")) {
+                            self.saw_validate_denied = true;
+                        }
                     },
                     else => {},
                 }
@@ -2206,6 +2225,11 @@ test "issue #11 security boundaries: deny escalation persistence, code_exec brid
         try std.testing.expect(post_fb != null);
         try std.testing.expect(std.mem.indexOf(u8, post_fb.?, "[postToolUse hook #1 denied: CapabilityDenied]") != null);
         try std.testing.expect(std.mem.indexOf(u8, post_fb.?, "echo post") == null);
+        // Even on the final retry attempt (attempt >= max_stop_retries -> returns null),
+        // stop_validate denial still emits a hook_diagnostic.
+        const exhausted_val = try h_sec_soft.runtime.on_stop_validate.?(h_sec_soft.runtime.before_tool_context, aa, h_sec_soft.settings.hooks.max_stop_retries);
+        try std.testing.expect(exhausted_val == null);
+        try std.testing.expect(recorder.saw_validate_denied);
         try h_sec_soft.runtime.on_turn_stop.?(h_sec_soft.runtime.before_tool_context);
         try std.testing.expect(recorder.saw_stop_denied);
     }

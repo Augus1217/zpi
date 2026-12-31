@@ -409,8 +409,12 @@ pub const Agent = struct {
                     var run_end = call_idx;
                     while (run_end < calls.len and run_end - call_idx < max_parallel and self.isConcurrentReadOnly(calls[run_end], request_tools)) : (run_end += 1) {}
                     if (run_end - call_idx >= 2) {
-                        try self.executeParallelBatch(calls[call_idx..run_end], sink, request_tools);
+                        const batch_res = try self.executeParallelBatch(calls[call_idx..run_end], sink, request_tools);
                         call_idx = run_end;
+                        if (batch_res.deferred_error) |err| {
+                            if (batch_res.all_committed and call_idx == calls.len) self.unresolved_tools = false;
+                            return err;
+                        }
                         continue;
                     }
                 }
@@ -667,7 +671,12 @@ pub const Agent = struct {
         return false;
     }
 
-    fn executeParallelBatch(self: *Agent, batch: []const model.ToolCall, sink: Sink, tools: []const Tool) !void {
+    const ParallelBatchOutcome = struct {
+        all_committed: bool = true,
+        deferred_error: ?anyerror = null,
+    };
+
+    fn executeParallelBatch(self: *Agent, batch: []const model.ToolCall, sink: Sink, tools: []const Tool) !ParallelBatchOutcome {
         const max_parallel = 8;
         const Worker = struct {
             agent_ptr: *Agent,
@@ -710,18 +719,21 @@ pub const Agent = struct {
         joined = true;
         model.Timing.finish(self.timing, self.io, batch_started, "tool_execute_only");
 
-        for (workers[0..started]) |*worker| {
-            _ = worker.outcome catch |err| return err;
-        }
-        var batch_post_error: ?anyerror = null;
+        // Commit completed workers' results in call order before surfacing any
+        // batch error so only unfinished calls require reconciliation.
+        var out: ParallelBatchOutcome = .{};
         for (batch, workers[0..started]) |call, *worker| {
-            const exec = worker.outcome catch unreachable;
+            const exec = worker.outcome catch |err| {
+                out.all_committed = false;
+                if (out.deferred_error == null) out.deferred_error = err;
+                continue;
+            };
             try self.appendToolResult(worker.arena.allocator(), call, exec.result);
             try self.notifyCommit(sink);
             try sink.emit(sink.context, .{ .tool_end = .{ .call = call, .result = exec.result } });
-            if (batch_post_error == null and exec.post_error != null) batch_post_error = exec.post_error;
+            if (out.deferred_error == null and exec.post_error != null) out.deferred_error = exec.post_error;
         }
-        if (batch_post_error) |err| return err;
+        return out;
     }
 
     fn appendToolResult(self: *Agent, scratch: std.mem.Allocator, call: model.ToolCall, result: ToolResult) !void {

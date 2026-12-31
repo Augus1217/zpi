@@ -282,6 +282,7 @@ pub fn bindCredentialEndpoint(
     if (entry.* != .object) return false;
     if (entry.object.get("endpoint")) |existing| switch (existing) {
         .string => |text| if (text.len > 0) return false,
+        .null => {},
         else => return false,
     };
     if ((try parseStoredCredential(allocator, entry.*)) == null) return false;

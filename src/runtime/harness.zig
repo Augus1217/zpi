@@ -3482,6 +3482,15 @@ pub const Harness = struct {
         return list.toOwnedSlice(allocator);
     }
 
+    fn classifyCodeBridgeErrorOutcome(self: *const Harness, tool_ctx: agent.ToolContext, err: anyerror) zpi.security.Outcome {
+        if (err == error.OutOfMemory) return .unknown;
+        if (err == error.Canceled) {
+            return if (tool_ctx.cancel) |cancel| (if (cancel.isCanceled()) .cancelled else .unknown) else .unknown;
+        }
+        if (err == error.CapabilityDenied or (self.code_bridge.fail_stop and isSecurityBoundaryError(err))) return .denied;
+        return .failed;
+    }
+
     fn codeModeCallToolErased(
         context: *anyopaque,
         tool_ctx: agent.ToolContext,
@@ -3517,15 +3526,7 @@ pub const Harness = struct {
             }
             if (beforeToolGateErased(self, tool, tool_ctx, arguments) catch |err| {
                 if (enforce_security) {
-                    const outcome: zpi.security.Outcome = if (err == error.OutOfMemory)
-                        .unknown
-                    else if (err == error.Canceled)
-                        if (tool_ctx.cancel) |cancel| (if (cancel.isCanceled()) .cancelled else .unknown) else .unknown
-                    else if (err == error.CapabilityDenied or (self.code_bridge.fail_stop and isSecurityBoundaryError(err)))
-                        .denied
-                    else
-                        .failed;
-                    auditToolOutcomeErased(self, tool, authorization, outcome) catch {};
+                    auditToolOutcomeErased(self, tool, authorization, self.classifyCodeBridgeErrorOutcome(tool_ctx, err)) catch {};
                 }
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
                 if (self.code_bridge.fail_stop and isSecurityBoundaryError(err)) return err;
@@ -3536,15 +3537,7 @@ pub const Harness = struct {
             }
             const res = tool.execute(tool.context, tool_ctx, arguments) catch |err| {
                 if (enforce_security) {
-                    const outcome: zpi.security.Outcome = if (err == error.OutOfMemory)
-                        .unknown
-                    else if (err == error.Canceled)
-                        if (tool_ctx.cancel) |cancel| (if (cancel.isCanceled()) .cancelled else .unknown) else .unknown
-                    else if (err == error.CapabilityDenied or (self.code_bridge.fail_stop and isSecurityBoundaryError(err)))
-                        .denied
-                    else
-                        .failed;
-                    auditToolOutcomeErased(self, tool, authorization, outcome) catch {};
+                    auditToolOutcomeErased(self, tool, authorization, self.classifyCodeBridgeErrorOutcome(tool_ctx, err)) catch {};
                 }
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
                 if (self.code_bridge.fail_stop and isSecurityBoundaryError(err)) return err;
@@ -3717,6 +3710,9 @@ pub const Harness = struct {
             const res = self.runShellHookCommand(self.gpa, rule, payload) catch |err| {
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
                 if (self.deny_permissions and isSecurityBoundaryError(err)) return err;
+                if (err == error.CapabilityDenied) {
+                    self.emitEvent(.{ .hook_diagnostic = .{ .event = "stop_validate", .code = @errorName(err) } }) catch {};
+                }
                 failed_count += 1;
                 var hdr_buf: [128]u8 = undefined;
                 const hdr = std.fmt.bufPrint(&hdr_buf, "\n- Validator #{d} failed to run ({s})", .{ validator_idx, @errorName(err) }) catch "\n- Validator failed to run";
@@ -3811,6 +3807,12 @@ pub const Harness = struct {
     }
 
     pub fn setPlanApprovalCallback(self: *Harness, context: ?*anyopaque, cb: ?plan_tools.PlanApprovalFn) void {
+        if (self.deny_permissions) {
+            self.exit_plan_ctx.approve_context = null;
+            self.exit_plan_ctx.approve_fn = null;
+            if (self.session_mode == .plan) self.activateToolsForMode();
+            return;
+        }
         self.exit_plan_ctx.approve_context = context;
         self.exit_plan_ctx.approve_fn = cb;
         if (self.session_mode == .plan) self.activateToolsForMode();
@@ -3852,6 +3854,10 @@ pub const Harness = struct {
     }
 
     pub fn setPathAccessCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.PathAccessCallback) void {
+        if (self.deny_permissions) {
+            self.tool_set.setPathAccessCallback(null, null);
+            return;
+        }
         self.tool_set.setPathAccessCallback(ctx, cb);
     }
 

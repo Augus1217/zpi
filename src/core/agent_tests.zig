@@ -1550,3 +1550,82 @@ test "post-tool denial and cancellation preserve completed tool result, Context 
         try std.testing.expectEqualStrings("[filtered digest]", rt.messages.items[2].content[0].text);
     }
 }
+
+test "parallel read-only batch commits completed workers on partial cancel and clears unresolved_tools when all complete" {
+    const Provider = struct {
+        fn run(_: *anyopaque, a: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            try sink.emit(sink.context, .start);
+            const args = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+            defer args.deinit();
+            try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "p-1", .name = "ok_ro", .arguments = args.value } } });
+            try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 1, .call = .{ .id = "p-2", .name = "gate_ro", .arguments = args.value } } });
+            try sink.emit(sink.context, .{ .done = .tool_use });
+        }
+    };
+    const OkRoTool = struct {
+        fn exec(_: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            return .{ .text = "ro-ok" };
+        }
+    };
+    const Hooks = struct {
+        cancel_gate: bool = false,
+        cancel_after: bool = false,
+        fn gate(ctx: ?*anyopaque, tool: agent.Tool, _: agent.ToolContext, _: std.json.Value) anyerror!?agent.ToolResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.cancel_gate and std.mem.eql(u8, tool.definition.name, "gate_ro")) return error.Canceled;
+            return null;
+        }
+        fn after(ctx: ?*anyopaque, tool: agent.Tool, _: agent.ToolContext, _: std.json.Value, _: agent.ToolResult) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.cancel_after and std.mem.eql(u8, tool.definition.name, "gate_ro")) return error.Canceled;
+            return null;
+        }
+    };
+    const tools = [_]agent.Tool{
+        .{
+            .definition = .{ .name = "ok_ro", .description = "ro1", .parameters = .null },
+            .read_only_concurrent = true,
+            .execute = OkRoTool.exec,
+        },
+        .{
+            .definition = .{ .name = "gate_ro", .description = "ro2", .parameters = .null },
+            .read_only_concurrent = true,
+            .execute = OkRoTool.exec,
+        },
+    };
+
+    // Case A: worker 2 cancels in pre-tool gate; worker 1's completed result is still committed.
+    {
+        var provider = Provider{};
+        var hooks = Hooks{ .cancel_gate = true };
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider, .run_fn = Provider.run }, &tools, "/tmp");
+        defer rt.deinit();
+        rt.before_tool_context = &hooks;
+        rt.before_tool_gate = Hooks.gate;
+
+        var events = Events{};
+        try std.testing.expectError(error.Canceled, rt.prompt("go", .{ .context = &events, .emit = Events.emit }));
+        try std.testing.expect(rt.unresolved_tools); // p-2 still needs reconciliation
+        try std.testing.expectEqual(@as(usize, 3), rt.messages.items.len);
+        try std.testing.expectEqual(model.Role.tool_result, rt.messages.items[2].role);
+        try std.testing.expectEqualStrings("p-1", rt.messages.items[2].tool_call_id.?);
+        try std.testing.expectEqualStrings("ro-ok", rt.messages.items[2].content[0].text);
+    }
+
+    // Case B: both workers complete, worker 2 cancels in post-tool hook; both commit and unresolved_tools clears.
+    {
+        var provider = Provider{};
+        var hooks = Hooks{ .cancel_after = true };
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider, .run_fn = Provider.run }, &tools, "/tmp");
+        defer rt.deinit();
+        rt.before_tool_context = &hooks;
+        rt.after_tool_execute = Hooks.after;
+
+        var events = Events{};
+        try std.testing.expectError(error.Canceled, rt.prompt("go", .{ .context = &events, .emit = Events.emit }));
+        try std.testing.expect(!rt.unresolved_tools);
+        try std.testing.expectEqual(@as(usize, 4), rt.messages.items.len);
+        try std.testing.expectEqualStrings("p-1", rt.messages.items[2].tool_call_id.?);
+        try std.testing.expectEqualStrings("p-2", rt.messages.items[3].tool_call_id.?);
+    }
+}

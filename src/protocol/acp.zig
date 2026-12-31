@@ -994,7 +994,7 @@ const Server = struct {
         if (self.options.permissions != .deny and self.options.permission_timeout_ms > 0 and !self.h.deny_permissions) {
             self.h.setPlanApprovalCallback(self, planApprovalErased);
         }
-        const installed_unsandboxed_cb = self.h.canEscalateUnsandboxedBash();
+        const installed_unsandboxed_cb = self.options.permissions != .deny and self.h.canEscalateUnsandboxedBash();
         if (installed_unsandboxed_cb) {
             self.h.setUnsandboxedBashCallback(self, requestUnsandboxedBashErased);
         }
@@ -1256,7 +1256,7 @@ const Server = struct {
     ) anyerror!bool {
         _ = io;
         const self: *Server = @ptrCast(@alignCast(context));
-        if (!self.h.canEscalateUnsandboxedBash()) return false;
+        if (self.options.permissions == .deny or !self.h.canEscalateUnsandboxedBash()) return false;
         if (!self.h.sandbox.isConfined()) return true;
 
         const preview = utf8Prefix(command, unsandboxed_command_preview_max);
