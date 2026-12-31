@@ -2877,12 +2877,14 @@ def check_tui_components(root, environment, server):
         # 2e. /cost and /context inspection commands
         cost_mark = len(transcript)
         os.write(master, b'/cost\n')
-        expect(b'Usage, Cache & Cost', cost_mark)
+        cost_done = expect(b'Usage, Cache & Cost', cost_mark)
+        expect(b'\x1b[?2004h', cost_done)
         ctx_mark = len(transcript)
         os.write(master, b'/context\n')
         expect(b'Context overview', ctx_mark)
         os.write(master, b'overview\r')
-        expect(b'Context Breakdown', ctx_mark)
+        ctx_done = expect(b'Context Breakdown', ctx_mark)
+        expect(b'\x1b[?2004h', ctx_done)
 
         if sys.platform.startswith('linux'):
             for prefix in (b'', b'describe fixture '):
