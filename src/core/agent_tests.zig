@@ -1485,3 +1485,68 @@ test "request snapshot keeps unavailable enabled tools for stale calls but not t
     try std.testing.expectEqualStrings("Unknown tool: write", rt.messages.items[6].content[0].text);
     try std.testing.expect(rt.messages.items[6].is_error);
 }
+
+test "post-tool denial and cancellation preserve completed tool result, Context Mode filtering, and real audit outcome" {
+    const Provider = struct {
+        turns: usize = 0,
+        fn run(ctx: *anyopaque, a: std.mem.Allocator, _: []const model.Message, _: []const model.ToolDefinition, sink: model.EventSink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.turns += 1;
+            try sink.emit(sink.context, .start);
+            const args = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+            defer args.deinit();
+            try sink.emit(sink.context, .{ .tool_call_end = .{ .index = 0, .call = .{ .id = "call-1", .name = "ok_tool", .arguments = args.value } } });
+            try sink.emit(sink.context, .{ .done = .tool_use });
+        }
+    };
+    const OkTool = struct {
+        fn exec(_: ?*anyopaque, _: agent.ToolContext, _: std.json.Value) anyerror!agent.ToolResult {
+            return .{ .text = "raw completed payload" };
+        }
+    };
+    const State = struct {
+        err_to_return: anyerror,
+        audited_outcome: ?security.Outcome = null,
+        filter_ran: bool = false,
+        fn after(ctx: ?*anyopaque, _: agent.Tool, _: agent.ToolContext, _: std.json.Value, _: agent.ToolResult) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.err_to_return;
+        }
+        fn filter(ctx: ?*anyopaque, _: agent.Tool, _: agent.ToolContext, _: std.json.Value, _: agent.ToolResult) anyerror!?agent.ToolResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.filter_ran = true;
+            return .{ .text = "[filtered digest]" };
+        }
+        fn audit(ctx: ?*anyopaque, _: agent.Tool, _: ?security.Authorization, outcome: security.Outcome) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.audited_outcome = outcome;
+        }
+    };
+    const tools = [_]agent.Tool{.{
+        .definition = .{ .name = "ok_tool", .description = "ok", .parameters = .null },
+        .execute = OkTool.exec,
+    }};
+
+    for ([_]anyerror{ error.CapabilityDenied, error.Canceled }) |post_err| {
+        var provider = Provider{};
+        var state = State{ .err_to_return = post_err };
+        var rt = agent.Agent.init(std.testing.allocator, std.testing.io, .{ .context = &provider, .run_fn = Provider.run }, &tools, "/tmp");
+        defer rt.deinit();
+        rt.fail_stop_on_denial = true;
+        rt.before_tool_context = &state;
+        rt.after_tool_execute = State.after;
+        rt.tool_result_filter = State.filter;
+        rt.security_context = &state;
+        rt.audit_tool_outcome = State.audit;
+
+        var events = Events{};
+        try std.testing.expectError(post_err, rt.prompt("go", .{ .context = &events, .emit = Events.emit }));
+        try std.testing.expectEqual(@as(usize, 1), provider.turns);
+        try std.testing.expect(state.filter_ran);
+        try std.testing.expectEqual(@as(?security.Outcome, .allowed), state.audited_outcome);
+        try std.testing.expect(!rt.unresolved_tools);
+        try std.testing.expectEqual(@as(usize, 3), rt.messages.items.len);
+        try std.testing.expectEqual(model.Role.tool_result, rt.messages.items[2].role);
+        try std.testing.expectEqualStrings("[filtered digest]", rt.messages.items[2].content[0].text);
+    }
+}

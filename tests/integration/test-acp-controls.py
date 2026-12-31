@@ -333,6 +333,7 @@ def verify_security_and_session_hardening(zpi: str):
                 "OPENAI_API_KEY",
                 "OPENAI_BASE_URL",
                 "ZPI_MODELS_FILE",
+                "ZPI_MODELS_JSON",
                 "PI_CODING_AGENT_DIR",
                 "PI_CODING_AGENT_SESSION_DIR",
             )

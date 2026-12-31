@@ -3517,10 +3517,10 @@ pub const Harness = struct {
             }
             if (beforeToolGateErased(self, tool, tool_ctx, arguments) catch |err| {
                 if (enforce_security) {
-                    const outcome: zpi.security.Outcome = if (err == error.Canceled)
-                        .cancelled
-                    else if (err == error.OutOfMemory)
+                    const outcome: zpi.security.Outcome = if (err == error.OutOfMemory)
                         .unknown
+                    else if (err == error.Canceled)
+                        if (tool_ctx.cancel) |cancel| (if (cancel.isCanceled()) .cancelled else .unknown) else .unknown
                     else if (err == error.CapabilityDenied or (self.code_bridge.fail_stop and isSecurityBoundaryError(err)))
                         .denied
                     else
@@ -3536,10 +3536,10 @@ pub const Harness = struct {
             }
             const res = tool.execute(tool.context, tool_ctx, arguments) catch |err| {
                 if (enforce_security) {
-                    const outcome: zpi.security.Outcome = if (err == error.Canceled)
-                        .cancelled
-                    else if (err == error.OutOfMemory)
+                    const outcome: zpi.security.Outcome = if (err == error.OutOfMemory)
                         .unknown
+                    else if (err == error.Canceled)
+                        if (tool_ctx.cancel) |cancel| (if (cancel.isCanceled()) .cancelled else .unknown) else .unknown
                     else if (err == error.CapabilityDenied or (self.code_bridge.fail_stop and isSecurityBoundaryError(err)))
                         .denied
                     else

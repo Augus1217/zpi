@@ -235,12 +235,34 @@ pub fn runAuth(
         }
         const entry_gop = try provs_gop.value_ptr.object.getOrPut(a, provider);
         var endpoint_changed = false;
+        var existing_endpoint_raw: ?[]const u8 = null;
         if (normalized_base_url) |new_url| {
             if (entry_gop.found_existing and entry_gop.value_ptr.* == .object) {
                 if (existingProviderEndpoint(&entry_gop.value_ptr.object, provider)) |old_endpoint| {
+                    existing_endpoint_raw = old_endpoint;
                     endpoint_changed = !sameBaseEndpoint(a, old_endpoint, new_url);
                 } else {
                     endpoint_changed = true;
+                }
+            }
+            // Before rewriting a custom provider's baseUrl, bind any legacy
+            // endpointless auth.json credential to the old endpoint so
+            // config.load cannot silently migrate it to the new endpoint.
+            if (catalog.findProvider(provider) == null) {
+                if (try oauth.load(a, io, env, provider)) |stored_cred| {
+                    if (stored_cred.endpoint == null) {
+                        const old_norm: ?[]const u8 = if (existing_endpoint_raw) |old|
+                            config.normalizeBaseUrl(a, old) catch null
+                        else
+                            null;
+                        if (old_norm) |bind_ep| {
+                            if (!std.mem.eql(u8, bind_ep, new_url)) {
+                                _ = try oauth.bindCredentialEndpoint(a, io, env, provider, bind_ep);
+                            }
+                        } else {
+                            return error.CredentialEndpointConflict;
+                        }
+                    }
                 }
             }
         }
@@ -4809,4 +4831,30 @@ test "auth set --base-url clears endpoint-bound credentials and headers on endpo
         }
         try std.testing.expect(saw_kept);
     }
+
+    // 4. Legacy endpointless auth.json credential for a custom provider is bound to the
+    //    previous baseUrl before switching endpoints, and fails closed when no prior
+    //    endpoint can be established.
+    const auth_path = try std.fs.path.join(a, &.{ agent_dir, "auth.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = auth_path,
+        .data = "{\"myrelay\":{\"type\":\"api_key\",\"key\":\"sk-legacy-auth\"}}",
+    });
+    out.clearRetainingCapacity();
+    try runAuth(io, a, ".", &env, &.{ "set", "myrelay", "--base-url", "https://fourth.example.test/v1" }, null, &out.writer);
+    {
+        const bound_cred = (try oauth.load(a, io, &env, "myrelay")).?;
+        try std.testing.expect(bound_cred.endpoint != null);
+        try std.testing.expectEqualStrings("https://third.example.test/v1", bound_cred.endpoint.?);
+    }
+
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = auth_path,
+        .data = "{\"orphanrelay\":{\"type\":\"api_key\",\"key\":\"sk-orphan-legacy\"}}",
+    });
+    out.clearRetainingCapacity();
+    try std.testing.expectError(
+        error.CredentialEndpointConflict,
+        runAuth(io, a, ".", &env, &.{ "set", "orphanrelay", "--base-url", "https://untrusted.example.test/v1" }, null, &out.writer),
+    );
 }

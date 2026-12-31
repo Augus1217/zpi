@@ -876,13 +876,13 @@ pub const Agent = struct {
             var post_error: ?anyerror = null;
             if (self.after_tool_execute) |after_hook| {
                 const extra_opt = after_hook(self.before_tool_context, tool, context, call.arguments, result) catch |err| blk: {
-                    if (err == error.Canceled or err == error.OutOfMemory) {
-                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (err == error.Canceled) .cancelled else .unknown);
+                    if (err == error.OutOfMemory) {
+                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .unknown);
                         return err;
                     }
-                    if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
+                    if (err == error.Canceled or (self.fail_stop_on_denial and isSecurityBoundaryError(err))) {
                         // Preserve the completed tool's real audit outcome and result;
-                        // the caller will commit the tool result and then fail-stop.
+                        // the caller will commit the tool result and then stop the turn.
                         post_error = err;
                         break :blk @as(?[]const u8, null);
                     }
@@ -897,14 +897,14 @@ pub const Agent = struct {
                     }
                 }
             }
-            if (post_error == null) if (self.tool_result_filter) |filter_fn| {
+            if (self.tool_result_filter) |filter_fn| {
                 const filtered_opt = filter_fn(self.before_tool_context, tool, context, call.arguments, result) catch |err| blk: {
-                    if (err == error.Canceled or err == error.OutOfMemory) {
-                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (err == error.Canceled) .cancelled else .unknown);
+                    if (err == error.OutOfMemory) {
+                        if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, .unknown);
                         return err;
                     }
-                    if (self.fail_stop_on_denial and isSecurityBoundaryError(err)) {
-                        post_error = err;
+                    if (err == error.Canceled or (self.fail_stop_on_denial and isSecurityBoundaryError(err))) {
+                        if (post_error == null) post_error = err;
                         break :blk @as(?ToolResult, null);
                     }
                     break :blk @as(?ToolResult, null);
@@ -912,7 +912,7 @@ pub const Agent = struct {
                 if (filtered_opt) |filtered| {
                     result = filtered;
                 }
-            };
+            }
             if (self.audit_tool_outcome) |audit| try audit(self.security_context, tool, authorization, if (result.is_error) .failed else .allowed);
             return .{ .result = result, .post_error = post_error };
         }
