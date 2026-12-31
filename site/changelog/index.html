@@ -57,8 +57,21 @@
     <div class="doc-article" style="padding-bottom:64px;">
       <div class="release-card">
         <div class="release-card-head">
-          <h2>v0.6.5 — Persistent Checkpoints, Context Mode 2.0, Universal <code>SKILL.md</code> &amp; Tiered Routing</h2>
+          <h2>v0.6.6 — Security Boundary Hardening, Prompt/Skill Governance, Model Discovery &amp; CI Budgets (<code>zpi-action</code>)</h2>
           <span class="release-badge">Latest</span>
+        </div>
+        <ul>
+          <li><strong>Security &amp; Permission Boundary Hardening</strong>: explicit <code>--permission-mode</code> (<code>interactive</code>, <code>once-only</code>, <code>deny</code>) with fail-stop enforcement across CLI, ACP, RPC, <code>code_exec</code> bridges, and subagents (<a href="https://github.com/syuchua/zpi/issues/11">#11</a>), endpoint-credential binding across <code>init</code>/<code>auth</code>/<code>models sync</code>/legacy <code>auth.json</code>, Plan/read-only guards, atomic ACP <code>session/new</code> persistence, and Windows strict-isolation + <code>MoveFileExW</code> self-update fixes.</li>
+          <li><strong>System Prompt &amp; Tiered Skills</strong>: user-level <code>~/.zpi/agent/SYSTEM.md</code> and <code>APPEND_SYSTEM.md</code> overrides with built-in fallback, plus tiered skill disclosure with on-demand <code>skill_search</code> to keep default prompts compact.</li>
+          <li><strong>Model Discovery &amp; UX</strong>: <code>models.dev</code> metadata enrichment for custom providers, automatic <code>/models</code> probing in <code>zpi init</code>, <code>ZPI_MODELS_JSON</code> inline providers, runtime model/credential reload in TUI &amp; ACP, opt-in Keenable <code>web_search</code> (<a href="https://github.com/syuchua/zpi/pull/10">#10</a>), and polished TUI model picker.</li>
+          <li><strong>CI Budgets &amp; Official <code>zpi-action</code></strong>: hard <code>--max-cost &lt;usd&gt;</code> (exit <code>3</code>, monotonic across turns, compaction, and subagents), preemptive single-shot <code>--timeout &lt;sec&gt;</code> (exit <code>124</code>), structured JSON termination reasons, official composite GitHub Action (<code>action.yml</code> + SHA-256 verification + turnkey PR review, CI diagnosis, and issue triage recipes), Verified Nightly/PR channels, and extracted <code>acp_sdk</code> v1.</li>
+          <li>See the <a href="https://github.com/syuchua/zpi/blob/main/docs/releases/v0.6.6.md">release notes</a>.</li>
+        </ul>
+      </div>
+
+      <div class="release-card">
+        <div class="release-card-head">
+          <h2>v0.6.5 — Persistent Checkpoints, Context Mode 2.0, Universal <code>SKILL.md</code> &amp; Tiered Routing</h2>
         </div>
         <ul>
           <li><strong>Persistent Checkpoints &amp; Branch Rollback (<code>/rewind</code>)</strong>: session-bound <code>0600</code> sidecar checkpoint persistence across restarts &amp; <code>/resume</code>, workspace preview via <code>/rewind diff [last|&lt;N&gt;]</code>, and non-destructive <code>/rewind &lt;N&gt; --branch [--summary]</code> with pre-rewind safety snapshots.</li>
