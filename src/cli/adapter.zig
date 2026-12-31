@@ -2585,6 +2585,14 @@ pub const CliAdapter = struct {
                     try self.errSegment("", diagnostic.code, "\n");
                 }
             },
+            .hook_diagnostic => |diagnostic| {
+                if (self.mode == .json) {
+                    try self.json(.{ .type = "hook_diagnostic", .event = diagnostic.event, .code = diagnostic.code });
+                } else {
+                    try self.errSegment("zpi: hook ", diagnostic.event, " ");
+                    try self.errSegment("", diagnostic.code, "\n");
+                }
+            },
             .goal_update => |g| {
                 const is_terminal = switch (g.phase) {
                     .achieved, .blocked, .incomplete, .canceled, .failed => true,

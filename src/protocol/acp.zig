@@ -496,18 +496,11 @@ const Server = struct {
         // Prepare config options before mutating the active session so a broken
         // catalog leaves the prior session and its mode untouched.
         const options = self.configOptionsFor(arena.allocator(), "default") catch |err| return self.conn.rpcError(id, -32603, @errorName(err));
-        _ = self.h.newSession() catch |err| {
+        _ = self.h.newSessionMaterialized() catch |err| {
             if (staged_mcp) |s| self.h.gpa.free(s);
             staged_owned = false;
             return self.conn.rpcError(id, -32603, @errorName(err));
         };
-        if (self.h.store.file_path != null) {
-            self.h.store.ensureMaterialized() catch |err| {
-                if (staged_mcp) |s| self.h.gpa.free(s);
-                staged_owned = false;
-                return self.conn.rpcError(id, -32603, @errorName(err));
-            };
-        }
         staged_owned = false;
         self.resetSessionBoundary(.new);
         // Restore default mode (and pre-read-only sandbox) BEFORE starting
@@ -1001,14 +994,15 @@ const Server = struct {
         if (self.options.permissions != .deny and self.options.permission_timeout_ms > 0 and !self.h.deny_permissions) {
             self.h.setPlanApprovalCallback(self, planApprovalErased);
         }
-        if (self.h.canEscalateUnsandboxedBash()) {
+        const installed_unsandboxed_cb = self.h.canEscalateUnsandboxedBash();
+        if (installed_unsandboxed_cb) {
             self.h.setUnsandboxedBashCallback(self, requestUnsandboxedBashErased);
         }
         defer {
             self.h.approval = null;
             self.h.approval_context = null;
             self.h.setPlanApprovalCallback(null, null);
-            self.h.setUnsandboxedBashCallback(null, null);
+            if (installed_unsandboxed_cb) self.h.setUnsandboxedBashCallback(null, null);
         }
         // Secure mode: attach client mcpServers once approval is active. For
         // `/mcp:` prompts attach BEFORE preparePrompt() so first-turn MCP
@@ -1385,6 +1379,11 @@ const Server = struct {
                         try self.publishPlan(session);
                 },
                 else => {},
+            },
+            .hook_diagnostic => |d| {
+                var buf: [160]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "[{s} hook denied: {s}]\n", .{ d.event, d.code }) catch "[hook denied]\n";
+                try self.conn.update(session, schema.Chunk{ .sessionUpdate = .agent_thought_chunk, .content = .{ .text = msg } });
             },
             else => {},
         }

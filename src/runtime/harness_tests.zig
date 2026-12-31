@@ -2004,3 +2004,298 @@ test "codex regressions: explicit system-prompt skips profile files, newSession 
         try std.testing.expect(std.mem.indexOf(u8, status, "via skill_search") == null);
     }
 }
+
+test "issue #11 security boundaries: deny escalation persistence, code_exec bridge fail-stop, secure hooks, plan hooks, and atomic materialized newSession" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var outside_tmp = std.testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    try outside_tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "secret\n" });
+    const outside_root = try outside_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(outside_root);
+    const outside_file = try std.fs.path.join(a, &.{ outside_root, "outside.txt" });
+    defer a.free(outside_file);
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+    try tmp.dir.createDirPath(io, "agent");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hello\n" });
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", root);
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    // 1. setUnsandboxedBashCallback(null, null) cannot clear denyEscalationErased when deny_permissions is active.
+    {
+        const h = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_session = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+            .deny_permissions = true,
+        }, null);
+        defer h.deinit();
+        h.setUnsandboxedBashCallback(null, null);
+        try std.testing.expect(h.tool_set.runtime_ctx.request_unsandboxed_bash != null);
+        try std.testing.expectError(
+            error.CapabilityDenied,
+            h.tool_set.runtime_ctx.request_unsandboxed_bash.?(h.tool_set.runtime_ctx.unsandboxed_bash_ctx.?, a, io, "echo hi", null),
+        );
+    }
+
+    // 2. codeModeCallToolErased propagates security boundary errors when fail_stop=true and returns ok=false when fail_stop=false.
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const args_json = try std.json.Stringify.valueAlloc(aa, .{ .path = outside_file }, .{});
+        const args = (try std.json.parseFromSlice(std.json.Value, aa, args_json, .{})).value;
+
+        const h_deny = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_session = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+            .deny_permissions = true,
+        }, null);
+        defer h_deny.deinit();
+        const deny_ctx: agent.ToolContext = .{ .allocator = aa, .io = io, .cwd = h_deny.cwd };
+        try std.testing.expectError(
+            error.PathOutsideWorkspace,
+            h_deny.code_bridge.call_tool(h_deny.code_bridge.context, deny_ctx, "read", args),
+        );
+
+        const h_normal = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_session = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_normal.deinit();
+        const normal_ctx: agent.ToolContext = .{ .allocator = aa, .io = io, .cwd = h_normal.cwd };
+        const non_fatal = try h_normal.code_bridge.call_tool(h_normal.code_bridge.context, normal_ctx, "read", args);
+        try std.testing.expect(!non_fatal.ok);
+        try std.testing.expectEqualStrings("PathOutsideWorkspace", non_fatal.text);
+    }
+
+    // 3. Secure mode shell hooks fail-stop with CapabilityDenied under deny_permissions=true,
+    //    and surface feedback/diagnostics (instead of silent swallow) under deny_permissions=false.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/settings.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "preToolUse": [{"matcher": "read", "command": "echo pre"}],
+        \\    "postToolUse": [{"matcher": "read", "command": "echo post"}],
+        \\    "stop": [{"command": "echo stop"}, {"command": "echo validate", "validate": true}]
+        \\  }
+        \\}
+        ,
+    });
+    const audit_path = try std.fs.path.join(a, &.{ root, "hooks-audit.jsonl" });
+    defer a.free(audit_path);
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const read_args = (try std.json.parseFromSlice(std.json.Value, aa, "{\"path\":\"hello.txt\"}", .{})).value;
+        const tool_ctx: agent.ToolContext = .{ .allocator = aa, .io = io, .cwd = root };
+
+        const h_sec_deny = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_session = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+            .security_mode = .secure,
+            .audit_log = audit_path,
+            .deny_permissions = true,
+        }, null);
+        defer h_sec_deny.deinit();
+
+        var read_tool: ?agent.Tool = null;
+        for (h_sec_deny.all_enabled_tools) |t| {
+            if (std.mem.eql(u8, t.definition.name, "read")) {
+                read_tool = t;
+                break;
+            }
+        }
+        try std.testing.expect(read_tool != null);
+        try std.testing.expectError(
+            error.CapabilityDenied,
+            h_sec_deny.runtime.before_tool_gate.?(h_sec_deny.runtime.before_tool_context, read_tool.?, tool_ctx, read_args),
+        );
+        try std.testing.expectError(
+            error.CapabilityDenied,
+            h_sec_deny.runtime.after_tool_execute.?(h_sec_deny.runtime.before_tool_context, read_tool.?, tool_ctx, read_args, .{ .text = "hello\n" }),
+        );
+        try std.testing.expectError(
+            error.CapabilityDenied,
+            h_sec_deny.runtime.on_stop_validate.?(h_sec_deny.runtime.before_tool_context, aa, 0),
+        );
+        try std.testing.expectError(
+            error.CapabilityDenied,
+            h_sec_deny.runtime.on_turn_stop.?(h_sec_deny.runtime.before_tool_context),
+        );
+
+        // Non-deny secure mode: postToolUse returns denial feedback and stop emits hook_diagnostic.
+        const audit_path_soft = try std.fs.path.join(a, &.{ root, "hooks-audit-soft.jsonl" });
+        defer a.free(audit_path_soft);
+        const h_sec_soft = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_session = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+            .security_mode = .secure,
+            .audit_log = audit_path_soft,
+        }, null);
+        defer h_sec_soft.deinit();
+
+        const HookRecorder = struct {
+            saw_stop_denied: bool = false,
+            fn emit(ctx: *anyopaque, ev: Event) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                switch (ev) {
+                    .hook_diagnostic => |d| if (std.mem.eql(u8, d.event, "stop") and std.mem.eql(u8, d.code, "CapabilityDenied")) {
+                        self.saw_stop_denied = true;
+                    },
+                    else => {},
+                }
+            }
+        };
+        var recorder: HookRecorder = .{};
+        h_sec_soft.setSink(.{ .context = &recorder, .emit = HookRecorder.emit });
+        defer h_sec_soft.setSink(null);
+
+        const post_fb = try h_sec_soft.runtime.after_tool_execute.?(h_sec_soft.runtime.before_tool_context, read_tool.?, tool_ctx, read_args, .{ .text = "hello\n" });
+        try std.testing.expect(post_fb != null);
+        try std.testing.expect(std.mem.indexOf(u8, post_fb.?, "[postToolUse hook denied]") != null);
+        try h_sec_soft.runtime.on_turn_stop.?(h_sec_soft.runtime.before_tool_context);
+        try std.testing.expect(recorder.saw_stop_denied);
+    }
+
+    // 4. Plan and read-only session modes skip postToolUse, stop_validate, and stop shell hooks completely.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/settings.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "postToolUse": [{"matcher": "read", "command": "echo x > plan_post_marker.txt"}],
+        \\    "stop": [
+        \\      {"command": "echo x > plan_stop_marker.txt"},
+        \\      {"command": "echo x > plan_validate_marker.txt && exit 1", "validate": true}
+        \\    ]
+        \\  }
+        \\}
+        ,
+    });
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const read_args = (try std.json.parseFromSlice(std.json.Value, aa, "{\"path\":\"hello.txt\"}", .{})).value;
+        const tool_ctx: agent.ToolContext = .{ .allocator = aa, .io = io, .cwd = root };
+
+        const h_plan = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .provider = "openai",
+            .model = "gpt-4o-mini",
+            .endpoint = "http://127.0.0.1:1/v1",
+            .api_key = "fixture",
+            .no_proxy = true,
+            .no_session = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h_plan.deinit();
+
+        var read_tool: ?agent.Tool = null;
+        for (h_plan.all_enabled_tools) |t| {
+            if (std.mem.eql(u8, t.definition.name, "read")) {
+                read_tool = t;
+                break;
+            }
+        }
+        try std.testing.expect(read_tool != null);
+
+        for ([_]harness_mod.SessionMode{ .plan, .read_only }) |mode| {
+            try h_plan.setSessionMode(mode);
+            const post_fb = try h_plan.runtime.after_tool_execute.?(h_plan.runtime.before_tool_context, read_tool.?, tool_ctx, read_args, .{ .text = "hello\n" });
+            try std.testing.expect(post_fb == null);
+            const val_fb = try h_plan.runtime.on_stop_validate.?(h_plan.runtime.before_tool_context, aa, 0);
+            try std.testing.expect(val_fb == null);
+            try h_plan.runtime.on_turn_stop.?(h_plan.runtime.before_tool_context);
+        }
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "plan_post_marker.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "plan_stop_marker.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "plan_validate_marker.txt", .{}));
+    }
+
+    // 7. newSessionMaterialized() leaves prior store & runtime untouched when materialization fails.
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/settings.json", .data = "{}" });
+    if (comptime @import("builtin").os.tag != .windows) {
+        if (std.c.geteuid() != 0) {
+            const sess_dir = try std.fs.path.join(a, &.{ root, "sessions-ro" });
+            defer a.free(sess_dir);
+            try tmp.dir.createDirPath(io, "sessions-ro");
+
+            const h_sess = try Harness.create(a, io, &env, .{
+                .host_cwd = root,
+                .session_dir = sess_dir,
+                .provider = "openai",
+                .model = "gpt-4o-mini",
+                .endpoint = "http://127.0.0.1:1/v1",
+                .api_key = "fixture",
+                .no_proxy = true,
+                .no_tools = true,
+                .no_skills = true,
+                .no_prompt_templates = true,
+            }, null);
+            defer h_sess.deinit();
+
+            _ = try h_sess.newSessionMaterialized();
+            const first_path = try a.dupe(u8, h_sess.store.file_path.?);
+            defer a.free(first_path);
+            const first_gen = h_sess.session_generation;
+
+            const sess_dir_z = try a.allocSentinel(u8, sess_dir.len, 0);
+            defer a.free(sess_dir_z);
+            @memcpy(sess_dir_z, sess_dir);
+            _ = std.c.chmod(sess_dir_z.ptr, 0o500);
+            defer _ = std.c.chmod(sess_dir_z.ptr, 0o700);
+
+            try std.testing.expectError(error.AccessDenied, h_sess.newSessionMaterialized());
+            try std.testing.expectEqualStrings(first_path, h_sess.store.file_path.?);
+            try std.testing.expectEqual(first_gen, h_sess.session_generation);
+        }
+    }
+}

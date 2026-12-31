@@ -340,7 +340,7 @@ const Server = struct {
             if (client_val != .object) return self.failure(req, "InvalidParams", "Expected client object");
         }
 
-        const effective_approval = req_approval and !self.h.unattended;
+        const effective_approval = req_approval and !self.h.unattended and !self.h.deny_permissions;
         self.mutex.lockUncancelable(self.h.io);
         defer self.mutex.unlock(self.h.io);
         self.caps = .{
@@ -595,7 +595,7 @@ const Server = struct {
 
         self.mutex.lockUncancelable(self.h.io);
         const emit_turn_events = self.caps.turn_events;
-        const enable_approval = self.caps.approval and !self.h.unattended;
+        const enable_approval = self.caps.approval and !self.h.unattended and !self.h.deny_permissions;
         if (emit_turn_events) {
             self.writeLocked(.{ .type = "turn_start", .turnId = job.turnId() }) catch |err| {
                 self.worker_error = err;
@@ -692,7 +692,7 @@ const Server = struct {
     }
 
     fn approve(self: *Server, request: zpi.security.Request) !zpi.security.ApprovalOutcome {
-        if (self.h.unattended) return .unavailable;
+        if (self.h.unattended or self.h.deny_permissions) return .unavailable;
         if (request.target.value) |target| {
             if (target.len > 4096) return .denied;
             for (target) |byte| if (byte < 0x20 or byte == 0x7f) return .denied;
@@ -700,7 +700,7 @@ const Server = struct {
 
         var pending: PendingApproval = .{ .capability = request.capability };
         self.mutex.lockUncancelable(self.h.io);
-        if (!self.caps.approval or self.eof_reached or self.interrupt.isCanceled()) {
+        if (!self.caps.approval or self.h.deny_permissions or self.eof_reached or self.interrupt.isCanceled()) {
             self.mutex.unlock(self.h.io);
             return .denied;
         }
@@ -1266,6 +1266,11 @@ const Server = struct {
                 .type = "plugin_diagnostic",
                 .pluginId = d.id,
                 .phase = d.phase,
+                .code = d.code,
+            }),
+            .hook_diagnostic => |d| if (self.caps.turn_events) try self.writeLocked(.{
+                .type = "hook_diagnostic",
+                .event = d.event,
                 .code = d.code,
             }),
             .turn_error, .compaction_empty => {},

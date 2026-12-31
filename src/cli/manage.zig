@@ -219,9 +219,10 @@ pub fn runAuth(
             api_key_value = trimmed;
         }
 
-        if (base_url) |u| {
+        const normalized_base_url: ?[]const u8 = if (base_url) |u| blk: {
             if (!std.mem.startsWith(u8, u, "https://") and !std.mem.startsWith(u8, u, "http://")) return error.InvalidEndpoint;
-        }
+            break :blk config.normalizeBaseUrl(a, u) catch return error.InvalidEndpoint;
+        } else null;
         if (api_name) |api_str| {
             if (!validApiString(api_str)) return error.UnsupportedProviderApi;
         }
@@ -233,14 +234,28 @@ pub fn runAuth(
             provs_gop.value_ptr.* = .{ .object = .empty };
         }
         const entry_gop = try provs_gop.value_ptr.object.getOrPut(a, provider);
+        var endpoint_changed = false;
+        if (normalized_base_url) |new_url| {
+            if (entry_gop.found_existing and entry_gop.value_ptr.* == .object) {
+                if (existingProviderEndpoint(&entry_gop.value_ptr.object, provider)) |old_endpoint| {
+                    endpoint_changed = !sameBaseEndpoint(a, old_endpoint, new_url);
+                } else {
+                    endpoint_changed = true;
+                }
+            }
+        }
         if (!entry_gop.found_existing or entry_gop.value_ptr.* != .object) {
             entry_gop.value_ptr.* = .{ .object = .empty };
         }
+        if (endpoint_changed) clearEndpointBoundFields(&entry_gop.value_ptr.object);
         if (api_key_value) |k| try entry_gop.value_ptr.object.put(a, "apiKey", .{ .string = k });
-        if (base_url) |u| try entry_gop.value_ptr.object.put(a, "baseUrl", .{ .string = u });
+        if (normalized_base_url) |u| try entry_gop.value_ptr.object.put(a, "baseUrl", .{ .string = u });
         if (api_name) |an| try entry_gop.value_ptr.object.put(a, "api", .{ .string = an });
 
         try mcp_config.writeJsonPrivateAtomic(a, io, path, .{ .object = root });
+        if (endpoint_changed and models_file == null and catalog.findProvider(provider) == null) {
+            if (catalog.replaceProviderInCache(a, io, env, provider, &.{})) |_| {} else |_| {}
+        }
         if (api_key_env) |env_name| {
             try writer.print("Updated provider '{s}' credential reference (${s}) in {s}\n", .{ provider, env_name, path });
         } else if (use_stdin) {
@@ -4649,5 +4664,97 @@ test "scripted init --probe-models fails closed on failed discovery, rejects unr
         try std.testing.expect(!saw_stale);
         try std.testing.expect(saw_other);
         try std.testing.expectEqual(@as(u32, 400_000), gpt5_ctx);
+    }
+}
+
+test "auth set --base-url clears endpoint-bound credentials and headers on endpoint change" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const agent_dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "agent" });
+    try std.Io.Dir.cwd().createDirPath(io, agent_dir);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    const models_path = try std.fs.path.join(a, &.{ agent_dir, "models.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = models_path,
+        .data =
+        \\{
+        \\  "providers": {
+        \\    "myrelay": {
+        \\      "baseUrl": "https://old.example.test/v1",
+        \\      "apiKey": "sk-old-secret",
+        \\      "headers": {"X-Old": "secret-hdr"},
+        \\      "api": "openai-completions",
+        \\      "models": [
+        \\        {"id": "unpinned-model", "headers": {"X-Model": "drop-me"}},
+        \\        {"id": "pinned-model", "baseUrl": "https://pinned.example.test/v1", "headers": {"X-Pinned": "keep-me"}}
+        \\      ],
+        \\      "modelOverrides": {
+        \\        "unpinned-model": {"headers": {"X-Ovr": "drop-ovr"}},
+        \\        "pinned-model": {"headers": {"X-Pinned-Ovr": "keep-ovr"}}
+        \\      }
+        \\    }
+        \\  }
+        \\}
+        ,
+    });
+    _ = try catalog.mergeIntoCache(a, io, &env, &.{.{
+        .provider = "myrelay",
+        .id = "old-discovered",
+        .api = .openai_completions,
+        .context_window = 64_000,
+        .max_tokens = 4_096,
+    }});
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+
+    // 1. Same normalized endpoint (trailing slash only) preserves credentials and headers.
+    try runAuth(io, a, ".", &env, &.{ "set", "myrelay", "--base-url", "https://old.example.test/v1/" }, null, &out.writer);
+    {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, models_path, a, .limited(64 * 1024));
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        const entry = parsed.value.object.get("providers").?.object.get("myrelay").?.object;
+        try std.testing.expectEqualStrings("sk-old-secret", entry.get("apiKey").?.string);
+        try std.testing.expect(entry.get("headers") != null);
+    }
+
+    // 2. Changing endpoint clears provider apiKey/headers, unpinned model/override headers, and custom provider cache,
+    //    while preserving pinned model/override headers.
+    out.clearRetainingCapacity();
+    try runAuth(io, a, ".", &env, &.{ "set", "myrelay", "--base-url", "https://new.example.test/v1" }, null, &out.writer);
+    {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, models_path, a, .limited(64 * 1024));
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        const entry = parsed.value.object.get("providers").?.object.get("myrelay").?.object;
+        try std.testing.expectEqualStrings("https://new.example.test/v1", entry.get("baseUrl").?.string);
+        try std.testing.expect(entry.get("apiKey") == null);
+        try std.testing.expect(entry.get("headers") == null);
+        const models_arr = entry.get("models").?.array.items;
+        try std.testing.expect(models_arr[0].object.get("headers") == null);
+        try std.testing.expect(models_arr[1].object.get("headers") != null);
+        const overrides = entry.get("modelOverrides").?.object;
+        try std.testing.expect(overrides.get("unpinned-model").?.object.get("headers") == null);
+        try std.testing.expect(overrides.get("pinned-model").?.object.get("headers") != null);
+
+        const cached = catalog.loadCache(a, io, &env);
+        for (cached) |c| try std.testing.expect(!std.mem.eql(u8, c.provider, "myrelay"));
+    }
+
+    // 3. Changing endpoint while supplying a fresh --api-key-env writes the new credential cleanly.
+    out.clearRetainingCapacity();
+    try runAuth(io, a, ".", &env, &.{ "set", "myrelay", "--base-url", "https://third.example.test/v1", "--api-key-env", "NEW_RELAY_KEY" }, null, &out.writer);
+    {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, models_path, a, .limited(64 * 1024));
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        const entry = parsed.value.object.get("providers").?.object.get("myrelay").?.object;
+        try std.testing.expectEqualStrings("https://third.example.test/v1", entry.get("baseUrl").?.string);
+        try std.testing.expectEqualStrings("$NEW_RELAY_KEY", entry.get("apiKey").?.string);
     }
 }

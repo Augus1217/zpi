@@ -2,6 +2,9 @@
 """Exercise ACP v1 settings, local slash commands and model reload during background work."""
 import json
 import os
+import queue
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -261,6 +264,328 @@ def main():
             process.stdin.close()
             process.wait(timeout=10)
             server.shutdown()
+
+    verify_security_and_session_hardening(str(binary))
+
+
+def verify_security_and_session_hardening(zpi: str):
+    """Regression coverage for issue #11 (ACP/RPC --permission-mode deny, code_exec bridge, hooks, atomic session/new)."""
+    class ScriptedProvider(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.requests.append(req)
+            idx = len(self.server.requests) - 1
+            spec = self.server.responses[idx] if idx < len(self.server.responses) else {"text": "done"}
+            if "tool_calls" in spec:
+                delta = {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": i,
+                            "id": f"call_{idx}_{i}",
+                            "type": "function",
+                            "function": {"name": tc["name"], "arguments": json.dumps(tc["arguments"])},
+                        }
+                        for i, tc in enumerate(spec["tool_calls"])
+                    ],
+                }
+                reason = "tool_calls"
+            else:
+                delta = {"role": "assistant", "content": spec.get("text", "ok")}
+                reason = "stop"
+            chunk = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+            body = b"data: " + json.dumps(chunk).encode() + b"\n\ndata: [DONE]\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def start_scripted(responses):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ScriptedProvider)
+        srv.responses = list(responses)
+        srv.requests = []
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def write_models(agent_dir: Path, port: int) -> Path:
+        models = agent_dir / "models.json"
+        models.write_text(json.dumps({
+            "providers": {
+                "fake": {
+                    "baseUrl": f"http://127.0.0.1:{port}/v1",
+                    "api": "openai-completions",
+                    "apiKey": "fixture",
+                    "models": [{"id": "fake-model"}],
+                }
+            }
+        }))
+        return models
+
+    # 1. ACP 2nd turn bash(unsandboxed:true) keeps permission-mode-deny active;
+    #    code_exec bridge calling read('/etc/passwd') fail-stops with refusal.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        agent_dir = root / "agent"
+        agent_dir.mkdir()
+        ws = root / "ws"
+        ws.mkdir()
+        (ws / "hello.txt").write_text("hello\n")
+        audit = root / "audit.jsonl"
+        outside_path = (
+            "/etc/passwd"
+            if os.name == "posix" and os.path.exists("/etc/passwd")
+            else str(Path(__file__).resolve())
+        )
+        srv = start_scripted([
+            {"tool_calls": [{"name": "bash", "arguments": {"command": "echo r1", "unsandboxed": True}}]},
+            {"tool_calls": [{"name": "bash", "arguments": {"command": "echo r2", "unsandboxed": True}}]},
+            {"tool_calls": [{"name": "code_exec", "arguments": {
+                "language": "python",
+                "code": (
+                    "import zpi\n"
+                    "try:\n"
+                    f"    zpi.call('read', path={json.dumps(outside_path)})\n"
+                    "except Exception as e:\n"
+                    "    print('CAUGHT', e)\n"
+                ),
+            }}]},
+        ])
+        models = write_models(agent_dir, srv.server_port)
+        env = dict(os.environ, HOME=str(root / "home"), PI_CODING_AGENT_DIR=str(agent_dir))
+        proc = spawn([
+            zpi,
+            "--mode", "acp",
+            "--cwd", str(ws),
+            "--models-file", str(models),
+            "--provider", "fake",
+            "--model", "fake-model",
+            "--permission-mode", "deny",
+            "--security", "compatibility",
+            "--audit-log", str(audit),
+            "--no-proxy",
+            "--no-skills",
+        ], env, ws)
+        try:
+            assert "result" in call(proc, 1, "initialize", {"protocolVersion": 1})
+            sid = call(proc, 2, "session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+            r1 = call(proc, 3, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "t1"}]})
+            assert r1["result"]["stopReason"] == "refusal", r1
+            r2 = call(proc, 4, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "t2"}]})
+            assert r2["result"]["stopReason"] == "refusal", r2
+            audit_reasons = [json.loads(line).get("reason") for line in audit.read_text().splitlines() if line.strip()]
+            assert audit_reasons.count("permission-mode-deny") == 2, audit_reasons
+            r3 = call(proc, 5, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "t3"}]})
+            assert r3["result"]["stopReason"] == "refusal", r3
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            srv.shutdown()
+
+    # 2. Plan mode skips writable postToolUse/stop hooks; secure+deny fails-stop on denied hooks.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        agent_dir = root / "agent"
+        agent_dir.mkdir()
+        ws = root / "ws"
+        ws.mkdir()
+        (ws / "hello.txt").write_text("hello\n")
+        (agent_dir / "settings.json").write_text(json.dumps({
+            "hooks": {
+                "postToolUse": [{"matcher": "read", "command": "echo x > hook_post.txt"}],
+                "stop": [{"command": "echo x > hook_stop.txt"}],
+            }
+        }))
+        srv = start_scripted([
+            {"tool_calls": [{"name": "read", "arguments": {"path": "hello.txt"}}]},
+            {"text": "plan done"},
+        ])
+        models = write_models(agent_dir, srv.server_port)
+        env = dict(os.environ, HOME=str(root / "home"), PI_CODING_AGENT_DIR=str(agent_dir))
+        proc = spawn([
+            zpi,
+            "--mode", "acp",
+            "--cwd", str(ws),
+            "--models-file", str(models),
+            "--provider", "fake",
+            "--model", "fake-model",
+            "--security", "compatibility",
+            "--no-proxy",
+            "--no-skills",
+        ], env, ws)
+        try:
+            assert "result" in call(proc, 1, "initialize", {"protocolVersion": 1})
+            sid = call(proc, 2, "session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+            assert "result" in call(proc, 3, "session/set_mode", {"sessionId": sid, "modeId": "plan"})
+            r = call(proc, 4, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "plan"}]})
+            assert r["result"]["stopReason"] == "end_turn", r
+            assert not (ws / "hook_post.txt").exists()
+            assert not (ws / "hook_stop.txt").exists()
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            srv.shutdown()
+
+        # Now same workspace under secure + deny + filesystem.read allowed: postToolUse hook denial must fail-stop.
+        audit = root / "sec-audit.jsonl"
+        srv2 = start_scripted([
+            {"tool_calls": [{"name": "read", "arguments": {"path": "hello.txt"}}]},
+            {"text": "should not reach"},
+        ])
+        models2 = write_models(agent_dir, srv2.server_port)
+        proc2 = spawn([
+            zpi,
+            "--mode", "acp",
+            "--cwd", str(ws),
+            "--models-file", str(models2),
+            "--provider", "fake",
+            "--model", "fake-model",
+            "--permission-mode", "deny",
+            "--security", "secure",
+            "--allow-capability", "filesystem.read",
+            "--audit-log", str(audit),
+            "--no-proxy",
+            "--no-skills",
+        ], env, ws)
+        try:
+            assert "result" in call(proc2, 1, "initialize", {"protocolVersion": 1})
+            sid = call(proc2, 2, "session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+            r = call(proc2, 3, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "read"}]})
+            assert r["result"]["stopReason"] == "refusal", r
+        finally:
+            proc2.stdin.close()
+            proc2.wait(timeout=10)
+            srv2.shutdown()
+
+    # 3. Native RPC honors --permission-mode deny (negotiates approval=false, never emits approval_request).
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        agent_dir = root / "agent"
+        agent_dir.mkdir()
+        ws = root / "ws"
+        ws.mkdir()
+        audit = root / "rpc-audit.jsonl"
+        srv = start_scripted([
+            {"tool_calls": [{"name": "bash", "arguments": {"command": "echo hi"}}]},
+            {"text": "should not reach"},
+        ])
+        models = write_models(agent_dir, srv.server_port)
+        env = dict(os.environ, HOME=str(root / "home"), PI_CODING_AGENT_DIR=str(agent_dir))
+        rpc_proc = subprocess.Popen(
+            [
+                zpi,
+                "--mode", "rpc",
+                "--cwd", str(ws),
+                "--models-file", str(models),
+                "--provider", "fake",
+                "--model", "fake-model",
+                "--permission-mode", "deny",
+                "--security", "secure",
+                "--allow-capability", "rpc.control",
+                "--audit-log", str(audit),
+                "--no-proxy",
+                "--no-skills",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+            cwd=str(ws),
+        )
+        q: "queue.Queue[str | None]" = queue.Queue()
+        threading.Thread(target=lambda: ([q.put(line) for line in rpc_proc.stdout], q.put(None)), daemon=True).start()
+
+        def rpc_recv(pred, timeout=10.0):
+            seen = []
+            end = time.time() + timeout
+            while time.time() < end:
+                try:
+                    line = q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                seen.append(msg)
+                if pred(msg):
+                    return msg, seen
+            return None, seen
+
+        try:
+            rpc_proc.stdin.write(json.dumps({"type": "initialize", "id": "i1", "capabilities": {"approval": True}}) + "\n")
+            rpc_proc.stdin.flush()
+            init_resp, _ = rpc_recv(lambda m: m.get("id") == "i1")
+            assert init_resp is not None and init_resp["data"]["capabilities"]["approval"] is False, init_resp
+
+            rpc_proc.stdin.write(json.dumps({"type": "prompt", "id": "p1", "message": "run bash"}) + "\n")
+            rpc_proc.stdin.flush()
+            settled, events = rpc_recv(lambda m: m.get("type") == "agent_settled")
+            assert settled is not None, events
+            assert not any(e.get("type") == "approval_request" for e in events), events
+            assert any(e.get("type") == "error" and e.get("error_code") == "CapabilityDenied" for e in events), events
+        finally:
+            rpc_proc.stdin.close()
+            rpc_proc.wait(timeout=10)
+            srv.shutdown()
+
+    # 4. ACP session/new failure at materialize preserves prior sessionId and conversation context.
+    if os.name == "posix" and os.geteuid() != 0:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent_dir = root / "agent"
+            agent_dir.mkdir()
+            ws = root / "ws"
+            ws.mkdir()
+            srv = start_scripted([{"text": "turn1"}, {"text": "turn2"}])
+            models = write_models(agent_dir, srv.server_port)
+            env = dict(os.environ, HOME=str(root / "home"), PI_CODING_AGENT_DIR=str(agent_dir))
+            proc = spawn([
+                zpi,
+                "--mode", "acp",
+                "--cwd", str(ws),
+                "--models-file", str(models),
+                "--provider", "fake",
+                "--model", "fake-model",
+                "--security", "compatibility",
+                "--no-proxy",
+                "--no-skills",
+            ], env, ws)
+            sessions_dir = None
+            try:
+                assert "result" in call(proc, 1, "initialize", {"protocolVersion": 1})
+                sid1 = call(proc, 2, "session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+                sessions_dir = Path(sid1).parent
+                r1 = call(proc, 3, "session/prompt", {"sessionId": sid1, "prompt": [{"type": "text", "text": "remember-42"}]})
+                assert r1["result"]["stopReason"] == "end_turn", r1
+                before_files = sorted(os.listdir(sessions_dir))
+
+                os.chmod(sessions_dir, stat.S_IRUSR | stat.S_IXUSR)
+                failed_new = call(proc, 4, "session/new", {"cwd": str(ws), "mcpServers": []})
+                assert "error" in failed_new, failed_new
+                os.chmod(sessions_dir, stat.S_IRWXU)
+
+                r2 = call(proc, 5, "session/prompt", {"sessionId": sid1, "prompt": [{"type": "text", "text": "still-same"}]})
+                assert r2["result"]["stopReason"] == "end_turn", r2
+                after_files = sorted(os.listdir(sessions_dir))
+                assert after_files == before_files, (before_files, after_files)
+                req2_users = [m["content"] for m in srv.requests[1]["messages"] if m.get("role") == "user"]
+                assert req2_users == ["remember-42", "still-same"], req2_users
+            finally:
+                if sessions_dir is not None and sessions_dir.exists():
+                    os.chmod(sessions_dir, stat.S_IRWXU)
+                proc.stdin.close()
+                proc.wait(timeout=10)
+                srv.shutdown()
+
+    print("Zpi issue #11 security & session hardening checks passed")
 
 
 if __name__ == "__main__":

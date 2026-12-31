@@ -142,6 +142,7 @@ pub const Event = union(enum) {
     turn_started,
     extension_event: std.json.Value,
     plugin_diagnostic: struct { id: []const u8, phase: []const u8, code: []const u8 },
+    hook_diagnostic: struct { event: []const u8, code: []const u8 },
     turn_error: anyerror,
     compaction_empty,
     goal_update: goal.Update,
@@ -2344,9 +2345,20 @@ pub const Harness = struct {
     }
 
     pub fn newSession(self: *Harness) !StatusSummary {
+        return self.newSessionInternal(false);
+    }
+
+    /// Create and immediately materialize the new session file before swapping
+    /// active harness state, so storage errors leave the prior session intact.
+    pub fn newSessionMaterialized(self: *Harness) !StatusSummary {
+        return self.newSessionInternal(true);
+    }
+
+    fn newSessionInternal(self: *Harness, materialize: bool) !StatusSummary {
         if (self.runtime.running) return error.AgentBusy;
         // A deferred plugin session may already have in-memory system entries.
         if (self.store.pending_create and (self.plugin_count > 0 or self.store.entries.items.len == 0)) {
+            if (materialize and self.store.file_path != null) try self.store.ensureMaterialized();
             self.expireSessionGrants();
             self.todo_store.clear(self.io, self.gpa);
             return self.statusSummary();
@@ -2389,6 +2401,7 @@ pub const Harness = struct {
         try staged.append(.{ .role = .system, .content = &.{.{ .text = fresh_base }} });
         _ = try next.appendMessage(staged.messages.items[0]);
         try self.attachSkills(&staged);
+        if (materialize and next.file_path != null) try next.ensureMaterialized();
         self.runtime.deinit();
         self.store.deinit();
         self.store = next;
@@ -3294,6 +3307,10 @@ pub const Harness = struct {
         return self.prompt_cache_key_buf[0..self.prompt_cache_key_len];
     }
 
+    fn isSecurityBoundaryError(err: anyerror) bool {
+        return err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied;
+    }
+
     fn runShellHookCommand(self: *Harness, allocator: std.mem.Allocator, rule: settings_mod.ShellHookRule, payload_json: []const u8) !harness_hooks.HookExecResult {
         if (self.security_policy.mode == .secure) {
             const auth = try self.authorizeTarget(.process_exec, .builtin_tool, .command, rule.command, null);
@@ -3328,6 +3345,8 @@ pub const Harness = struct {
             }, .{});
             defer tool_ctx.allocator.free(payload);
             const res = self.runShellHookCommand(tool_ctx.allocator, rule, payload) catch |err| {
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                if (self.deny_permissions and isSecurityBoundaryError(err)) return err;
                 return .{
                     .text = try std.fmt.allocPrint(tool_ctx.allocator, "Blocked by preToolUse hook ({s}): {s}", .{ rule.command, @errorName(err) }),
                     .is_error = true,
@@ -3404,26 +3423,36 @@ pub const Harness = struct {
                 }
             }
         }
-        const rules = self.settings.hooks.post_tool_use;
-        for (rules) |rule| {
-            if (!harness_hooks.hookMatchesTool(rule.matcher, tool.definition.name)) continue;
-            const payload = try std.json.Stringify.valueAlloc(tool_ctx.allocator, .{
-                .event = "postToolUse",
-                .tool = tool.definition.name,
-                .arguments = arguments,
-                .cwd = tool_ctx.cwd,
-                .isError = result.is_error,
-            }, .{});
-            defer tool_ctx.allocator.free(payload);
-            const res = self.runShellHookCommand(tool_ctx.allocator, rule, payload) catch continue;
-            defer tool_ctx.allocator.free(res.output);
-            const detail = std.mem.trim(u8, res.output, " \t\r\n");
-            if (detail.len > 0 or res.exit_code != 0) {
-                if (feedback.items.len > 0) try feedback.append(tool_ctx.allocator, '\n');
-                if (res.exit_code != 0) {
-                    try feedback.print(tool_ctx.allocator, "[postToolUse hook exit {d}] {s}", .{ res.exit_code, detail });
-                } else {
-                    try feedback.print(tool_ctx.allocator, "[postToolUse hook] {s}", .{detail});
+        if (self.session_mode == .default) {
+            const rules = self.settings.hooks.post_tool_use;
+            for (rules) |rule| {
+                if (!harness_hooks.hookMatchesTool(rule.matcher, tool.definition.name)) continue;
+                const payload = try std.json.Stringify.valueAlloc(tool_ctx.allocator, .{
+                    .event = "postToolUse",
+                    .tool = tool.definition.name,
+                    .arguments = arguments,
+                    .cwd = tool_ctx.cwd,
+                    .isError = result.is_error,
+                }, .{});
+                defer tool_ctx.allocator.free(payload);
+                const res = self.runShellHookCommand(tool_ctx.allocator, rule, payload) catch |err| {
+                    if (err == error.Canceled or err == error.OutOfMemory) return err;
+                    if (self.deny_permissions and isSecurityBoundaryError(err)) return err;
+                    if (err == error.CapabilityDenied) {
+                        if (feedback.items.len > 0) try feedback.append(tool_ctx.allocator, '\n');
+                        try feedback.print(tool_ctx.allocator, "[postToolUse hook denied] {s}: CapabilityDenied", .{rule.command});
+                    }
+                    continue;
+                };
+                defer tool_ctx.allocator.free(res.output);
+                const detail = std.mem.trim(u8, res.output, " \t\r\n");
+                if (detail.len > 0 or res.exit_code != 0) {
+                    if (feedback.items.len > 0) try feedback.append(tool_ctx.allocator, '\n');
+                    if (res.exit_code != 0) {
+                        try feedback.print(tool_ctx.allocator, "[postToolUse hook exit {d}] {s}", .{ res.exit_code, detail });
+                    } else {
+                        try feedback.print(tool_ctx.allocator, "[postToolUse hook] {s}", .{detail});
+                    }
                 }
             }
         }
@@ -3480,17 +3509,45 @@ pub const Harness = struct {
             if (enforce_security and !tool.defer_authorization) {
                 authorizeToolErased(self, tool, tool_ctx, arguments, &authorization) catch |err| {
                     if (err == error.CapabilityDenied) {
+                        if (self.code_bridge.fail_stop) return err;
                         return .{ .ok = false, .text = "Capability denied by security policy" };
                     }
                     return err;
                 };
             }
-            if (beforeToolGateErased(self, tool, tool_ctx, arguments) catch null) |blocked| {
+            if (beforeToolGateErased(self, tool, tool_ctx, arguments) catch |err| {
+                if (enforce_security) {
+                    const outcome: zpi.security.Outcome = if (err == error.Canceled)
+                        .cancelled
+                    else if (err == error.OutOfMemory)
+                        .unknown
+                    else if (err == error.CapabilityDenied or (self.code_bridge.fail_stop and isSecurityBoundaryError(err)))
+                        .denied
+                    else
+                        .failed;
+                    auditToolOutcomeErased(self, tool, authorization, outcome) catch {};
+                }
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                if (self.code_bridge.fail_stop and isSecurityBoundaryError(err)) return err;
+                return .{ .ok = false, .text = @errorName(err) };
+            }) |blocked| {
                 if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .failed) catch {};
                 return .{ .ok = false, .text = blocked.text };
             }
             const res = tool.execute(tool.context, tool_ctx, arguments) catch |err| {
-                if (enforce_security) auditToolOutcomeErased(self, tool, authorization, .failed) catch {};
+                if (enforce_security) {
+                    const outcome: zpi.security.Outcome = if (err == error.Canceled)
+                        .cancelled
+                    else if (err == error.OutOfMemory)
+                        .unknown
+                    else if (err == error.CapabilityDenied or (self.code_bridge.fail_stop and isSecurityBoundaryError(err)))
+                        .denied
+                    else
+                        .failed;
+                    auditToolOutcomeErased(self, tool, authorization, outcome) catch {};
+                }
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                if (self.code_bridge.fail_stop and isSecurityBoundaryError(err)) return err;
                 return .{ .ok = false, .text = @errorName(err) };
             };
             if (enforce_security) {
@@ -3612,6 +3669,7 @@ pub const Harness = struct {
     /// feedback up to `hooks.max_stop_retries` per top-level prompt.
     fn onStopValidateErased(context: ?*anyopaque, allocator: std.mem.Allocator, attempt: usize) anyerror!?[]u8 {
         const self: *Harness = @ptrCast(@alignCast(context.?));
+        if (self.session_mode != .default) return null;
         const rules = self.settings.hooks.stop;
         if (rules.len == 0) return null;
 
@@ -3658,6 +3716,7 @@ pub const Harness = struct {
 
             const res = self.runShellHookCommand(self.gpa, rule, payload) catch |err| {
                 if (err == error.Canceled or err == error.OutOfMemory) return err;
+                if (self.deny_permissions and isSecurityBoundaryError(err)) return err;
                 failed_count += 1;
                 var hdr_buf: [128]u8 = undefined;
                 const hdr = std.fmt.bufPrint(&hdr_buf, "\n- Validator #{d} failed to run ({s})", .{ validator_idx, @errorName(err) }) catch "\n- Validator failed to run";
@@ -3724,6 +3783,7 @@ pub const Harness = struct {
                 };
             }
         }
+        if (self.session_mode != .default) return;
         const rules = self.settings.hooks.stop;
         if (rules.len == 0) return;
         for (rules) |rule| {
@@ -3733,7 +3793,14 @@ pub const Harness = struct {
                 .cwd = self.cwd,
             }, .{});
             defer self.gpa.free(payload);
-            const res = self.runShellHookCommand(self.gpa, rule, payload) catch continue;
+            const res = self.runShellHookCommand(self.gpa, rule, payload) catch |err| {
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                if (self.deny_permissions and isSecurityBoundaryError(err)) return err;
+                if (err == error.CapabilityDenied) {
+                    self.emitEvent(.{ .hook_diagnostic = .{ .event = "stop", .code = @errorName(err) } }) catch {};
+                }
+                continue;
+            };
             self.gpa.free(res.output);
         }
     }
@@ -3804,6 +3871,12 @@ pub const Harness = struct {
     }
 
     pub fn setUnsandboxedBashCallback(self: *Harness, ctx: ?*anyopaque, cb: ?zpi.tools.UnsandboxedBashCallback) void {
+        if (self.deny_permissions) {
+            // `--permission-mode deny` / `--unattended` permanently route
+            // unsandboxed escalation attempts to the auto-deny fail-stop hook.
+            self.tool_set.setUnsandboxedBashCallback(self, denyEscalationErased);
+            return;
+        }
         self.tool_set.setUnsandboxedBashCallback(ctx, cb);
     }
 
