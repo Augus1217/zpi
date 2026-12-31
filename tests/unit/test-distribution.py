@@ -182,6 +182,45 @@ class DistributionTests(unittest.TestCase):
             self.assertIn("--draft=false", gh.call_args.args)
             self.assertNotIn("PATCH", [arg for call in gh.call_args_list for arg in call.args])
 
+    @patch.object(distribution.time, "sleep")
+    @patch.object(distribution, "verify_bundle")
+    @patch.object(distribution, "gh")
+    def test_stale_asset_cleanup_retries_and_does_not_abort_publish(self, gh, verify, sleep):
+        sha = "a" * 40
+        version = distribution.version("0.6.5", sha, "42", "", "20261229")
+        keep = "0.6.6-nightly.20261228.41.g123456789abc"
+        old1 = "zpi-0.6.6-nightly.20261227.40.g000000000001-macos-arm64.tar.gz"
+        old2 = "zpi-0.6.6-nightly.20261227.40.g000000000001-linux-x64-gnu.tar.gz"
+        old3 = "zpi-0.6.6-nightly.20261227.40.g000000000001-windows-x64.zip"
+        kept = f"zpi-{keep}-core.wasm"
+        with tempfile.TemporaryDirectory() as temp:
+            dist = Path(temp)
+            asset = dist / f"zpi-{version}-core.wasm"
+            asset.write_bytes(b"fixture")
+            previous = json.dumps(dict(
+                isDraft=False,
+                isPrerelease=True,
+                name=f"Zpi Nightly v{keep}",
+                assets=[{"name": n} for n in (kept, old1, old2, old3)],
+            ))
+            uploaded = json.dumps(dict(assets=[dict(name=asset.name, size=7)]))
+            http_500 = subprocess.CalledProcessError(1, "gh", stderr="HTTP 500\n")
+            not_found = subprocess.CalledProcessError(1, "gh", stderr="asset not found\n")
+            gh.side_effect = [
+                sha, previous, "", uploaded, sha, "", "",
+                # old1: 500 after server-side delete -> 404/not found on retry
+                http_500, not_found,
+                # old2: persistent 500 -> warns and continues
+                http_500, http_500, http_500,
+                # old3: transient 500 then succeeds
+                http_500, "",
+            ]
+            distribution.publish(dist, sha, version)
+            verify.assert_called_with(dist, sha, version, "nightly")
+            deleted = [c.args[3] for c in gh.call_args_list if c.args[:2] == ("release", "delete-asset")]
+            self.assertEqual(deleted, [old1, old1, old2, old2, old2, old3, old3])
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [2.0, 2.0, 4.0, 2.0])
+
 
 if __name__ == "__main__":
     unittest.main()

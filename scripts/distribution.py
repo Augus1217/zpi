@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 
 NIGHTLY = re.compile(r"\d+\.\d+\.\d+-nightly\.(\d{8})\.([1-9]\d*)\.g[0-9a-f]{12}", re.ASCII)
@@ -81,7 +82,31 @@ def verify_bundle(dist: Path, sha: str, build: str, tag: str) -> None:
 
 
 def gh(*args: str) -> str:
-    return subprocess.check_output(["gh", *args], text=True).strip()
+    result = subprocess.run(["gh", *args], text=True, capture_output=True)
+    if result.returncode != 0:
+        if result.stderr:
+            sys.stderr.write(result.stderr)
+        raise subprocess.CalledProcessError(
+            result.returncode, result.args, output=result.stdout, stderr=result.stderr
+        )
+    return result.stdout.strip()
+
+
+def delete_stale_asset(name: str, attempts: int = 3, delay: float = 2.0) -> bool:
+    for attempt in range(1, attempts + 1):
+        try:
+            gh("release", "delete-asset", "nightly", name, "--yes")
+            return True
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or "").lower()
+            if "not found" in err or "http 404" in err:
+                return True
+            if attempt < attempts:
+                time.sleep(delay * attempt)
+            else:
+                print(f"[WARN] Failed to delete stale nightly asset {name}: {exc}", file=sys.stderr)
+                return False
+    return False
 
 
 def published_nightly(sha: str) -> tuple[str, str]:
@@ -168,11 +193,12 @@ def publish(dist: Path, sha: str, build: str) -> None:
     gh("release", "edit", "nightly", "--target", sha, "--prerelease", "--latest=false",
        "--draft=false", "--title", title, "--notes", notes)
     # Keep one previous generation for in-flight downloads. Actions retains 14 days.
+    # Cleanup is best-effort because the new nightly release is already live.
     for asset in previous["assets"]:
         name = asset["name"]
         if (re.match(r"^zpi-\d+\.\d+\.\d+-nightly\.\d+\.\d+\.g[0-9a-f]{12}-", name)
                 and not name.startswith((f"zpi-{keep}-", f"zpi-{build}-"))):
-            gh("release", "delete-asset", "nightly", name, "--yes")
+            delete_stale_asset(name)
 
 
 if __name__ == "__main__":
