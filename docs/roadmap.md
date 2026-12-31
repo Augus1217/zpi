@@ -35,20 +35,20 @@ Focus: Turning Zpi into a resilient daily-driver coding agent with durable rollb
 
 ---
 
-## `v0.6.6` — Security Hardening, Prompt/Skill Governance & CI Automation Budgets *(In Progress)*
+## `v0.6.6` — Security Hardening, Prompt/Skill Governance & CI Automation Budgets *(Implemented)*
 
 Focus: Delivering the security boundary hardening, prompt/skill ergonomics, model discovery upgrades, and non-interactive CI budget controls as a focused, high-confidence release ahead of the multi-session daemon milestone.
 
-- **Security & Permission Boundary Hardening *(Implemented on `main`)***
+- **Security & Permission Boundary Hardening**
   - Explicit `--permission-mode` (`interactive`, `once_only`, `deny`) with fail-stop enforcement across CLI, ACP, RPC, and `code_exec` bridges.
   - Endpoint-credential binding across `init`, `auth login`, `auth set`, `models sync`, and legacy `auth.json` entries; native read-only / Plan mode write guards, shell hook command redaction, atomic ACP `session/new` persistence, and Windows strict-isolation + `MoveFileExW` self-update fixes.
-- **Prompt Customization & Tiered Skill Disclosure *(Implemented on `main`)***
+- **Prompt Customization & Tiered Skill Disclosure**
   - User-level `~/.zpi/agent/SYSTEM.md` and `APPEND_SYSTEM.md` overrides with automatic fallback to built-in prompts.
   - Tiered skill prompt disclosure with an on-demand `skill_search` tool to keep default prompts compact when many skills are installed.
-- **Model Discovery, Distribution Channels & ACP v1 SDK *(Implemented on `main`)***
+- **Model Discovery, Distribution Channels & ACP v1 SDK**
   - Custom provider enrichment from `models.dev`, automatic `/models` endpoint probing during `zpi init`, `ZPI_MODELS_JSON` whole-provider replacement, TUI/ACP runtime model & credential hot-reload, opt-in Keenable `web_search`, and polished TUI model picker.
   - Verified Nightly & PR Preview distribution channels (`zpi-core.wasm` + SDK archive verification) and extracted native `acp_sdk` v1 (`ExitPlanMode` approval, standalone Zig Worker helper).
-- **CI Execution Budgets & Official `zpi-action` *(Implemented on `main`)***
+- **CI Execution Budgets & Official `zpi-action`**
   - Hard execution budgets (`--max-cost <usd>`, `--timeout <sec>`) paired with existing `--max-turns`, `--output-schema`, and `--permission-mode deny`, emitting deterministic exit codes (`3` / `124` / `1`) and structured JSON termination reasons (including subagent cost aggregation).
   - Ready-to-use GitHub Action (`action.yml` / `zpi-action`) powered by the `1.73 MB` Linux headless archive with SHA-256 verification and turnkey recipes in `examples/github-actions/` for PR review, CI failure diagnosis, and issue triage (see [`docs/github-action.md`](github-action.md)).
 
