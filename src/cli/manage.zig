@@ -842,12 +842,25 @@ fn isDefaultModelsFile(
     env: *const std.process.Environ.Map,
     path: []const u8,
 ) bool {
-    const default_path = resolveModelsFilePath(a, launch_cwd, env, null) catch return false;
+    if (env.get("ZPI_MODELS_FILE")) |override| {
+        if (override.len > 0) return false;
+    }
+    const agent_dir = (mcp_config.resolveAgentDir(a, launch_cwd, env) catch return false) orelse return false;
+    const default_path = std.fs.path.join(a, &.{ agent_dir, "models.json" }) catch return false;
     const canonical_a = std.Io.Dir.cwd().realPathFileAlloc(io, path, a) catch
         (std.fs.path.resolveAlloc(a, &.{ launch_cwd, path }) catch return false);
     const canonical_b = std.Io.Dir.cwd().realPathFileAlloc(io, default_path, a) catch
         (std.fs.path.resolveAlloc(a, &.{ launch_cwd, default_path }) catch return false);
-    return std.mem.eql(u8, canonical_a, canonical_b);
+    if (!std.mem.eql(u8, canonical_a, canonical_b)) return false;
+
+    const auth_path = (oauth.authFilePath(a, env) catch return false) orelse return false;
+    const auth_dir = std.fs.path.dirname(auth_path) orelse ".";
+    const models_dir = std.fs.path.dirname(canonical_a) orelse ".";
+    const canon_auth_dir = std.Io.Dir.cwd().realPathFileAlloc(io, auth_dir, a) catch
+        (std.fs.path.resolveAlloc(a, &.{ launch_cwd, auth_dir }) catch return false);
+    const canon_models_dir = std.Io.Dir.cwd().realPathFileAlloc(io, models_dir, a) catch
+        (std.fs.path.resolveAlloc(a, &.{ launch_cwd, models_dir }) catch return false);
+    return std.mem.eql(u8, canon_auth_dir, canon_models_dir);
 }
 
 fn normalizeLoginEndpoint(a: std.mem.Allocator, raw: []const u8) anyerror![]const u8 {

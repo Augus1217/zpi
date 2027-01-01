@@ -2395,3 +2395,171 @@ test "harness aggregates invocation cost across session resets and enforces max_
     timed_out.store(true, .release);
     try std.testing.expectError(error.ExecutionTimeout, h.checkExecutionBudget());
 }
+
+test "harness pins CLI --api-key and --endpoint to startup override_provider across model switch, resume, and routing (#12)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+    try tmp.dir.createDirPath(io, "agent");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/models.json",
+        .data =
+        \\{"providers":{
+        \\  "prov_a":{"api":"openai-completions","baseUrl":"https://a-default.example/v1","apiKey":"default-a-key","models":[{"id":"ma"}]},
+        \\  "prov_b":{"api":"openai-completions","baseUrl":"https://b-default.example/v1","apiKey":"default-b-key","models":[{"id":"mb"}]}
+        \\}}
+        ,
+    });
+
+    // Pre-create a saved session pointing at prov_b/mb.
+    const sess_b_path = try std.fs.path.join(a, &.{ root, "sess-b.jsonl" });
+    defer a.free(sess_b_path);
+    {
+        var store_b = try zpi.session.Store.create(a, io, sess_b_path, root);
+        defer store_b.deinit();
+        try store_b.setSessionConfig(.{ .provider = "prov_b", .model = "mb", .thinking = .off, .explicit_thinking = false });
+    }
+
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    {
+        const h = try Harness.create(a, io, &env, .{
+            .host_cwd = root,
+            .cwd = root,
+            .provider = "prov_a",
+            .model = "ma",
+            .api_key = "cli-secret-a",
+            .endpoint = "https://a-override.example/v1",
+            .no_proxy = true,
+            .no_session = true,
+            .no_tools = true,
+            .no_skills = true,
+            .no_prompt_templates = true,
+        }, null);
+        defer h.deinit();
+
+        // Startup selection uses CLI overrides pinned to prov_a.
+        try std.testing.expectEqualStrings("prov_a", h.override_provider.?);
+        try std.testing.expectEqualStrings("cli-secret-a", h.selection.api_key);
+        try std.testing.expectEqualStrings("https://a-override.example/v1/chat/completions", h.selection.endpoint);
+
+        // 1. Switching to prov_b/mb must NOT inherit prov_a's CLI api_key or endpoint.
+        _ = try h.switchModel("prov_b/mb");
+        try std.testing.expectEqualStrings("prov_b", h.selection.provider);
+        try std.testing.expectEqualStrings("default-b-key", h.selection.api_key);
+        try std.testing.expectEqualStrings("https://b-default.example/v1/chat/completions", h.selection.endpoint);
+
+        // 2. While active selection is prov_b, resolveRouteClient for prov_b must ALSO not attach prov_a's CLI overrides.
+        const route_b = try h.resolveRouteClient("prov_b/mb");
+        defer route_b.destroy(a);
+        try std.testing.expectEqualStrings("default-b-key", route_b.selection.api_key);
+        try std.testing.expectEqualStrings("https://b-default.example/v1/chat/completions", route_b.selection.endpoint);
+
+        // 3. Switching back to prov_a/ma still applies prov_a's pinned CLI overrides.
+        _ = try h.switchModel("prov_a/ma");
+        try std.testing.expectEqualStrings("cli-secret-a", h.selection.api_key);
+        try std.testing.expectEqualStrings("https://a-override.example/v1/chat/completions", h.selection.endpoint);
+
+        // 4. Resuming a prov_b session must NOT leak prov_a's CLI api_key or endpoint to prov_b.
+        _ = try h.resumeSession(sess_b_path);
+        try std.testing.expectEqualStrings("prov_b", h.selection.provider);
+        try std.testing.expectEqualStrings("default-b-key", h.selection.api_key);
+        try std.testing.expectEqualStrings("https://b-default.example/v1/chat/completions", h.selection.endpoint);
+    }
+
+    // 5. Starting with --session sess-b.jsonl + --api-key (without --provider) must NOT leak the key to prov_b.
+    const h_startup_sess = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .cwd = root,
+        .session = sess_b_path,
+        .api_key = "cli-default-secret",
+        .endpoint = "https://default-override.example/v1",
+        .no_proxy = true,
+        .no_tools = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h_startup_sess.deinit();
+    try std.testing.expectEqualStrings("prov_b", h_startup_sess.selection.provider);
+    try std.testing.expectEqualStrings("default-b-key", h_startup_sess.selection.api_key);
+    try std.testing.expectEqualStrings("https://b-default.example/v1/chat/completions", h_startup_sess.selection.endpoint);
+}
+
+test "harness persisted subagent sessions never implicitly load pre-existing sa_1 or sa_sess_1 history (#12)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const agent_dir = try std.fs.path.join(a, &.{ root, "agent" });
+    defer a.free(agent_dir);
+    try tmp.dir.createDirPath(io, "agent");
+    try tmp.dir.createDirPath(io, "sessions/subagents");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "agent/models.json",
+        .data =
+        \\{"providers":{"p":{"api":"openai-completions","baseUrl":"https://api.example.com/v1","apiKey":"k","models":[{"id":"m"}]}}}
+        ,
+    });
+
+    // Seed stale subagent session files that previously collided on restart.
+    const stale_sa1 = try std.fs.path.join(a, &.{ root, "sessions", "subagents", "sa_1.jsonl" });
+    defer a.free(stale_sa1);
+    {
+        var st = try zpi.session.Store.create(a, io, stale_sa1, root);
+        defer st.deinit();
+        _ = try st.appendMessage(.{ .role = .user, .content = &.{.{ .text = "LEAKED_OLD_SESSION_CONTEXT" }} });
+    }
+    const stale_sync = try std.fs.path.join(a, &.{ root, "sessions", "subagents", "sa_sess_1.jsonl" });
+    defer a.free(stale_sync);
+    {
+        var st = try zpi.session.Store.create(a, io, stale_sync, root);
+        defer st.deinit();
+        _ = try st.appendMessage(.{ .role = .user, .content = &.{.{ .text = "LEAKED_OLD_SYNC_CONTEXT" }} });
+    }
+
+    const parent_sess = try std.fs.path.join(a, &.{ root, "sessions", "parent.jsonl" });
+    defer a.free(parent_sess);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", agent_dir);
+
+    const h = try Harness.create(a, io, &env, .{
+        .host_cwd = root,
+        .cwd = root,
+        .session = parent_sess,
+        .provider = "p",
+        .model = "m",
+        .no_proxy = true,
+        .no_skills = true,
+        .no_prompt_templates = true,
+    }, null);
+    defer h.deinit();
+
+    // Even if a non-resume request somehow passes session_id="sa_1", Store.create must fail instead of loading stale history.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const SinkNoop = struct {
+        fn emit(_: *anyopaque, _: agent.Event) anyerror!void {}
+    };
+    var noop_ctx: u8 = 0;
+    const child_ctx: agent.ToolContext = .{ .allocator = arena.allocator(), .io = io, .cwd = root };
+    try std.testing.expectError(
+        error.PathAlreadyExists,
+        @import("child.zig").runChild(
+            h,
+            child_ctx,
+            .{ .name = "w", .task = "new", .persist_session = true, .resume_session = false, .session_id = "sa_1" },
+            .{ .context = &noop_ctx, .emit = SinkNoop.emit },
+            Harness.loadStoredMessages,
+        ),
+    );
+}

@@ -261,7 +261,7 @@ pub fn runJobsCommand(self: anytype, a: std.mem.Allocator, raw_arg: []const u8) 
             else => return err,
         }
     }
-    if (self.subagent_manager.formatStatus(a, self.io, arg)) |txt| return txt else |_| {}
+    if (self.subagent_manager.formatStatusInspect(a, self.io, arg)) |txt| return txt else |_| {}
     return std.fmt.allocPrint(a, "Unknown job or subcommand: {s} (try `/jobs help`)", .{arg});
 }
 

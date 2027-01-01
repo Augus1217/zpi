@@ -59,6 +59,7 @@ pub const Request = struct {
     include_mcp: bool = true,
     include_skills: bool = true,
     persist_session: bool = false,
+    resume_session: bool = false,
     session_id: ?[]const u8 = null,
     launched_generation: ?u64 = null,
 
@@ -84,6 +85,7 @@ pub const AsyncManager = struct {
     running_count: std.atomic.Value(usize) = .init(0),
     jobs: std.ArrayList(*BgJob) = .empty,
     notifications: std.ArrayList(BgNotification) = .empty,
+    fail_stop_err: ?anyerror = null,
     wake_ctx: ?*anyopaque = null,
     wake_fn: ?*const fn (?*anyopaque) void = null,
 
@@ -110,6 +112,7 @@ pub const AsyncManager = struct {
         output_text: []u8 = &.{},
         truncated: bool = false,
         error_code: ?[]const u8 = null,
+        fail_stop_err: ?anyerror = null,
         model: ?[]u8 = null,
         session_id: ?[]u8 = null,
         worktree_json: ?[]u8 = null,
@@ -178,10 +181,9 @@ pub const AsyncManager = struct {
                 self.output_text = self.gpa.dupe(u8, out.text[0..len]) catch &.{};
                 self.truncated = len < out.text.len;
                 if (out.model) |m| self.model = self.gpa.dupe(u8, m) catch null;
-                if (out.session_id) |sid| {
-                    if (self.session_id) |old| self.gpa.free(old);
+                if (self.session_id == null) if (out.session_id) |sid| {
                     self.session_id = self.gpa.dupe(u8, sid) catch null;
-                }
+                };
                 if (out.worktree) |wt| {
                     self.worktree_json = std.json.Stringify.valueAlloc(self.gpa, wt, .{ .emit_null_optional_fields = false }) catch null;
                 }
@@ -191,6 +193,12 @@ pub const AsyncManager = struct {
             } else |err| {
                 self.error_code = @errorName(err);
                 self.status = if (err == error.Canceled and self.cancel.isCanceled()) .canceled else .failed;
+                if (err == error.CostBudgetExceeded or err == error.ExecutionTimeout or
+                    (self.context.fail_stop and (err == error.CapabilityDenied or err == error.PathOutsideWorkspace or err == error.SandboxWriteDenied)))
+                {
+                    self.fail_stop_err = err;
+                    if (self.manager.fail_stop_err == null) self.manager.fail_stop_err = err;
+                }
                 notify_status = @tagName(self.status);
                 notify_text = std.fmt.allocPrint(self.gpa, "Background subagent {s} ({s}) {s}: {s}", .{ self.id, self.name, notify_status, @errorName(err) }) catch null;
             }
@@ -296,6 +304,7 @@ pub const AsyncManager = struct {
         self.mutex.lockUncancelable(io);
         var drained_notes: std.ArrayList(BgNotification) = .empty;
         std.mem.swap(std.ArrayList(BgNotification), &drained_notes, &self.notifications);
+        self.fail_stop_err = null;
         self.mutex.unlock(io);
 
         for (drained_notes.items) |n| {
@@ -321,6 +330,12 @@ pub const AsyncManager = struct {
         @memcpy(out, self.notifications.items);
         self.notifications.clearRetainingCapacity();
         return out;
+    }
+
+    pub fn pendingFailStopError(self: *AsyncManager, io: std.Io) ?anyerror {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.fail_stop_err;
     }
 
     pub fn spawn(self: *AsyncManager, gpa: std.mem.Allocator, context: *Context, io: std.Io, cwd: []const u8, req_in: Request) !*BgJob {
@@ -349,8 +364,15 @@ pub const AsyncManager = struct {
         if (req_in.context) |c| owned_req.context = try aa.dupe(u8, c);
         owned_req.persist_session = true;
         owned_req.launched_generation = if (context.session_generation_fn) |gen_fn| gen_fn(context.parent) else req_in.launched_generation;
-        const sid = if (req_in.session_id) |s| try aa.dupe(u8, s) else try aa.dupe(u8, id_str);
+        const sid = if (req_in.session_id) |s|
+            try aa.dupe(u8, s)
+        else blk: {
+            var rand_bytes: [8]u8 = undefined;
+            io.random(&rand_bytes);
+            break :blk try std.fmt.allocPrint(aa, "sa_{x}", .{&rand_bytes});
+        };
         owned_req.session_id = sid;
+        owned_req.resume_session = req_in.resume_session;
         for (0..req_in.tools_len) |i| owned_req.tools_buf[i] = try aa.dupe(u8, req_in.tools_buf[i]);
 
         const cancel_int = try agent.model.Interrupt.init();
@@ -364,6 +386,8 @@ pub const AsyncManager = struct {
             d.deinit(io);
         }
 
+        const session_id_str = try gpa.dupe(u8, sid);
+        errdefer gpa.free(session_id_str);
         job.* = .{
             .manager = self,
             .context = context,
@@ -376,7 +400,7 @@ pub const AsyncManager = struct {
             .request = owned_req,
             .cancel = cancel_int,
             .done = done_int,
-            .session_id = try gpa.dupe(u8, sid),
+            .session_id = session_id_str,
         };
         try self.jobs.append(gpa, job);
         _ = self.running_count.fetchAdd(1, .acq_rel);
@@ -418,6 +442,15 @@ pub const AsyncManager = struct {
     }
 
     pub fn formatStatus(self: *AsyncManager, a: std.mem.Allocator, io: std.Io, agent_id: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const job = self.findLocked(agent_id) orelse return error.UnknownSubagentId;
+        if (job.fail_stop_err) |err| return err;
+        return formatJobJsonLocked(a, job);
+    }
+
+    /// Non-throwing inspection for human `/jobs <id>` views (reports failed jobs cleanly).
+    pub fn formatStatusInspect(self: *AsyncManager, a: std.mem.Allocator, io: std.Io, agent_id: []const u8) ![]u8 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const job = self.findLocked(agent_id) orelse return error.UnknownSubagentId;
@@ -522,7 +555,14 @@ pub const AsyncManager = struct {
         };
         const done_cancel = job.done.cancel();
         if (job.status != .running) {
-            const text = try formatJobJsonLocked(a, job);
+            if (job.fail_stop_err) |err| {
+                self.mutex.unlock(io);
+                return err;
+            }
+            const text = formatJobJsonLocked(a, job) catch |err| {
+                self.mutex.unlock(io);
+                return err;
+            };
             self.mutex.unlock(io);
             return text;
         }
@@ -545,6 +585,7 @@ pub const AsyncManager = struct {
         }
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        if (job.fail_stop_err) |err| return err;
         return formatJobJsonLocked(a, job);
     }
 };
@@ -993,6 +1034,7 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
             req.include_mcp = try parseBool(item, "includeMcp", default_include_mcp);
             req.include_skills = try parseBool(item, "includeSkills", default_include_skills);
             req.session_id = (try parseSessionId(item, "resume")) orelse default_resume;
+            req.resume_session = req.session_id != null;
             req.persist_session = (try parseBool(item, "persistSession", default_persist)) or req.session_id != null;
             req.model = (try parseOptionalString(item, "model", max_model_bytes, error.InvalidSubagentModel)) orelse default_model;
             req.thinking_level = (try parseThinkingLevel(item)) orelse default_thinking;
@@ -1019,6 +1061,7 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
         req.include_mcp = default_include_mcp;
         req.include_skills = default_include_skills;
         req.session_id = default_resume;
+        req.resume_session = req.session_id != null;
         req.persist_session = default_persist or req.session_id != null;
         req.model = default_model;
         req.thinking_level = default_thinking;
@@ -1031,6 +1074,7 @@ fn execute(raw: ?*anyopaque, ctx: agent.ToolContext, args: std.json.Value) anyer
         }
         req.parallel_count = 1;
         if (default_background) {
+            if (context.fail_stop) return error.CapabilityDenied;
             const mgr = context.async_manager orelse return error.SubagentAsyncUnavailable;
             const job = try mgr.spawn(context.gpa, context, ctx.io, ctx.cwd, req);
             const text = try std.json.Stringify.valueAlloc(ctx.allocator, .{
@@ -1255,4 +1299,49 @@ test "subagent bounded requests, filters, schema, and UTF-8 output" {
     try std.testing.expect(isReadOnlyTool("skill_search"));
     try std.testing.expect(!isReadOnlyTool("write"));
     try std.testing.expect(!isReadOnlyTool("bash"));
+}
+
+test "subagent blocks background delegation under fail_stop, propagates BgJob fail_stop errors, and randomizes session IDs (#12)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. background: true under fail_stop returns CapabilityDenied immediately.
+    var mgr: AsyncManager = .{};
+    defer mgr.deinit(a, io);
+    var deny_ctx: Context = .{
+        .parent = undefined,
+        .run_child = struct {
+            fn f(_: *anyopaque, _: agent.ToolContext, _: Request, _: agent.Sink) anyerror!ChildOutput {
+                return error.CapabilityDenied;
+            }
+        }.f,
+        .async_manager = &mgr,
+        .gpa = a,
+        .fail_stop = true,
+    };
+    const tool = try definition(arena.allocator(), &deny_ctx);
+    const bg_args = try std.json.parseFromSlice(std.json.Value, a, "{\"name\":\"w\",\"task\":\"inspect\",\"background\":true}", .{});
+    defer bg_args.deinit();
+    const tool_ctx: agent.ToolContext = .{ .allocator = arena.allocator(), .io = io, .cwd = "." };
+    try std.testing.expectError(error.CapabilityDenied, tool.execute(tool.context, tool_ctx, bg_args.value));
+
+    // 2. AsyncManager.spawn generates random hex session_id (never deterministic sa_1) with resume_session=false,
+    //    and propagates fail_stop_err (CostBudgetExceeded / fail_stop CapabilityDenied) through waitJob, formatStatus, and pendingFailStopError.
+    const job = try mgr.spawn(a, &deny_ctx, io, ".", .{ .name = "bg", .task = "fail" });
+    try std.testing.expect(job.session_id != null);
+    try std.testing.expect(std.mem.startsWith(u8, job.session_id.?, "sa_"));
+    try std.testing.expect(!std.mem.eql(u8, job.session_id.?, "sa_1"));
+    try std.testing.expectEqual(@as(usize, 19), job.session_id.?.len);
+    try std.testing.expect(!job.request.resume_session);
+    try std.testing.expectError(error.CapabilityDenied, mgr.waitJob(arena.allocator(), io, job.id, 10, null));
+    try std.testing.expectError(error.CapabilityDenied, mgr.formatStatus(arena.allocator(), io, job.id));
+    const inspect_json = try mgr.formatStatusInspect(arena.allocator(), io, job.id);
+    try std.testing.expect(std.mem.indexOf(u8, inspect_json, "CapabilityDenied") != null);
+    try std.testing.expectEqual(@as(?anyerror, error.CapabilityDenied), mgr.pendingFailStopError(io));
+
+    // 3. stopAll() resets fail_stop_err so the manager remains reusable across sessions.
+    mgr.stopAll(a, io);
+    try std.testing.expectEqual(@as(?anyerror, null), mgr.pendingFailStopError(io));
 }

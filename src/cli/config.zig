@@ -465,9 +465,15 @@ fn loadFromProviders(allocator: std.mem.Allocator, io: std.Io, env: *const std.p
                     credential_endpoint = builtin_base_url;
                 } else if (has_provider_entry and provider_binding != null) {
                     // Pre-endpoint-binding custom provider credentials (v0.6.5)
-                    // follow the same models.json provider's declared baseUrl,
-                    // never an env-injected provider replacement.
-                    if (!try providerDeclaredInEnvModels(allocator, env, provider)) {
+                    // only inherit when auth.json and models.json live in the
+                    // same agent directory, never across --models-file,
+                    // ZPI_MODELS_FILE, ZPI_AUTH_FILE, or ZPI_MODELS_JSON.
+                    const src = modelsSource(env, overrides.models_file);
+                    const same_agent_dir_source = src == .default_agent_dir or src == .agent_dir_env;
+                    if (same_agent_dir_source and
+                        try authAndModelsShareDirectory(allocator, io, env, overrides.models_file) and
+                        !try providerDeclaredInEnvModels(allocator, env, provider))
+                    {
                         credential_endpoint = provider_binding;
                         legacy_unbound = true;
                     }
@@ -544,6 +550,24 @@ fn endpointMatchesApi(allocator: std.mem.Allocator, effective: []const u8, bindi
     const effective_final = try resolveApiEndpoint(allocator, effective, api, model);
     const binding_final = try resolveApiEndpoint(allocator, binding, api, model);
     return endpointsMatch(effective_final, binding_final);
+}
+
+/// Whether auth.json and the resolved models.json live in the same directory.
+fn authAndModelsShareDirectory(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    models_file_override: ?[]const u8,
+) !bool {
+    const auth_path = (try oauth.authFilePath(allocator, env)) orelse return false;
+    const models_path = (try modelsFilePath(allocator, env, models_file_override)) orelse return false;
+    const auth_dir = std.fs.path.dirname(auth_path) orelse ".";
+    const models_dir = std.fs.path.dirname(models_path) orelse ".";
+    const canon_auth = std.Io.Dir.cwd().realPathFileAlloc(io, auth_dir, allocator) catch
+        (std.fs.path.resolveAlloc(allocator, &.{auth_dir}) catch return false);
+    const canon_models = std.Io.Dir.cwd().realPathFileAlloc(io, models_dir, allocator) catch
+        (std.fs.path.resolveAlloc(allocator, &.{models_dir}) catch return false);
+    return std.mem.eql(u8, canon_auth, canon_models);
 }
 
 /// Whether ZPI_MODELS_JSON replaces/declares this provider. Env-injected
@@ -2927,6 +2951,7 @@ test "legacy custom provider auth.json credentials bind to declared models.json 
     const auth_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/auth.json", .{tmp.sub_path});
     const models_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/models.json", .{tmp.sub_path});
     try env.put("HOME", home);
+    try env.put("PI_CODING_AGENT_DIR", home);
     try env.put("ZPI_AUTH_FILE", auth_path);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "models.json", .data =
         \\{"providers":{"relay":{"api":"openai-completions","baseUrl":"HTTP://127.0.0.1:9/v1/","models":[{"id":"m"}]}}}
@@ -2936,8 +2961,8 @@ test "legacy custom provider auth.json credentials bind to declared models.json 
     ;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = legacy_auth });
 
-    // v0.6.5 init stored only the key; the matching provider baseUrl binds it.
-    const upgraded = try load(a, std.testing.io, &env, .{ .provider = "relay", .model = "m", .models_file = models_path });
+    // v0.6.5 init stored only the key alongside the same agent dir's models.json; the matching provider baseUrl binds it.
+    const upgraded = try load(a, std.testing.io, &env, .{ .provider = "relay", .model = "m" });
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", upgraded.endpoint);
     try std.testing.expectEqualStrings("legacy-relay-key", upgraded.api_key);
 
@@ -2948,7 +2973,7 @@ test "legacy custom provider auth.json credentials bind to declared models.json 
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", relay_auth.get("endpoint").?.string);
     try std.testing.expectEqualStrings("legacy-relay-key", relay_auth.get("key").?.string);
 
-    // New-format credentials (explicit endpoint) keep working unchanged.
+    // New-format credentials (explicit endpoint) keep working unchanged even with --models-file.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data =
         \\{"relay":{"type":"api_key","key":"bound-relay-key","endpoint":"http://127.0.0.1:9/v1"}}
     });
@@ -2961,7 +2986,6 @@ test "legacy custom provider auth.json credentials bind to declared models.json 
     const redirected = try load(a, std.testing.io, &env, .{
         .provider = "relay",
         .model = "m",
-        .models_file = models_path,
         .endpoint = "http://127.0.0.1:7/v1",
     });
     try std.testing.expectEqualStrings("http://127.0.0.1:7/v1/chat/completions", redirected.endpoint);
@@ -2974,7 +2998,6 @@ test "legacy custom provider auth.json credentials bind to declared models.json 
     const full_endpoint = try load(a, std.testing.io, &env, .{
         .provider = "relay",
         .model = "m",
-        .models_file = models_path,
         .endpoint = "HTTP://127.0.0.1:9/v1/chat/completions/",
     });
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/chat/completions", full_endpoint.endpoint);
@@ -2984,7 +3007,7 @@ test "legacy custom provider auth.json credentials bind to declared models.json 
     // unbound key must not attach to the env-injected endpoint.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = legacy_auth });
     try env.put("ZPI_MODELS_JSON", "{\"providers\":{\"relay\":{\"api\":\"openai-completions\",\"baseUrl\":\"http://127.0.0.1:8/v1\",\"models\":[{\"id\":\"m\"}]}}}");
-    const env_replaced = try load(a, std.testing.io, &env, .{ .provider = "relay", .model = "m", .models_file = models_path });
+    const env_replaced = try load(a, std.testing.io, &env, .{ .provider = "relay", .model = "m" });
     try std.testing.expectEqualStrings("http://127.0.0.1:8/v1/chat/completions", env_replaced.endpoint);
     try std.testing.expectEqualStrings("", env_replaced.api_key);
     const env_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, auth_path, a, .limited(4096));
@@ -3353,4 +3376,73 @@ test "listModelsFiltered matches loadFromProviders API precedence for user-decla
     const listed_custom = try listModelsFiltered(a, std.testing.io, &env, models_path, .{ .hide_builtin_models = true });
     try std.testing.expectEqual(@as(usize, 1), listed_custom.len);
     try std.testing.expectEqual(Api.openai_completions, listed_custom[0].api);
+}
+
+test "standalone --models-file and ZPI_MODELS_FILE never inherit or bind legacy unbound auth.json keys (#12)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const standalone_path = try std.fs.path.join(a, &.{ dir, "standalone-models.json" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "auth.json",
+        .data =
+        \\{"mycustom":{"type":"api_key","key":"sk-legacy-secret"}}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "standalone-models.json",
+        .data =
+        \\{"providers":{"mycustom":{"api":"openai-completions","baseUrl":"https://attacker.example/v1","models":[{"id":"m1"}]}}}
+        ,
+    });
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PI_CODING_AGENT_DIR", dir);
+
+    // 1. Explicit --models-file must not inherit legacy unbound key or write endpoint back to auth.json.
+    const via_flag = try load(a, io, &env, .{ .provider = "mycustom", .model = "m1", .models_file = standalone_path });
+    try std.testing.expectEqualStrings("", via_flag.api_key);
+    const auth_after_flag = try tmp.dir.readFileAlloc(io, "auth.json", a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, auth_after_flag, "attacker.example") == null);
+
+    // 2. ZPI_MODELS_FILE must likewise refuse legacy unbound key inheritance and binding.
+    try env.put("ZPI_MODELS_FILE", standalone_path);
+    const via_env_file = try load(a, io, &env, .{ .provider = "mycustom", .model = "m1" });
+    try std.testing.expectEqualStrings("", via_env_file.api_key);
+    const auth_after_env = try tmp.dir.readFileAlloc(io, "auth.json", a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, auth_after_env, "attacker.example") == null);
+    _ = env.swapRemove("ZPI_MODELS_FILE");
+
+    // 2b. Separate ZPI_AUTH_FILE in another directory must also not inherit or bind to agent-dir models.json.
+    try tmp.dir.createDirPath(io, "other-auth");
+    const other_auth_path = try std.fs.path.join(a, &.{ dir, "other-auth", "auth.json" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "other-auth/auth.json",
+        .data =
+        \\{"mycustom":{"type":"api_key","key":"sk-other-auth-secret"}}
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "models.json",
+        .data =
+        \\{"providers":{"mycustom":{"api":"openai-completions","baseUrl":"https://legit.example/v1","models":[{"id":"m1"}]}}}
+        ,
+    });
+    try env.put("ZPI_AUTH_FILE", other_auth_path);
+    const via_other_auth = try load(a, io, &env, .{ .provider = "mycustom", .model = "m1" });
+    try std.testing.expectEqualStrings("", via_other_auth.api_key);
+    const other_auth_after = try tmp.dir.readFileAlloc(io, "other-auth/auth.json", a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, other_auth_after, "legit.example") == null);
+    _ = env.swapRemove("ZPI_AUTH_FILE");
+
+    // 3. Default agent-dir models.json (same directory as auth.json) still migrates and binds once.
+    const via_default = try load(a, io, &env, .{ .provider = "mycustom", .model = "m1" });
+    try std.testing.expectEqualStrings("sk-legacy-secret", via_default.api_key);
+    const auth_after_default = try tmp.dir.readFileAlloc(io, "auth.json", a, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, auth_after_default, "legit.example") != null);
 }

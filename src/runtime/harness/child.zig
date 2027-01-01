@@ -216,7 +216,7 @@ pub fn runChild(
             .model = req_model,
             .endpoint = self.endpoint_override,
             .api_key = self.api_key_override,
-            .override_for_provider = parent_model.selection.provider,
+            .override_for_provider = self.override_provider,
             .models_file = self.models_file,
             .default_provider = parent_model.selection.provider,
         }) catch |err| switch (err) {
@@ -281,11 +281,16 @@ pub fn runChild(
     var resumed_child = false;
 
     if (request.persist_session or request.session_id != null) {
-        const sid = if (request.session_id) |s|
-            try ctx.allocator.dupe(u8, s)
-        else blk: {
-            const seq = self.subagent_session_seq.fetchAdd(1, .monotonic);
-            break :blk try std.fmt.allocPrint(ctx.allocator, "sa_sess_{d}", .{seq});
+        const sid = if (request.session_id) |s| blk: {
+            if (s.len == 0 or s.len > 64) return error.InvalidSubagentSessionId;
+            for (s) |c| {
+                if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return error.InvalidSubagentSessionId;
+            }
+            break :blk try ctx.allocator.dupe(u8, s);
+        } else blk: {
+            var rand_bytes: [8]u8 = undefined;
+            ctx.io.random(&rand_bytes);
+            break :blk try std.fmt.allocPrint(ctx.allocator, "sa_sess_{x}", .{&rand_bytes});
         };
         persisted_session_id = sid;
         const base_dir: []const u8 = if (self.store.file_path) |sp|
@@ -296,11 +301,11 @@ pub fn runChild(
         std.Io.Dir.cwd().createDirPath(ctx.io, sa_dir) catch {};
         const fname = try std.fmt.allocPrint(ctx.allocator, "{s}.jsonl", .{sid});
         const child_path = try std.fs.path.join(ctx.allocator, &.{ sa_dir, fname });
-        var cs = zpi.session.Store.openForWorkspace(ctx.allocator, ctx.io, child_path, child_cwd) catch |err| switch (err) {
-            error.FileNotFound => try zpi.session.Store.create(ctx.allocator, ctx.io, child_path, child_cwd),
-            else => return err,
-        };
-        if (cs.entries.items.len > 0) {
+        var cs = if (request.resume_session)
+            try zpi.session.Store.openForWorkspace(ctx.allocator, ctx.io, child_path, child_cwd)
+        else
+            try zpi.session.Store.create(ctx.allocator, ctx.io, child_path, child_cwd);
+        if (request.resume_session and cs.entries.items.len > 0) {
             const prior = try cs.projectedActivePath(ctx.allocator);
             defer ctx.allocator.free(prior);
             try loadStoredMessagesFn(&child, prior);

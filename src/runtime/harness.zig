@@ -487,6 +487,7 @@ pub const Harness = struct {
     models_file: ?[]const u8,
     endpoint_override: ?[]const u8,
     api_key_override: ?[]const u8,
+    override_provider: ?[]const u8 = null,
     openai_client: zpi.openai.Client,
     responses_client: zpi.openai_responses.Client,
     anthropic_client: zpi.anthropic.Client,
@@ -600,7 +601,6 @@ pub const Harness = struct {
     subagent_summary: RoutedUsageSummary = .{},
     compaction_summary: RoutedUsageSummary = .{},
     subagent_manager: subagent.AsyncManager = .{},
-    subagent_session_seq: std.atomic.Value(usize) = .init(1),
     approval: ?*const fn (?*anyopaque, zpi.security.Request) anyerror!zpi.security.ApprovalOutcome = null,
     approval_context: ?*anyopaque = null,
 
@@ -638,6 +638,7 @@ pub const Harness = struct {
             .models_file = null,
             .endpoint_override = null,
             .api_key_override = null,
+            .override_provider = null,
             .openai_client = undefined,
             .responses_client = undefined,
             .anthropic_client = undefined,
@@ -802,6 +803,19 @@ pub const Harness = struct {
 
         const saved_config = self.store.session_config;
         const saved_route = if (options.provider == null and options.model == null) saved_config else null;
+        if (saved_route != null and (self.endpoint_override != null or self.api_key_override != null)) {
+            // Pin CLI overrides to the default provider (never an arbitrary provider
+            // persisted in the session file) before loading the saved route.
+            var probe_arena = std.heap.ArenaAllocator.init(gpa);
+            defer probe_arena.deinit();
+            const default_sel = config.load(probe_arena.allocator(), io, environ, .{
+                .models_file = self.models_file,
+                .default_provider = self.settings.default_provider,
+                .default_model = self.settings.default_model,
+            }) catch null;
+            const pinned = if (default_sel) |ds| ds.provider else (self.settings.default_provider orelse "openai");
+            self.override_provider = try a.dupe(u8, pinned);
+        }
         const model_alloc = self.model_storage.arena.allocator();
         self.selection = if (saved_route) |saved| try self.loadSavedSelection(model_alloc, saved) else try config.load(model_alloc, io, environ, .{
             .provider = options.provider,
@@ -812,6 +826,12 @@ pub const Harness = struct {
             .default_provider = self.settings.default_provider,
             .default_model = self.settings.default_model,
         });
+        // Pin CLI --api-key / --endpoint overrides permanently to the startup-resolved
+        // provider so switching models or loading sessions for another provider never
+        // leaks those overrides cross-endpoint.
+        if (self.override_provider == null and (self.endpoint_override != null or self.api_key_override != null)) {
+            self.override_provider = try a.dupe(u8, self.selection.provider);
+        }
         if (options.validate_credentials) {
             try config.validateCredentialPresence(self.selection);
         }
@@ -1894,6 +1914,7 @@ pub const Harness = struct {
             .literal_model = true,
             .endpoint = self.endpoint_override,
             .api_key = self.api_key_override,
+            .override_for_provider = self.override_provider,
             .models_file = self.models_file,
         });
     }
@@ -1961,6 +1982,7 @@ pub const Harness = struct {
             .model = reference orelse self.selection.model,
             .endpoint = self.endpoint_override,
             .api_key = self.api_key_override,
+            .override_for_provider = self.override_provider,
             .models_file = self.models_file,
             .default_provider = self.selection.provider,
             .strict_auth = reload,
@@ -2456,6 +2478,7 @@ pub const Harness = struct {
 
     pub fn checkExecutionBudget(self: *Harness) !void {
         if (self.isTimedOut()) return error.ExecutionTimeout;
+        if (self.subagent_manager.pendingFailStopError(self.io)) |err| return err;
         if (self.max_cost_usd) |limit| {
             if (self.totalEstimatedCostUsd() >= limit) return error.CostBudgetExceeded;
         }
@@ -3805,7 +3828,7 @@ pub const Harness = struct {
             .model = spec,
             .endpoint = self.endpoint_override,
             .api_key = self.api_key_override,
-            .override_for_provider = self.selection.provider,
+            .override_for_provider = self.override_provider,
             .models_file = self.models_file,
             .default_provider = self.selection.provider,
         });
